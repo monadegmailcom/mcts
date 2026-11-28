@@ -101,9 +101,31 @@ version. The Nov 21 pool is kept as `checkpoints/uttt_elo_pool_2026-11-21.json`.
 | `uttt_run6_iter0870` | block_deeper | Run6 from scratch, 870 iterations: lr 2e-3 → 6e-4, 64 sims | 47.9% vs deep27h at 400 sims |
 | `uttt_run6_iter1073` | block_deeper | iter 870 + 200 iterations at 200 sims | 52.0% / 49.5% vs deep27h at 400 / 800 sims; 46.4% at 100 |
 | `uttt_run6_iter1241` | block_deeper | The last snapshot before the decay to lr 2e-4 | Not measured |
+| `uttt_run6_iter1367` | block_deeper | Run6 final: iter 1241 + 126 iterations at lr 2e-4 | 48.4% vs deep27h, 52.0% vs iter 1241 (400 sims); 42.8% vs uttt.ai |
 
 - The pod's live network and log from the end of run4 are in `checkpoints/pod_backup_2026-11-25/`.
 - The run4 change log is `checkpoints/uttt_run4_changes.log`.
+
+### External reference: uttt.ai
+
+The arena engine `utttai` is the engine of [uttt.ai](https://www.uttt.ai)
+([source](https://github.com/arnowaczynski/utttai), Apache-2.0), ported in `src/utttai.rs`.
+- **Network:** about 5M parameters (ours: 1–1.65M), run on the CPU from the site's ONNX file. It
+  isn't in the repository: download `https://www.uttt.ai/policy_value_net_stage2.onnx` to
+  `checkpoints/external/utttai_stage2.onnx`.
+- **Search:** sequential PUCT, c = 2, the subtree of the played move is kept. The site plays 1000
+  simulations per move on desktops. About 0.65 ms per simulation on the M4.
+
+| Match (400 games, Nov 28) | Score | W-D-L | A moves first / second (W-D-L) |
+|---|---|---|---|
+| uttt.ai @200 vs MCTS-2000, random rollouts (40 games) | 100% | 40-0-0 | 20-0-0 / 20-0-0 |
+| run6_iter1367 @400 vs uttt.ai @1000 | 42.8% ±1.5 | 51-240-109 | 37-124-39 / 14-116-70 |
+| deep27h @1000 vs uttt.ai @1000 (100 games) | 58.0% ±3.1 | 29-58-13 | 21-26-3 / 8-32-10 |
+
+- run6 at 400 sims is about 50 Elo below uttt.ai at 1000. As first mover it holds level; as second
+  mover it loses 70 and wins 14.
+- At equal budgets deep27h is ahead, about +55 Elo (100 games, so ±3 points).
+- The 400-game match took 15 minutes on the M4; the 100-game match at 1000/1000 sims about 6.
 
 ## 5. Run history and what it taught
 

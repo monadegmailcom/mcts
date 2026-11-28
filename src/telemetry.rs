@@ -6,8 +6,8 @@
 //! - `GET /`: The interactive **AlphaZero Browser Lab, Multi-Engine Arena & Play Inspector**.
 //! - `GET /api/state`: Live JSON snapshot of the active game (`"ttt"` or `"uttt"`), training
 //!   lifecycle status (`paused`, `phase`, `current_iteration`), per-game training history,
-//!   tunable hyperparameter knobs, registered `.safetensors` models, hardware calibration report,
-//!   and multi-match history.
+//!   tunable hyperparameter knobs, registered `.safetensors` models with their architecture,
+//!   hardware calibration report, and multi-match history.
 //! - `POST /api/train_control`: Interactive training lifecycle control (`start`, `pause`, `step`,
 //!   `reset`, `set_game`, `set_targets`).
 //! - `POST /api/knobs`: Updates live training hyperparameter knobs for the active game.
@@ -17,7 +17,8 @@
 //! - `POST /api/calibrate`: Benchmarks actual per-move thinking times (`µs/sim`, `µs/eval`, and
 //!   per-depth Minimax `µs/move`) on the current hardware for fair equal-compute matches.
 //! - `POST /api/match`: Runs a parallel role-swapped multi-match (`ttt` or `uttt`) between any two
-//!   configurable engines (`alphazero`, `mcts`, `tree-minimax`, `minimax`, `random`) and reports
+//!   configurable engines (`alphazero`, `mcts`, `tree-minimax`, `minimax`, `random`, and for
+//!   `uttt` also `utttai`, see [`crate::utttai`]) and reports
 //!   both W/D/L and actual measured thinking time (`µs/move`) per engine.
 //! - `POST /api/play`: Board and engine analysis for a single game in the Play tab (see [`crate::play`]).
 //! - `POST /api/elo`: Queues a calibration of the game's Elo anchors (`anchors`, `games_per_pair`);
@@ -25,7 +26,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -44,6 +46,7 @@ use crate::checkpoints;
 use crate::opponents::{self, OpponentSpec};
 use crate::play::{self, NetService, PlayRequest, PlayableGame};
 use crate::utilization::UtilizationMonitor;
+use crate::utttai::UtttAiNet;
 use crate::inference::InferenceService;
 use crate::matchup::{RandomPlayer, run_multi_match, run_multi_match_with_openings};
 use crate::mcts::{Fpu, MctsConfig, MctsPlayer, PlayoutEvaluator, Uct};
@@ -455,17 +458,20 @@ pub struct ModelInfo {
     pub game: &'static str,
     pub size_bytes: u64,
     pub description: String,
+    /// The network at a glance (see [`checkpoints::describe`]); `"unknown"` if it can't be read.
+    pub architecture: String,
 }
 
 impl ModelInfo {
     fn to_json(&self) -> String {
         format!(
-            "{{\"id\":\"{}\",\"kind\":\"{}\",\"game\":\"{}\",\"size_bytes\":{},\"description\":\"{}\"}}",
+            "{{\"id\":\"{}\",\"kind\":\"{}\",\"game\":\"{}\",\"size_bytes\":{},\"description\":\"{}\",\"architecture\":\"{}\"}}",
             escape_json(&self.id),
             self.kind,
             self.game,
             self.size_bytes,
             escape_json(&self.description),
+            escape_json(&self.architecture),
         )
     }
 }
@@ -498,6 +504,8 @@ pub struct CalibrationReport {
     pub mcts_us_per_sim_4tree: f32,
     pub tree_minimax_us_per_eval: f32,
     pub minimax_depths: Vec<MinimaxDepthTiming>,
+    /// uttt.ai's search (UTTT only; `0` when its network is not on disk).
+    pub utttai_us_per_sim: f32,
 }
 
 impl CalibrationReport {
@@ -518,6 +526,7 @@ impl CalibrationReport {
                 "\"mcts_us_per_sim_1tree\":{:.3},",
                 "\"mcts_us_per_sim_4tree\":{:.3},",
                 "\"tree_minimax_us_per_eval\":{:.3},",
+                "\"utttai_us_per_sim\":{:.3},",
                 "\"minimax_depths\":[{}]",
                 "}}"
             ),
@@ -527,6 +536,7 @@ impl CalibrationReport {
             finite_or_zero(self.mcts_us_per_sim_1tree),
             finite_or_zero(self.mcts_us_per_sim_4tree),
             finite_or_zero(self.tree_minimax_us_per_eval),
+            finite_or_zero(self.utttai_us_per_sim),
             depths_json,
         )
     }
@@ -535,7 +545,7 @@ impl CalibrationReport {
 /// Configuration for one side of a Multi-Match in the Browser Lab (`ttt` or `uttt`).
 #[derive(Clone, Debug)]
 pub struct TttEngineConfig {
-    /// `"alphazero"`, `"mcts"`, `"tree-minimax"`, `"minimax"`, or `"random"`.
+    /// `"alphazero"`, `"mcts"`, `"tree-minimax"`, `"minimax"`, `"random"`, or (UTTT only) `"utttai"`.
     pub engine: String,
     /// Minimax search depth (`0..=9`).
     pub depth: u32,
@@ -547,7 +557,7 @@ pub struct TttEngineConfig {
     pub budget_val: usize,
     /// TreeMinimax arena node capacity.
     pub arena_cap: usize,
-    /// MCTS / AlphaZero simulations per tree per move.
+    /// MCTS / AlphaZero simulations per tree per move; uttt.ai's root visits per move.
     pub sims: usize,
     /// MCTS / AlphaZero root-parallel trees `K` per move (`1` = single tree, `> 1` = root parallel).
     pub num_trees: usize,
@@ -618,6 +628,7 @@ impl TttEngineConfig {
                 self.c_init,
                 self.dir_eps
             ),
+            "utttai" => format!("uttt.ai({} sims)", self.sims.max(1)),
             _ => "Random".to_string(),
         }
     }
@@ -891,6 +902,14 @@ struct HubInner {
 }
 
 impl HubInner {
+    /// Architecture of `game`'s live network, if one is attached.
+    fn live_net_config(&self, game: LabGame) -> Option<AlphaZeroNetConfig> {
+        match game {
+            LabGame::Ttt => self.ttt_context.as_ref().map(|c| c.net_config),
+            LabGame::Uttt => self.uttt_context.as_ref().map(|c| c.net_config),
+        }
+    }
+
     fn state_for(&self, game: LabGame) -> &GameLabState {
         match game {
             LabGame::Ttt => &self.ttt_state,
@@ -1240,12 +1259,8 @@ impl TelemetryHub {
     pub fn discover_models(&self) -> Vec<ModelInfo> {
         let guard = self.inner.lock().expect("telemetry mutex poisoned");
         let game = guard.active_game;
-        let has_live = match game {
-            LabGame::Ttt => guard.ttt_context.is_some(),
-            LabGame::Uttt => guard.uttt_context.is_some(),
-        };
         let iter = guard.state_for(game).current_iteration;
-        discover_game_models(game, has_live, iter)
+        discover_game_models(game, guard.live_net_config(game).as_ref(), iter)
     }
 
     /// Runs a fast empirical timing calibration for `game` (`Tic-Tac-Toe` or `Ultimate Tic-Tac-Toe`),
@@ -1318,6 +1333,10 @@ impl TelemetryHub {
 
         let a_is_az = cfg_a.engine == "alphazero";
         let b_is_az = cfg_b.engine == "alphazero";
+        let uses_utttai = cfg_a.engine == "utttai" || cfg_b.engine == "utttai";
+        if uses_utttai && game != LabGame::Uttt {
+            return Err("the uttt.ai engine plays only Ultimate Tic-Tac-Toe".to_string());
+        }
 
         let record = match game {
             LabGame::Ttt => {
@@ -1397,15 +1416,17 @@ impl TelemetryHub {
                     }
                 }
 
+                let utttai = if uses_utttai { Some(UtttAiNet::load()?) } else { None };
                 let svc_a_ref = svc_a.as_deref();
                 let svc_b_ref = svc_b.as_deref();
+                let utttai_ref = utttai.as_ref();
                 let factory_a =
                     |g: &UtttGame, s: u64| -> Box<dyn Player<UltimateTicTacToe, 2> + '_> {
-                        build_uttt_player(cfg_a, svc_a_ref, g, s)
+                        build_uttt_player(cfg_a, svc_a_ref, utttai_ref, g, s)
                     };
                 let factory_b =
                     |g: &UtttGame, s: u64| -> Box<dyn Player<UltimateTicTacToe, 2> + '_> {
-                        build_uttt_player(cfg_b, svc_b_ref, g, s)
+                        build_uttt_player(cfg_b, svc_b_ref, utttai_ref, g, s)
                     };
 
                 let openings = UltimateTicTacToe::eval_openings(games / 2);
@@ -1448,7 +1469,7 @@ impl TelemetryHub {
             LabGame::Uttt => guard.uttt_context.as_ref().map(|c| c.net_config.size()),
         };
         let knobs_effective = effective_knobs_json(game, &st.knobs, live_size);
-        let models = discover_game_models(game, live_net.is_some(), st.current_iteration);
+        let models = discover_game_models(game, guard.live_net_config(game).as_ref(), st.current_iteration);
         let models_json = models
             .iter()
             .map(ModelInfo::to_json)
@@ -1827,6 +1848,7 @@ fn calibrate_ttt(ctx: Option<&ModelContext<27, 9, 2>>) -> Result<CalibrationRepo
         mcts_us_per_sim_4tree,
         tree_minimax_us_per_eval,
         minimax_depths,
+        utttai_us_per_sim: 0.0,
     })
 }
 
@@ -1943,6 +1965,13 @@ fn calibrate_uttt(ctx: Option<&ModelContext<{ ultimate_ttt::INPUT_SIZE }, 81, 2>
         mcts_us_per_sim_4tree,
         tree_minimax_us_per_eval,
         minimax_depths,
+        utttai_us_per_sim: UtttAiNet::load().map_or(0.0, |net| {
+            const SIMS: usize = 64;
+            let mut player = net.player(root, SIMS, 0);
+            let start = Instant::now();
+            player.choose_move();
+            start.elapsed().as_secs_f32() * 1e6 / SIMS as f32
+        }),
     })
 }
 
@@ -2035,6 +2064,7 @@ fn build_ttt_player<'a>(
 fn build_uttt_player<'a>(
     cfg: &'a TttEngineConfig,
     service: Option<&'a InferenceService<NetEvaluator<{ ultimate_ttt::INPUT_SIZE }, 81, 2>, { ultimate_ttt::INPUT_SIZE }, 81, 2>>,
+    utttai: Option<&UtttAiNet>,
     game: &UtttGame,
     seed: u64,
 ) -> Box<dyn Player<UltimateTicTacToe, 2> + 'a> {
@@ -2115,19 +2145,63 @@ fn build_uttt_player<'a>(
                 .with_opening_moves(cfg.opening_moves);
             Box::new(AlphaZeroPlayer::new(*game, svc, az_cfg))
         }
+        "utttai" => Box::new(utttai.expect("uttt.ai engine requires its network").player(*game, cfg.sims, seed)),
         _ => Box::new(RandomPlayer::new(*game, seed)),
     }
 }
 
-/// File names of `game`'s checkpoints in the checkpoint folder.
-fn disk_checkpoints(game: LabGame) -> Vec<String> {
-    discover_game_models(game, false, 0).into_iter().filter(|m| m.kind == "disk").map(|m| m.id).collect()
+/// `(file name, size in bytes)` of `game`'s checkpoints in the checkpoint folder.
+fn game_checkpoints(game: LabGame) -> impl Iterator<Item = (String, u64)> {
+    checkpoints::list().into_iter().filter(move |(name, _)| name.starts_with("uttt_") == (game == LabGame::Uttt))
 }
 
-fn discover_game_models(game: LabGame, has_live: bool, current_iter: usize) -> Vec<ModelInfo> {
+/// File names of `game`'s checkpoints in the checkpoint folder.
+fn disk_checkpoints(game: LabGame) -> Vec<String> {
+    game_checkpoints(game).map(|(name, _)| name).collect()
+}
+
+/// `compute()`, remembered under `key` for the life of the process.
+fn memoized(key: String, compute: impl FnOnce() -> String) -> String {
+    static CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+    if let Some(hit) = CACHE.lock().expect("cache mutex poisoned").get(&key) {
+        return hit.clone();
+    }
+    let value = compute();
+    CACHE.lock().expect("cache mutex poisoned").insert(key, value.clone());
+    value
+}
+
+/// [`checkpoints::describe`] for `game`; memoized, since it builds the network to count parameters.
+fn net_architecture(game: LabGame, config: &AlphaZeroNetConfig) -> String {
+    let key = format!("{}:{}", game.as_str(), serde_json::to_string(config).unwrap_or_default());
+    memoized(key, || match game {
+        LabGame::Ttt => checkpoints::describe::<TicTacToe, 27, 9, 2>(config),
+        LabGame::Uttt => checkpoints::describe::<UltimateTicTacToe, { ultimate_ttt::INPUT_SIZE }, 81, 2>(config),
+    })
+}
+
+/// The architecture of checkpoint `name`; memoized by name and size, since a file without
+/// metadata is matched against the presets by loading it.
+fn checkpoint_architecture(game: LabGame, name: &str, size_bytes: u64) -> String {
+    memoized(format!("{}:{name}:{size_bytes}", game.as_str()), || {
+        let path = checkpoints::dir().join(name);
+        let config = match game {
+            LabGame::Ttt => checkpoints::net_config::<TicTacToe, 27, 9, 2>(&path),
+            LabGame::Uttt => {
+                checkpoints::net_config::<UltimateTicTacToe, { ultimate_ttt::INPUT_SIZE }, 81, 2>(&path)
+            }
+        };
+        config.map_or_else(|_| "unknown".to_string(), |c| net_architecture(game, &c))
+    })
+}
+
+/// The models `game` offers: the live network (`live`, if one is attached), untrained weights of
+/// its architecture, and the checkpoints on disk.
+fn discover_game_models(game: LabGame, live: Option<&AlphaZeroNetConfig>, current_iter: usize) -> Vec<ModelInfo> {
     let mut list = Vec::new();
     let g_str = game.as_str();
-    if has_live {
+    let live_architecture = live.map_or_else(|| "unknown".to_string(), |c| net_architecture(game, c));
+    if live.is_some() {
         list.push(ModelInfo {
             id: "live".to_string(),
             kind: "live",
@@ -2138,6 +2212,7 @@ fn discover_game_models(game: LabGame, has_live: bool, current_iter: usize) -> V
                 game.title(),
                 current_iter
             ),
+            architecture: live_architecture.clone(),
         });
     }
     list.push(ModelInfo {
@@ -2146,19 +2221,18 @@ fn discover_game_models(game: LabGame, has_live: bool, current_iter: usize) -> V
         game: g_str,
         size_bytes: 0,
         description: format!("Untrained Random {} Weights (Iter 0 Baseline)", game.title()),
+        architecture: live_architecture,
     });
 
-    for (name, size_bytes) in checkpoints::list() {
-        let belongs_to_uttt = name.starts_with("uttt_");
-        if belongs_to_uttt == (game == LabGame::Uttt) {
-            list.push(ModelInfo {
-                id: name,
-                kind: "disk",
-                game: g_str,
-                size_bytes,
-                description: format!("Saved {} checkpoint on disk", game.title()),
-            });
-        }
+    for (name, size_bytes) in game_checkpoints(game) {
+        list.push(ModelInfo {
+            architecture: checkpoint_architecture(game, &name, size_bytes),
+            id: name,
+            kind: "disk",
+            game: g_str,
+            size_bytes,
+            description: format!("Saved {} checkpoint on disk", game.title()),
+        });
     }
     list
 }
@@ -3537,6 +3611,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           <th>Model ID</th>
           <th>Kind</th>
           <th>Size</th>
+          <th>Architecture</th>
           <th>Description</th>
           <th>Actions</th>
         </tr>
@@ -3595,6 +3670,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           <option value="tree-minimax">Tree-Minimax (Arena Subtree Reuse)</option>
           <option value="minimax">Recursive Minimax (Alpha-Beta)</option>
           <option value="random">Random Player (Baseline)</option>
+          <option value="utttai" class="uttt-only">uttt.ai (Its Network + Search)</option>
         </select>
       </div>
 
@@ -3683,6 +3759,13 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           </select>
         </div>
       </div>
+
+      <div id="a-params-utttai" class="engine-params knobs-grid hidden">
+        <div class="knob-item" title="Root visits per move. The subtree of the played move is kept, so earlier visits count. uttt.ai plays 1000 on desktops, 100 on phones.">
+          <label>Simulations / Move</label>
+          <input type="number" id="a-utttai-sims" value="1000" min="1" max="50000" step="100" oninput="updateEstimatedTimes()">
+        </div>
+      </div>
     </div>
 
     <!-- ENGINE B -->
@@ -3699,6 +3782,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           <option value="tree-minimax">Tree-Minimax (Arena Subtree Reuse)</option>
           <option value="minimax">Recursive Minimax (Alpha-Beta)</option>
           <option value="random">Random Player (Baseline)</option>
+          <option value="utttai" class="uttt-only">uttt.ai (Its Network + Search)</option>
         </select>
       </div>
 
@@ -3785,6 +3869,13 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
             <option value="true" selected>Enabled (Board Heuristic)</option>
             <option value="false">Disabled (Terminal Only)</option>
           </select>
+        </div>
+      </div>
+
+      <div id="b-params-utttai" class="engine-params knobs-grid hidden">
+        <div class="knob-item" title="Root visits per move. The subtree of the played move is kept, so earlier visits count. uttt.ai plays 1000 on desktops, 100 on phones.">
+          <label>Simulations / Move</label>
+          <input type="number" id="b-utttai-sims" value="1000" min="1" max="50000" step="100" oninput="updateEstimatedTimes()">
         </div>
       </div>
     </div>
@@ -4060,7 +4151,7 @@ function renderDashboard(d) {
   document.getElementById('cal-game-label').textContent = title;
   document.getElementById('match-game-label').textContent = title;
   document.getElementById('hist-game-label').textContent = title;
-
+  document.querySelectorAll('option.uttt-only').forEach(o => { o.hidden = activeGame !== 'uttt'; });
 
   document.getElementById('device-badge').textContent = 'Device: ' + d.device_name;
   document.getElementById('net-badge').textContent = 'Network: ' + (d.live_net || '–');
@@ -4310,7 +4401,7 @@ function clearCanvas(id) {
 }
 
 function renderModels(models) {
-  const sig = activeGame + ':' + models.map(m => `${m.id}:${m.size_bytes}:${m.description}`).join('|');
+  const sig = activeGame + ':' + models.map(m => `${m.id}:${m.size_bytes}:${m.architecture}:${m.description}`).join('|');
   if (sig !== modelsSignature) {
     modelsSignature = sig;
     const tbody = document.getElementById('models-tbody');
@@ -4329,6 +4420,7 @@ function renderModels(models) {
         <td><b>${m.id}</b></td>
         <td><span class="badge">${m.kind}</span></td>
         <td>${szText}</td>
+        <td style="white-space:nowrap">${m.architecture}</td>
         <td style="color:var(--muted)">${m.description}</td>
         <td>${actions}</td>
       `;
@@ -4388,6 +4480,10 @@ function estimateEngineUs(prefix) {
     const trees = parseInt(document.getElementById(`${prefix}-az-trees`).value, 10) || 1;
     const perSim = trees > 1 ? cal.alphazero_us_per_sim_4tree : cal.alphazero_us_per_sim_1tree;
     return sims * trees * perSim;
+  }
+  if (eng === 'utttai') {
+    const sims = parseInt(document.getElementById(`${prefix}-utttai-sims`).value, 10) || 1;
+    return cal.utttai_us_per_sim ? sims * cal.utttai_us_per_sim : null;
   }
   if (eng === 'mcts') {
     const sims = parseInt(document.getElementById(`${prefix}-mcts-sims`).value, 10) || 1;
@@ -4571,6 +4667,7 @@ function updateEngineForm(prefix) {
   document.getElementById(`${prefix}-params-mcts`).classList.toggle('hidden', eng !== 'mcts');
   document.getElementById(`${prefix}-params-tm`).classList.toggle('hidden', eng !== 'tree-minimax');
   document.getElementById(`${prefix}-params-mm`).classList.toggle('hidden', eng !== 'minimax');
+  document.getElementById(`${prefix}-params-utttai`).classList.toggle('hidden', eng !== 'utttai');
   updateEstimatedTimes();
 }
 
@@ -4597,6 +4694,8 @@ function collectEngineConfig(prefix) {
   } else if (eng === 'minimax') {
     out[`${prefix}_depth`] = parseInt(document.getElementById(`${prefix}-mm-depth`).value, 10);
     out[`${prefix}_use_heuristic`] = document.getElementById(`${prefix}-mm-heur`).value === 'true';
+  } else if (eng === 'utttai') {
+    out[`${prefix}_sims`] = parseInt(document.getElementById(`${prefix}-utttai-sims`).value, 10);
   }
   return out;
 }
