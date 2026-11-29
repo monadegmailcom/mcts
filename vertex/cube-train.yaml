@@ -1,10 +1,12 @@
-# Vertex AI custom job: a long cube training run on the T4 (see docs/vertex-ai.md).
+# Vertex AI custom job: a long cube training run on the L4 (see docs/vertex-ai.md).
 # Replace IMAGE_TAG with the short commit hash of the image build, and set init/save/minutes.
+# Started again with the same save, the run continues where it stopped (weights, iteration count,
+# replay buffer). Steer it between iterations with gs://rosi-487402-mcts/checkpoints/<save>.control.
 workerPoolSpecs:
   - replicaCount: 1
     machineSpec:
-      machineType: n1-standard-8
-      acceleratorType: NVIDIA_TESLA_T4
+      machineType: g2-standard-8
+      acceleratorType: NVIDIA_L4
       acceleratorCount: 1
     containerSpec:
       imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
@@ -13,9 +15,11 @@ workerPoolSpecs:
         - backend=tch
         - init=rubiks_run1_iter0030.safetensors
         - save=rubiks_vertex_run1
-        # Training time; evaluations come on top (about 10% at eval_every=5).
+        # The run's total training time; evaluations come on top (about 10% at eval_every=5).
         - minutes=480
         - eval_every=5
+        - snapshot_every=25
+        - buffer_every=10
       env:
         - name: MCTS_CHECKPOINT_DIR
           value: /gcs/rosi-487402-mcts/checkpoints

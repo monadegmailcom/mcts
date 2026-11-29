@@ -27,6 +27,9 @@ pub struct ReplayBuffer<const G: usize, const P: usize, const N: usize> {
     held_out: VecDeque<TrainingPosition<G, P, N>>,
 }
 
+/// The first bytes of a [`ReplayBuffer::save`] file.
+const BUFFER_MAGIC: &[u8; 8] = b"MCTSRB01";
+
 /// [`ReplayBuffer::add_games`] holds out every `HELD_OUT_EVERY`-th game (2%).
 const HELD_OUT_EVERY: usize = 50;
 /// Held-out positions kept (the newest), about 8 UTTT iterations of 1024 games.
@@ -194,6 +197,63 @@ impl<const G: usize, const P: usize, const N: usize> ReplayBuffer<G, P, N> {
         self.buffer.clear();
         self.held_out.clear();
         self.write_pos = 0;
+    }
+
+    /// Writes the positions (held-out ones too) to `path`, oldest first, through a temporary file
+    /// that replaces `path` at the end. Symmetries are not saved; they belong to the game.
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let tmp = path.with_extension("tmp");
+        let mut out = std::io::BufWriter::with_capacity(1 << 23, std::fs::File::create(&tmp)?);
+        out.write_all(BUFFER_MAGIC)?;
+        // A full ring's oldest position sits at the write cursor.
+        let (newest, oldest) = self.buffer.split_at(if self.buffer.len() == self.capacity { self.write_pos } else { 0 });
+        for n in [G, P, N, self.capacity, self.buffer.len(), self.held_out.len()] {
+            out.write_all(&(n as u64).to_le_bytes())?;
+        }
+        for pos in oldest.iter().chain(newest).chain(&self.held_out) {
+            for x in pos.state.iter().chain(&pos.policy).chain(&pos.value) {
+                out.write_all(&x.to_le_bytes())?;
+            }
+        }
+        out.into_inner().map_err(std::io::IntoInnerError::into_error)?.sync_all()?;
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Replaces the positions with those [`Self::save`]d at `path`, keeping this buffer's
+    /// capacity (the newest positions if the file holds more) and symmetries.
+    pub fn load(&mut self, path: &Path) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind, Read};
+        let mut input = std::io::BufReader::with_capacity(1 << 23, std::fs::File::open(path)?);
+        let mut magic = [0u8; 8];
+        input.read_exact(&mut magic)?;
+        let mut header = [0u64; 6];
+        for n in &mut header {
+            let mut bytes = [0u8; 8];
+            input.read_exact(&mut bytes)?;
+            *n = u64::from_le_bytes(bytes);
+        }
+        let [g, p, n, capacity, len, held_out] = header.map(|n| n as usize);
+        if &magic != BUFFER_MAGIC || (g, p, n) != (G, P, N) || len > capacity {
+            return Err(Error::new(ErrorKind::InvalidData, format!("{} is not a replay buffer of this game", path.display())));
+        }
+        let mut bytes = vec![0u8; (G + P + N) * 4];
+        let mut read = || -> std::io::Result<TrainingPosition<G, P, N>> {
+            input.read_exact(&mut bytes)?;
+            let mut x = bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b));
+            Ok(TrainingPosition {
+                state: std::array::from_fn(|_| x.next().unwrap_or_default()),
+                policy: std::array::from_fn(|_| x.next().unwrap_or_default()),
+                value: std::array::from_fn(|_| x.next().unwrap_or_default()),
+            })
+        };
+        let buffer = (0..len).map(|_| read()).collect::<std::io::Result<Vec<_>>>()?;
+        let held = (0..held_out).map(|_| read()).collect::<std::io::Result<VecDeque<_>>>()?;
+        let wanted = self.capacity;
+        (self.buffer, self.held_out, self.capacity) = (buffer, held, capacity);
+        self.write_pos = len % capacity;
+        self.set_capacity(wanted);
+        Ok(())
     }
 
     /// Uniformly samples `batch_size` positions into contiguous flat buffers
@@ -692,6 +752,30 @@ mod tests {
         assert_eq!(tags(&buf), vec![5.0, 6.0, 7.0]);
         buf.push(tagged(8.0));
         assert_eq!(tags(&buf), vec![6.0, 7.0, 8.0]);
+    }
+
+    #[test]
+    fn replay_buffer_save_and_load_continue_the_ring() {
+        let mut buf = ReplayBuffer::<1, 1, 1>::new(4);
+        for i in 0..6 {
+            buf.push(tagged(i as f32)); // ring holds 2,3,4,5; the cursor is on 2
+        }
+        buf.held_out.push_back(tagged(9.0));
+        let path = std::env::temp_dir().join(format!("mcts_buffer_test_{}.bin", std::process::id()));
+        buf.save(&path).unwrap();
+
+        let mut loaded = ReplayBuffer::<1, 1, 1>::new(4);
+        loaded.load(&path).unwrap();
+        assert_eq!(tags(&loaded), vec![2.0, 3.0, 4.0, 5.0]);
+        assert_eq!(loaded.held_out().iter().map(|p| p.state[0]).collect::<Vec<_>>(), vec![9.0]);
+        loaded.push(tagged(6.0));
+        assert_eq!(tags(&loaded), vec![3.0, 4.0, 5.0, 6.0], "the oldest position goes first");
+
+        let mut smaller = ReplayBuffer::<1, 1, 1>::new(2);
+        smaller.load(&path).unwrap();
+        assert_eq!(tags(&smaller), vec![4.0, 5.0], "a smaller buffer keeps the newest");
+        assert!(ReplayBuffer::<2, 1, 1>::new(4).load(&path).is_err(), "another game's buffer is rejected");
+        std::fs::remove_file(&path).unwrap();
     }
 
     use crate::alphazero::{AlphaZeroConfig, AlphaZeroPlayer, SelfPlayConfig, run_self_play};

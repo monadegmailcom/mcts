@@ -33,7 +33,7 @@ RUN curl -fsSL -o /tmp/libtorch.zip "$LIBTORCH_URL" \
 # reuse the image's compiled kernels.
 ENV LIBTORCH=/opt/libtorch LIBTORCH_BYPASS_VERSION_CHECK=1 CUDA_COMPUTE_CAP=80
 
-COPY docker/entrypoint.sh docker/mcts-lab docker/mcts-build /usr/local/bin/
+COPY docker/entrypoint.sh docker/mcts-lab docker/mcts-build docker/rubiks-sweep /usr/local/bin/
 WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src src

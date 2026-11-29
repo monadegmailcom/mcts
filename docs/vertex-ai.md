@@ -1,24 +1,31 @@
 # Training the cube on Vertex AI
 
-The RunPod image ([Dockerfile](../Dockerfile)) also runs as a Vertex AI custom job. The job
-replaces the image's start command (SSH server + Browser Lab) with the headless `train_rubiks`
-and ends when it does. There is no lab UI: progress goes to the job's log, checkpoints to a
-bucket.
+The RunPod image ([Dockerfile](../Dockerfile)) also runs as a Vertex AI custom job. A job
+replaces the image's start command (SSH server + Browser Lab) with a headless command and ends
+when it does. There is no lab UI and no SSH: progress goes to the job's log, and everything a run
+keeps goes to a bucket.
 
 | | |
 |---|---|
 | Project | `rosi-487402`, region `europe-west4` |
-| GPU quota | 1 × NVIDIA T4 for custom training |
-| Machine | `n1-standard-8` (8 vCPUs, 30 GB) + 1 T4 |
+| GPU quota | 1 × NVIDIA T4 granted; 1 × NVIDIA L4 requested (see [GPU](#gpu)) |
+| Machine | `g2-standard-8` (8 vCPUs, 32 GB) + 1 L4 |
 | Bucket | `gs://rosi-487402-mcts`, mounted in the job at `/gcs/rosi-487402-mcts` |
 | Image | `europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:<commit>` |
-| Job configs | [vertex/cube-test.yaml](../vertex/cube-test.yaml), [vertex/cube-train.yaml](../vertex/cube-train.yaml) |
+| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml) |
+
+The plan has three stages:
+
+1. **Test** (10 minutes): does the image run on the L4, and how fast?
+2. **Engine sweep** (1–2 hours): which inference batch, workers, games in flight and threads suit
+   this machine.
+3. **Training**: a long run with the chosen settings, steered through the control file.
 
 ## Setup (done once, Nov 29, 2026)
 
 - APIs: Vertex AI, Cloud Storage and Artifact Registry are enabled.
 - **Bucket** `gs://rosi-487402-mcts` in `europe-west4`: uniform bucket-level access, public access
-  prevented, the default 7-day soft delete.
+  prevented, the default 7-day soft delete (see [Cost](#cost-unverified)).
 - **Artifact Registry** repository `ghcr` in `europe-west4`: a *remote* repository with upstream
   `https://ghcr.io`. Vertex pulls `…/ghcr/monadegmailcom/mcts-runpod:<tag>` through it. On the
   first pull it fetches the image from GitHub and keeps a copy (about 12 GB stored), so there is
@@ -27,23 +34,49 @@ bucket.
   (`service-712444180505@gcp-sa-aiplatform-cc.iam.gserviceaccount.com`), whose project role can
   already download from Artifact Registry and read and write objects in the project's buckets.
 
-## Before the first job
+## GPU
 
-1. **Build the image** with `train_rubiks` in it ([docker/mcts-build](../docker/mcts-build)
-   builds both binaries). Push the commit, then:
+- **T4** (`n1-standard-8` + `NVIDIA_TESLA_T4`): quota 1 in `europe-west4`. The first test job
+  waited 36 minutes and then failed with "Resources are insufficient in region: europe-west4":
+  Google had no T4 free. No machine was allocated.
+- **L4** (`g2-standard-8` + `NVIDIA_L4`): quota requested on Nov 29, 2026 (Cloud Quotas
+  preference `vertex-l4-europe-west4`, 1 GPU, quota `CustomModelTrainingL4GPUsPerProjectPerRegion`).
+  The L4 exists in all three `europe-west4` zones. The job configs use it. Check the request:
+
+  ```bash
+  gcloud alpha quotas preferences describe vertex-l4-europe-west4 --project=rosi-487402 --format="yaml(quotaConfig)"
+  ```
+
+  `grantedValue: '1'` means approved. To go back to the T4, change `machineType` and
+  `acceleratorType` in the configs.
+- The configs use backend `tch`. On the L4 (compute capability 8.9) candle's kernels, compiled
+  for 8.0, should run too (untested); on the T4 (7.5) they don't.
+- `g2-standard-12` or `-16` give the L4 more CPU cores for self-play threads, at a higher price.
+
+## Before a job
+
+1. **Build the image** from `main` once the commit is pushed:
 
    ```bash
    gh workflow run docker.yml
    ```
 
    The image tag is the commit's short hash (`git rev-parse --short=7 HEAD`).
-2. **Upload the starting checkpoint:**
+2. **Make the new tag known to the remote repository.** Vertex checks that the image exists before
+   it starts a job, and the repository only knows tags it has fetched. Fetching the manifest (a few
+   KB) is enough; the layers follow on the job's first pull:
+
+   ```bash
+   curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer $(gcloud auth print-access-token)" -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json" https://europe-west4-docker.pkg.dev/v2/rosi-487402/ghcr/monadegmailcom/mcts-runpod/manifests/<tag>
+   ```
+
+3. **Upload the starting checkpoint** (once):
 
    ```bash
    gcloud storage cp checkpoints/rubiks_run1_iter0030.safetensors gs://rosi-487402-mcts/checkpoints/
    ```
 
-3. **Put the tag into the job config:** replace `IMAGE_TAG` in the YAML file.
+4. **Put the tag into the job config:** replace `IMAGE_TAG` in the YAML file.
 
 ## Running a job
 
@@ -61,25 +94,85 @@ gcloud ai custom-jobs cancel <job-id> --region=europe-west4
 
 - **Billing starts** when the machine is provisioned, image pull included, and ends with the job.
   `scheduling.timeout` in each config caps a job that hangs.
-- **The first test job** (10 training minutes, 3 iterations) answers two questions:
-  - Does the CUDA 12.8 image run on the T4? The log's device line must name CUDA. `train_rubiks`
-    falls back to the CPU silently when it sees no GPU.
-  - How fast is it? Compare the sims/s and seconds per iteration with the M4 (110–140k sims/s,
-    about 80 s per iteration without evaluation).
-- **Backend `tch` only:** the image compiles candle's CUDA kernels for compute capability 8.0;
-  the T4 has 7.5.
-- **Checkpoints** go to `gs://rosi-487402-mcts/checkpoints/<save>.safetensors` after every
-  iteration, so a cancelled job loses at most one iteration. Continue with `init=<save>.safetensors`.
+- **Every job starts on a fresh machine** and pulls the image again, from the repository in the
+  same region. Only the bucket persists between jobs.
+- **The device line** at the start of the log must name CUDA: `train_rubiks` falls back to the
+  CPU silently when it sees no GPU.
+
+## A training run
+
+`train_rubiks save=<name>` keeps its run in the checkpoint folder, here
+`gs://rosi-487402-mcts/checkpoints/`:
+
+| File | Written |
+|---|---|
+| `<name>.safetensors` | the weights, after every iteration |
+| `<name>_iter<NNNN>.safetensors` | a snapshot every `snapshot_every` iterations |
+| `<name>.iterations.jsonl` | one JSON record per iteration: self-play rounds, losses, throughput, the evaluation when there was one |
+| `<name>.buffer` | the replay buffer, every `buffer_every` iterations and at the end (about 0.7 GB at 500k positions) |
+| `<name>.control` | by you, see below |
+
+**Restarting continues the run.** A job started again with the same `save` loads the weights, the
+iteration count, the training time and the replay buffer, and ignores `init`. `minutes` is the
+run's total. A cancelled job loses the iterations since the last buffer save from the buffer, and
+at most one iteration of training.
+
+**The control file** steers a running job without a restart. `train_rubiks` reads
+`<name>.control` before every iteration: `key=value` options that override the job's arguments,
+`#` starts a comment.
+
+```bash
+echo "lr=0.0003 eval_every=10" | gcloud storage cp - gs://rosi-487402-mcts/checkpoints/rubiks_vertex_run1.control
+```
+
+- Every option except `backend`, `device`, `infer_batch`, `infer_workers`, `save` and `init` can
+  change: learning rate, sims, games, train steps, evaluation, `first_round`, `discount`,
+  `minutes`, `snapshot_every`, `buffer_every`.
+- `stop=1` ends the job cleanly after the current iteration, buffer saved. Remove it before
+  starting the run again.
+- A file that doesn't parse is ignored with a warning in the log; the job keeps its settings.
+
+**Analysing:** download the records and snapshots, e.g.
+
+```bash
+gcloud storage cp gs://rosi-487402-mcts/checkpoints/rubiks_vertex_run1.iterations.jsonl .
+```
+
+A snapshot loads into the local lab with **Load → Live** after copying it to `checkpoints/`.
+
+## The engine sweep
+
+[vertex/cube-sweep.yaml](../vertex/cube-sweep.yaml) runs [docker/rubiks-sweep](../docker/rubiks-sweep):
+4 iterations of `train_rubiks` per configuration (the first is warm-up), all from the same
+checkpoint, with the runs' files kept on the machine. It writes one line per configuration to
+`gs://rosi-487402-mcts/sweeps/<time>.txt`: seconds of self-play and SGD per iteration, games per
+training minute, sims/s and the mean inference batch. The standard list varies inference workers,
+inference batch, games in flight, self-play threads and games per iteration; arguments after the
+checkpoint replace it.
+
+The lab's sweep (`experiments/engine_sweep.py`) needs the lab's HTTP API, which a Vertex job
+doesn't expose, and Python, which the image doesn't have. `train_during_self_play` exists only in
+the lab, so the cube sweep doesn't cover it.
 
 ## Cost (unverified)
 
 List prices were not checked. As a rough guide: a T4 plus `n1-standard-8` for Vertex training is
-in the order of $1 per hour, so the test job costs well under $1, image pull included. The cached
-image in Artifact Registry costs about $1 per month; checkpoints in the bucket cost cents.
+in the order of $1 per hour, an L4 plus `g2-standard-8` somewhat more; each job adds its startup (provisioning and image pull, several
+minutes). The cached image in Artifact Registry costs about $1 per month.
+
+**Soft delete** keeps every overwritten or deleted object for 7 days, billed as storage. A long
+run overwrites the weights (54 MB) every iteration and the buffer (0.7 GB) every `buffer_every`
+iterations, so it can keep a few hundred GB in soft delete, a few dollars per month. Turning soft
+delete off for this bucket avoids that:
+
+```bash
+gcloud storage buckets update gs://rosi-487402-mcts --clear-soft-delete
+```
 
 ## Open questions
 
-- Whether one T4 with 4 physical cores is faster than the M4 at all. The test job tells.
+- Whether the L4 quota is granted.
+- Whether one L4 with 4 physical cores is faster than the M4. The test job tells.
 - The `latest` tag: the workflow tags every build `latest`, whichever branch it builds. Vertex
   jobs use commit tags and are not affected, but a RunPod pod started from `latest` would run
   whatever branch was built last.

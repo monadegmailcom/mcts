@@ -1,0 +1,24 @@
+# Vertex AI custom job: the engine sweep for the cube on the L4 (see docs/vertex-ai.md).
+# Runs train_rubiks for 4 iterations per configuration (docker/rubiks-sweep has the standard
+# list) and writes the summaries to gs://rosi-487402-mcts/sweeps/<time>.txt.
+# Replace IMAGE_TAG with the short commit hash of the image build.
+workerPoolSpecs:
+  - replicaCount: 1
+    machineSpec:
+      machineType: g2-standard-8
+      acceleratorType: NVIDIA_L4
+      acceleratorCount: 1
+    containerSpec:
+      imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
+      command: [rubiks-sweep]
+      # The checkpoint to start every configuration from; more arguments replace the standard
+      # list, e.g. "2 workers:infer_workers=2" "big batch:infer_batch=1024,in_flight=2048".
+      args: [rubiks_run1_iter0030.safetensors]
+      env:
+        - name: MCTS_CHECKPOINT_DIR
+          value: /gcs/rosi-487402-mcts/checkpoints
+        # Options for every configuration: self-play from round 7 as in a continued run.
+        - name: SWEEP_ARGS
+          value: backend=tch iterations=4 eval_every=0 first_round=7
+scheduling:
+  timeout: 10800s

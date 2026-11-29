@@ -1,11 +1,11 @@
-# Vertex AI custom job: a short test of the image on the T4 (see docs/vertex-ai.md).
-# Checks that the CUDA 12.8 image runs on the T4's driver and measures the throughput.
+# Vertex AI custom job: a short test of the image on the L4 (see docs/vertex-ai.md).
+# Checks that the CUDA 12.8 image runs on the L4's driver and measures the throughput.
 # Replace IMAGE_TAG with the short commit hash of the image build.
 workerPoolSpecs:
   - replicaCount: 1
     machineSpec:
-      machineType: n1-standard-8
-      acceleratorType: NVIDIA_TESLA_T4
+      machineType: g2-standard-8
+      acceleratorType: NVIDIA_L4
       acceleratorCount: 1
     containerSpec:
       imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Engine sweep for the Rubik's cube on the machine it runs on (e.g. a Vertex AI job, see
+# docs/vertex-ai.md): runs `train_rubiks` for a few iterations per configuration, all from the
+# same checkpoint, and collects each run's `summary:` line (seconds per iteration, games per
+# train-minute, sims/s, mean inference batch; the first iteration is warm-up).
+#
+# Usage: rubiks-sweep <checkpoint> [name:key=value,key=value ...]
+#   <checkpoint>  a file in $MCTS_CHECKPOINT_DIR (the bucket); runs and their weights stay local
+#   configs       train_rubiks options per configuration; without any, the standard sweep below
+# Environment: SWEEP_ARGS (options for every run, default below), SWEEP_RESULTS (results file,
+# default $MCTS_CHECKPOINT_DIR/../sweeps/<time>.txt).
+set -euo pipefail
+
+init="${1:?usage: rubiks-sweep <checkpoint> [name:key=value,... ...]}"
+shift
+configs=("$@")
+if [[ ${#configs[@]} -eq 0 ]]; then
+    configs=(
+        "baseline:"
+        "2 inference workers:infer_workers=2"
+        "3 inference workers:infer_workers=3"
+        "infer batch 256:infer_batch=256"
+        "infer batch 1024:infer_batch=1024"
+        "1024 games in flight:in_flight=1024"
+        "2048 games in flight:in_flight=2048"
+        "4 self-play threads:threads=4"
+        "8 self-play threads:threads=8"
+        "1024 games, 1000 steps:games=1024,steps=1000"
+    )
+fi
+common="${SWEEP_ARGS:-iterations=4 eval_every=0 first_round=7}"
+bucket="${MCTS_CHECKPOINT_DIR:?MCTS_CHECKPOINT_DIR must name the folder holding the checkpoint}"
+results="${SWEEP_RESULTS:-$(dirname "$bucket")/sweeps/$(date -u +%Y%m%d-%H%M%S).txt}"
+mkdir -p "$(dirname "$results")"
+
+# The runs write their weights, records and buffers locally, not into the bucket.
+work="$(mktemp -d)"
+cp "$bucket/$init" "$work/"
+export MCTS_CHECKPOINT_DIR="$work" OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+
+echo "Sweep from $init with: $common" | tee "$results"
+for i in "${!configs[@]}"; do
+    name="${configs[$i]%%:*}"
+    options="${configs[$i]#*:}"
+    echo "=== $name: ${options:-defaults}"
+    # shellcheck disable=SC2086  # $common and the options are word lists on purpose
+    summary="$(train_rubiks init="$init" save="sweep$i" $common ${options//,/ } 2>&1 | tee /dev/stderr | grep '^summary:' || echo 'summary: failed')"
+    echo "$name (${options:-defaults}) ${summary#summary: }" | tee -a "$results"
+done
+echo "Results: $results"
