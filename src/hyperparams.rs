@@ -47,6 +47,10 @@ pub struct AlphaZeroHyperparams {
     /// averaged weights shows how much the learning rate's step noise costs (see
     /// [`crate::training::AlphaZeroTrainer::held_out_losses`]).
     pub ewa_window: usize,
+    /// Run the SGD of an iteration while its games are played instead of after them (libtorch
+    /// only). The SGD then trains on the positions of the earlier iterations, and the games play
+    /// with the weights published before, one iteration older than in sequence.
+    pub train_during_self_play: bool,
     // --- Network size ---
     /// Residual blocks of a *fresh* network (`0` = the architecture's default). Takes effect when
     /// a network is created: Reset in the live lab, or the start of an experiment. A loaded
@@ -85,6 +89,7 @@ impl AlphaZeroHyperparams {
         weight_decay: 1e-4,
         buffer_capacity: 100_000,
         ewa_window: 2_000,
+        train_during_self_play: false,
         net_blocks: 0,
         net_width: 0,
         eval_games: 40,

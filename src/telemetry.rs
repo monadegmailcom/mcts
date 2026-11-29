@@ -379,6 +379,7 @@ impl LiveKnobs {
                 "\"weight_decay\":{:.6},",
                 "\"buffer_capacity\":{},",
                 "\"ewa_window\":{},",
+                "\"train_during_self_play\":{},",
                 "\"net_blocks\":{},",
                 "\"net_width\":{},",
                 "\"eval_games\":{},",
@@ -406,6 +407,7 @@ impl LiveKnobs {
             self.weight_decay,
             self.buffer_capacity,
             self.ewa_window,
+            self.train_during_self_play,
             self.net_blocks,
             self.net_width,
             self.eval_games,
@@ -1557,8 +1559,9 @@ impl TelemetryHub {
             let last_eval = st.history.iter().rev().find_map(|r| r.rounds.as_ref()?.eval.as_ref());
             guard.rubiks_settings.resolved(last_eval).rounds.first_round
         });
+        let train_backend = guard.system.train_device().backend;
         let knobs_effective =
-            effective_knobs_json(game, &st.knobs, games_in_flight, live_config.map(|c| c.size()), first_round);
+            effective_knobs_json(game, &st.knobs, train_backend, games_in_flight, live_config.map(|c| c.size()), first_round);
         let models = discover_game_models(game, live_config.as_ref(), st.current_iteration);
         let models_json = models
             .iter()
@@ -3022,6 +3025,9 @@ fn apply_knob_updates(knobs: &mut LiveKnobs, json: &str) {
     if let Some(v) = num("games_per_iteration") {
         knobs.games_per_iteration = (v as usize).clamp(4, 4096);
     }
+    if let Some(v) = extract_json_bool(json, "train_during_self_play") {
+        knobs.train_during_self_play = v;
+    }
     if let Some(v) = num("games_in_flight") {
         knobs.games_in_flight = (v as usize).min(16_384);
     }
@@ -3100,12 +3106,13 @@ fn apply_knob_updates(knobs: &mut LiveKnobs, json: &str) {
 
 /// The values the knobs where `0` means "auto" or "default" resolve to (`games_in_flight`,
 /// `self_play_threads`, `eval_threads`, `eval_sims`, `net_blocks`, `net_width`), for the dashboard
-/// to show next to them. `games_in_flight`: on the live network's inference service, if there is
+/// to show next to them, and whether `train_during_self_play` takes effect on `train_backend`. `games_in_flight`: on the live network's inference service, if there is
 /// one; `net_blocks` / `net_width`: the size the next Reset creates; `live_net`: the running
 /// network's `[blocks, width]`; `first_round`: the cube's next first self-play round.
 fn effective_knobs_json(
     game: LabGame,
     knobs: &LiveKnobs,
+    train_backend: Backend,
     games_in_flight: Option<usize>,
     live_size: Option<(usize, usize)>,
     first_round: Option<u8>,
@@ -3122,6 +3129,7 @@ fn effective_knobs_json(
     let (blocks, width) = knobs.sized_net(default_net).size();
     serde_json::json!({
         "games_in_flight": games_in_flight,
+        "train_during_self_play": knobs.train_during_self_play && train_backend.trains_beside_inference(),
         "self_play_threads": crate::hyperparams::resolve_threads(knobs.self_play_threads),
         "eval_threads": knobs.eval_thread_count(),
         "eval_sims": knobs.eval_simulations(),
@@ -3693,6 +3701,11 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         <label>EWA Window (SGD steps)</label>
         <input type="number" id="k-ewa" min="1" max="1000000" step="100">
       </div>
+      <div class="knob-item" title="Run an iteration's SGD while its games are played instead of after them, so the GPU trains while self-play leaves it idle. The SGD then trains on the earlier iterations' positions, and the games play with the weights of the iteration before. libtorch only (candle shares the weights between training and inference); sequential while the replay buffer is empty.">
+        <label>Train During Self-Play</label>
+        <select id="k-train-overlap"><option value="false">Off</option><option value="true">On</option></select>
+        <div class="knob-eff" id="k-train-overlap-eff"></div>
+      </div>
     </div>
     <h3 class="knob-section">Network Size (applies on Reset)</h3>
     <div class="knobs-grid">
@@ -4193,7 +4206,7 @@ async function switchActiveGame(game) {
   }
 }
 
-// [knob JSON field, input id, parser: 'int' | 'float' | 'str']
+// [knob JSON field, input id, parser: 'int' | 'float' | 'str' | 'bool']
 const KNOB_FIELDS = [
   ['games_per_iteration', 'k-games', 'int'],
   ['games_in_flight', 'k-in-flight', 'int'],
@@ -4212,6 +4225,7 @@ const KNOB_FIELDS = [
   ['weight_decay', 'k-wd', 'float'],
   ['buffer_capacity', 'k-buffer', 'int'],
   ['ewa_window', 'k-ewa', 'int'],
+  ['train_during_self_play', 'k-train-overlap', 'bool'],
   ['net_blocks', 'k-net-blocks', 'int'],
   ['net_width', 'k-net-width', 'int'],
   ['eval_games', 'k-eval-games', 'int'],
@@ -4229,6 +4243,7 @@ function renderEffectiveKnobs(d) {
   const resolved = (key, zeroWord) => eff[key] === undefined ? ''
     : (k[key] === 0 ? `${zeroWord} → ${eff[key]}` : `in effect: ${eff[key]}`);
   set('k-in-flight-eff', eff.games_in_flight == null ? '' : resolved('games_in_flight', 'auto'));
+  set('k-train-overlap-eff', k.train_during_self_play && eff.train_during_self_play === false ? 'off: needs libtorch' : '');
   set('k-sp-threads-eff', resolved('self_play_threads', 'auto'));
   set('k-eval-threads-eff', resolved('eval_threads', 'auto'));
   set('k-eval-sims-eff', resolved('eval_sims', 'self-play'));
@@ -4247,6 +4262,7 @@ function collectKnobs() {
   for (const [key, id, kind] of KNOB_FIELDS) {
     const raw = document.getElementById(id).value;
     if (kind === 'str') { out[key] = raw; continue; }
+    if (kind === 'bool') { out[key] = raw === 'true'; continue; }
     const v = kind === 'int' ? parseInt(raw, 10) : parseFloat(raw);
     if (Number.isFinite(v)) out[key] = v;
   }
@@ -5186,20 +5202,26 @@ mod tests {
         knobs.eval_sims = 0;
         knobs.simulations_per_move = 200;
         let eff: serde_json::Value =
-            serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, Some(2048), Some((6, 256)), None)).unwrap();
+            serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, Backend::Tch, Some(2048), Some((6, 256)), None)).unwrap();
         assert_eq!(eff["games_in_flight"], 2048);
         assert_eq!(eff["self_play_threads"], crate::hyperparams::resolve_threads(0));
         assert_eq!(eff["eval_threads"], 3);
         assert_eq!(eff["eval_sims"], 200);
         assert_eq!((eff["net_blocks"].as_u64(), eff["net_width"].as_u64()), (Some(10), Some(256)));
         assert_eq!(eff["live_net"], serde_json::json!([6, 256]));
+        assert_eq!(eff["train_during_self_play"], false);
+        knobs.train_during_self_play = true;
+        let eff: serde_json::Value =
+            serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, Backend::Tch, None, None, None)).unwrap();
+        assert_eq!(eff["train_during_self_play"], true);
         knobs.net_blocks = 8;
         knobs.net_width = 384;
-        let eff: serde_json::Value = serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, None, None, None)).unwrap();
+        let eff: serde_json::Value = serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, Backend::Candle, None, None, None)).unwrap();
         assert_eq!((eff["net_blocks"].as_u64(), eff["net_width"].as_u64()), (Some(8), Some(384)));
         assert!(eff["live_net"].is_null());
         assert!(eff["first_round"].is_null());
-        let eff: serde_json::Value = serde_json::from_str(&effective_knobs_json(LabGame::Rubiks, &knobs, None, None, Some(7))).unwrap();
+        assert_eq!(eff["train_during_self_play"], false, "candle can't train beside inference");
+        let eff: serde_json::Value = serde_json::from_str(&effective_knobs_json(LabGame::Rubiks, &knobs, Backend::Candle, None, None, Some(7))).unwrap();
         assert_eq!(eff["first_round"], 7);
     }
 

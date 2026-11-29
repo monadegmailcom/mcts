@@ -28,6 +28,7 @@ The measured results are in [Reference results](#5-reference-results).
 | `games_per_iteration` | Knobs | Yes: how fresh the data is, and samples per iteration |
 | `games_in_flight` (`0` = auto) | Knobs | A little: above `games_per_iteration`, a game spans more weight updates |
 | `train_steps` × `batch_size` | Knobs | Yes: samples per iteration, and the number of updates |
+| `train_during_self_play` (tch only) | Knobs | A little: the games play with weights one iteration older |
 | Network preset | Experiments tab, or the checkpoint | Yes |
 
 **Rules:**
@@ -83,6 +84,28 @@ You need this to read the numbers.
 - **SGD** runs on GPU 0 in one thread and is bound by kernel launches. On the A4000 a step of the
   `block_deep` net costs about 20 ms for batch sizes 256 to 1024. So few large steps are faster
   than many small ones.
+- **SGD during self-play** (`train_during_self_play`, libtorch only). With libtorch every
+  inference replica is a copy of the trainer's weights, so the trainer can update its own weights
+  while the replicas serve self-play.
+  - With the knob on, an iteration's SGD runs on a second thread while its games are played. It
+    trains on the buffer without this iteration's games; they are added afterwards. Then the new
+    weights are copied into the replicas, with no request in flight.
+  - So the games play with the weights published one iteration earlier than in sequence, as in
+    the original AlphaZero, where self-play and training run independently. How that affects
+    learning is not measured yet.
+  - While the replay buffer is empty (the first iteration, after Reset, every experiment's start)
+    the iteration runs in sequence.
+  - candle shares the weights between trainer and replica 0, so the knob has no effect there; the
+    knob panel says so.
+  - Both threads launch their kernels on the GPU's default stream: they queue behind each other
+    rather than run side by side, but the SGD fills the gaps self-play leaves. Separate CUDA
+    streams would need a small C++ shim (tch has no stream API); try that only if the pod shows a
+    gain worth extending.
+  - An inference call's copy back to the host waits for the SGD kernels queued before it, so
+    self-play gets slower. What counts is games per training minute.
+  - The iteration time chart and the sweep's SGD column then show only the SGD time that
+    self-play does not cover.
+  - Measurable only on CUDA: on Apple GPUs libtorch serializes all MPS calls behind one lock.
 - **Evaluation** has few games in flight (2 × `eval_games` per opponent), so GPU use is low.
   Amortize it with `eval_every`.
 
@@ -183,6 +206,7 @@ configurations, e.g. the winners combined:
 4. SGD split: twice the steps at half the batch.
 5. Self-play threads: all cores vs auto (all but two). The difference is small; it gave +3–8% on
    the A40 with 7 cores.
+6. SGD during self-play (`train_during_self_play`). Not measured on CUDA yet.
 
 **Then:**
 
@@ -353,5 +377,4 @@ alternated, back to back:
 | Virtual loss, several requests per game | More games in flight from the same games |
 | CUDA graphs for the forward pass | Fewer kernel launches per call |
 | Pinned host memory | Faster copies to and from the GPU |
-| SGD overlapped with the next self-play phase | Hides the SGD time |
 | Timing instrumentation of the inference workers | Shows where a batch's 2.3 ms go (about 0.45 ms is GPU compute) |

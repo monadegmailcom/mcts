@@ -51,7 +51,7 @@ use mcts::telemetry::{
     ArenaResult, DeviceChoice, IterationTelemetry, LabGame, LiveKnobs, RoundsTelemetry, SystemSettings,
     TelemetryHub, TrainingCommand, default_eval_opponents,
 };
-use mcts::training::{AlphaZeroTrainer, ReplayBuffer};
+use mcts::training::{AlphaZeroTrainer, ReplayBuffer, TrainMetrics};
 
 /// What the Browser Lab needs on top of [`PlayableGame`] to train and evaluate a two-player game.
 /// Start position and Minimax heuristic come from [`PlayableGame`]; network, symmetries and
@@ -79,7 +79,7 @@ trait LabTraining<const G: usize, const P: usize, const N: usize>: AlphaZeroGame
     const LAB: LabGame;
     const SEED: u64;
     /// The game's own settings (`()` for two-player games).
-    type Settings: Copy;
+    type Settings: Copy + Send + Sync;
     /// The settings in effect for live training.
     fn live_settings(hub: &TelemetryHub) -> Self::Settings;
     /// An experiment's settings (`null`: the defaults).
@@ -213,7 +213,8 @@ impl LabTraining<{ CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1> for RubiksCube {
 type CubeService = LabService<{ CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1>;
 type CubeSelfPlay = SelfPlayResult<{ CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1>;
 
-/// One lab iteration: self-play -> SGD -> evaluation -> checkpoint.
+/// One lab iteration: self-play and SGD (one after the other, or at the same time with
+/// `train_during_self_play`) -> evaluation -> checkpoint.
 #[allow(clippy::too_many_arguments)]
 fn run_iteration<S, const G: usize, const P: usize, const N: usize>(
     iter: usize,
@@ -238,17 +239,41 @@ where
     buffer.set_capacity(knobs.buffer_capacity);
     service.reset_stats();
 
-    // 1. Self-play
+    // 1. Self-play and 2. SGD training, one after the other or at the same time
+    let overlap = overlaps(&knobs, trainer, buffer);
     let sp_phase = format!(
-        "Iter #{iter}: Self-Play ({} games × {} sims)...",
+        "Self-Play ({} games × {} sims)",
         knobs.games_per_iteration, knobs.simulations_per_move
     );
-    println!("⏳ [{tag:<4} #{iter:>3}] {sp_phase}");
-    hub.set_phase_for(game, iter, sp_phase);
-    let sp_start = Instant::now();
-    let sp_res = S::self_play(service, &knobs, &settings, S::SEED + iter as u64 * 131, pool);
-    let self_play_ms = (sp_start.elapsed().as_secs_f64() * 1000.0) as f32;
-    buffer.add_games(&sp_res);
+    let sgd_phase = |buffer_len: usize| format!("SGD Training ({} steps, buffer={buffer_len})", knobs.train_steps);
+    let phase = if overlap {
+        format!("Iter #{iter}: {sp_phase} + {}...", sgd_phase(buffer.len()))
+    } else {
+        format!("Iter #{iter}: {sp_phase}...")
+    };
+    println!("⏳ [{tag:<4} #{iter:>3}] {phase}");
+    hub.set_phase_for(game, iter, phase);
+    let start = Instant::now();
+    let seed = S::SEED + iter as u64 * 131;
+    let it = self_play_and_train(
+        trainer,
+        service,
+        buffer,
+        &knobs,
+        overlap,
+        rng,
+        || S::self_play(service, &knobs, &settings, seed, pool),
+        |buffer, games| {
+            buffer.add_games(games);
+            if !overlap {
+                hub.set_phase_for(game, iter, format!("Iter #{iter}: {}...", sgd_phase(buffer.len())));
+            }
+        },
+    )?;
+    let (sp_res, metrics) = (it.games, it.metrics);
+    let held_out = trainer.held_out_losses(buffer)?;
+    let self_play_ms = (it.self_play_secs * 1000.0) as f32;
+    let train_ms = (start.elapsed().as_secs_f64() * 1000.0) as f32 - self_play_ms;
 
     let batch_stats = service.batch_size_stats();
     let uniq_batch_stats = service.unique_batch_size_stats();
@@ -256,17 +281,6 @@ where
     let infer_stats = service.inference_time_stats();
     let sims = (sp_res.searched_moves * knobs.simulations_per_move) as f32;
     let simulations_per_sec = sims / (self_play_ms / 1000.0).max(1e-6);
-
-    // 2. SGD training
-    hub.set_phase_for(
-        game,
-        iter,
-        format!("Iter #{iter}: SGD Training ({} steps, buffer={})...", knobs.train_steps, buffer.len()),
-    );
-    let train_start = Instant::now();
-    let metrics = trainer.train_epoch(buffer, service, knobs.batch_size, knobs.train_steps, rng)?;
-    let held_out = trainer.held_out_losses(buffer)?;
-    let train_ms = (train_start.elapsed().as_secs_f64() * 1000.0) as f32;
 
     // 3. Evaluation (argmax AlphaZero, no noise) after every `eval_every`-th iteration
     let eval_start = Instant::now();
@@ -355,6 +369,61 @@ where
         if paused_now { format!("Paused after Iter #{iter}") } else { format!("Completed Iter #{iter}") },
     );
     Ok(())
+}
+
+/// Whether an iteration trains while its games are played: the knob is on, the backend can
+/// ([`AlphaZeroTrainer::trains_beside_inference`]), and the buffer has positions to train on.
+fn overlaps<const G: usize, const P: usize, const N: usize>(
+    hp: &AlphaZeroHyperparams,
+    trainer: &AlphaZeroTrainer<G, P, N>,
+    buffer: &ReplayBuffer<G, P, N>,
+) -> bool {
+    hp.train_during_self_play && trainer.trains_beside_inference() && !buffer.is_empty()
+}
+
+/// `f`'s result and its duration in seconds.
+fn timed<T>(f: impl FnOnce() -> T) -> (T, f64) {
+    let start = Instant::now();
+    (f(), start.elapsed().as_secs_f64())
+}
+
+/// One iteration's games and the mean losses of its SGD.
+struct SelfPlayAndTraining<T> {
+    games: T,
+    self_play_secs: f64,
+    metrics: TrainMetrics,
+}
+
+/// Self-play, then SGD on `buffer` — or, with `overlap`, both at once: the SGD on `buffer` as it
+/// is while the games play on the weights published before. `on_games` adds the played games to
+/// `buffer` (before the SGD, or after it with `overlap`). Either way the new weights reach
+/// `service` before this returns, with no request in flight.
+#[allow(clippy::too_many_arguments)]
+fn self_play_and_train<T: Send, const G: usize, const P: usize, const N: usize>(
+    trainer: &mut AlphaZeroTrainer<G, P, N>,
+    service: &LabService<G, P, N>,
+    buffer: &mut ReplayBuffer<G, P, N>,
+    hp: &AlphaZeroHyperparams,
+    overlap: bool,
+    rng: &mut SmallRng,
+    self_play: impl FnOnce() -> T + Send,
+    on_games: impl FnOnce(&mut ReplayBuffer<G, P, N>, &T),
+) -> candle_core::Result<SelfPlayAndTraining<T>> {
+    if !overlap {
+        let (games, self_play_secs) = timed(self_play);
+        on_games(buffer, &games);
+        let metrics = trainer.train_epoch(buffer, service, hp.batch_size, hp.train_steps, rng)?;
+        return Ok(SelfPlayAndTraining { games, self_play_secs, metrics });
+    }
+    let ((games, self_play_secs), metrics) = std::thread::scope(|scope| {
+        let games = scope.spawn(|| timed(self_play));
+        let metrics = trainer.train_steps(buffer, hp.batch_size, hp.train_steps, rng);
+        (games.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)), metrics)
+    });
+    on_games(buffer, &games);
+    let metrics = metrics?;
+    AlphaZeroTrainer::publish(service)?;
+    Ok(SelfPlayAndTraining { games, self_play_secs, metrics })
 }
 
 type LabService<const G: usize, const P: usize, const N: usize> = InferenceService<NetEvaluator<G, P, N>, G, P, N>;
@@ -604,11 +673,20 @@ where
         let t = Instant::now();
         service.reset_stats();
         let sp_settings = S::self_play_settings(settings, last_rounds.as_ref());
-        let sp = S::self_play(&service, &hp, &sp_settings, S::SEED + 31 * id + iter as u64 * 131, &mut pool);
-        let sp_secs = t.elapsed().as_secs_f64();
+        let overlap = overlaps(&hp, &trainer, &buffer);
+        let seed = S::SEED + 31 * id + iter as u64 * 131;
+        let it = self_play_and_train(
+            &mut trainer,
+            &service,
+            &mut buffer,
+            &hp,
+            overlap,
+            &mut rng,
+            || S::self_play(&service, &hp, &sp_settings, seed, &mut pool),
+            |buffer, sp| buffer.extend(&sp.positions),
+        )?;
+        let (sp, m, sp_secs) = (it.games, it.metrics, it.self_play_secs);
         progress.batch_mean = service.batch_size_stats().mean();
-        buffer.extend(&sp.positions);
-        let m = trainer.train_epoch(&buffer, &service, hp.batch_size, hp.train_steps, &mut rng)?;
         progress.train_secs += t.elapsed().as_secs_f64();
         progress.self_play_secs += sp_secs;
         progress.games += sp.total_games;

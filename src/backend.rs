@@ -80,6 +80,12 @@ impl Backend {
         }
     }
 
+    /// Whether a trainer on this backend can train while its inference service serves requests:
+    /// libtorch gives the service its own copy of the weights, candle shares the trainer's.
+    pub const fn trains_beside_inference(self) -> bool {
+        matches!(self, Self::Tch)
+    }
+
     /// Whether several model replicas on this backend's GPUs actually run in parallel
     /// (false for Apple GPUs: one device, serialized command submission).
     pub fn parallel_gpus(self) -> bool {
@@ -197,7 +203,8 @@ impl<const G: usize, const P: usize, const N: usize> NetEvaluator<G, P, N> {
         }
     }
 
-    /// Copies replica 0's weights to all other replicas (no-op with a single replica).
+    /// Copies the master weights (the trainer's, or a standalone evaluator's own) into the
+    /// replicas that are copies of them.
     pub fn sync_workers(&self) -> Result<()> {
         match self {
             Self::Candle(e) => e.sync_workers(),
