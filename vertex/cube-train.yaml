@@ -15,11 +15,16 @@ workerPoolSpecs:
         - backend=tch
         - init=rubiks_run1_iter0030.safetensors
         - save=rubiks_vertex_run1
-        # The run's total training time; evaluations come on top (about 10% at eval_every=5).
-        - minutes=480
-        - eval_every=5
-        - snapshot_every=25
-        - buffer_every=10
+        # From the L4 sweep: 2048 games in flight keep the GPU batch full (486k sims/s, 21 s per
+        # iteration instead of 27 s).
+        - in_flight=2048
+        # The run's total training time; evaluations come on top (about 13% here). Lower it, or
+        # end the run, with the control file.
+        - minutes=1080
+        - eval_every=25
+        - eval_games=16
+        - snapshot_every=100
+        - buffer_every=50
       env:
         # Vertex mounts the NVIDIA driver (libcuda) at /usr/local/nvidia; the image only lists the
         # CUDA toolkit, because RunPod's container runtime puts the driver on the default path.
@@ -31,4 +36,4 @@ workerPoolSpecs:
           value: "1"
 scheduling:
   # minutes plus evaluations plus the image pull, with room to spare.
-  timeout: 36000s
+  timeout: 86400s
