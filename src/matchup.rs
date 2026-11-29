@@ -17,7 +17,7 @@
 //!   factories directly from the caller's stack without `Arc` or `'static` bounds, returning
 //!   thread-local summaries by value on join—zero `Mutex` needed!
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -299,7 +299,8 @@ pub trait PollableSlot {
 /// Shared dynamic game-parallel multiplexer used by both [`run_multi_match`] and
 /// [`crate::alphazero::run_self_play_with_initializer`].
 ///
-/// Runs `total_games` across `num_workers` OS threads, dynamically scaling the number of
+/// Runs up to `total_games` across `num_workers` OS threads (no new game starts once `stop` is
+/// set; the running ones play on until their slots return [`Poll::Ready`]), dynamically scaling the number of
 /// concurrent [`PollableSlot`]s per worker from `1` up to `max_slots_per_worker` whenever
 /// existing slots return [`Poll::Pending`]:
 /// - When all participants/evaluators are synchronous CPU agents, `poll_step()` always returns
@@ -308,8 +309,10 @@ pub trait PollableSlot {
 ///   each worker automatically scales up active game slots on demand up to `max_slots_per_worker`
 ///   so an entire wave of games submits neural network requests into the same GPU batch before
 ///   calling `notify_pending()` and parking.
+#[allow(clippy::too_many_arguments)]
 pub fn run_parallel_games<S, W, InitWorker, MakeSlot, ResetSlot, RecordOutput>(
     total_games: usize,
+    stop: Option<&AtomicBool>,
     num_workers: usize,
     max_slots_per_worker: usize,
     init_worker: InitWorker,
@@ -332,6 +335,12 @@ where
     let worker_count = num_workers.max(1).min(total_games);
     let slot_cap = max_slots_per_worker.max(1);
     let next_game_id = AtomicUsize::new(0);
+    let claim_game = || {
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return None;
+        }
+        Some(next_game_id.fetch_add(1, Ordering::Relaxed)).filter(|&idx| idx < total_games)
+    };
 
     // Advances `(game_idx, slot)` until it returns `Poll::Pending` (`true`) or the shared
     // game pool is exhausted (`false`).
@@ -344,8 +353,7 @@ where
                 Poll::Pending => return true,
                 Poll::Ready(output) => {
                     record_output(worker_state, entry.0, output);
-                    let next_idx = next_game_id.fetch_add(1, Ordering::Relaxed);
-                    if next_idx < total_games {
+                    if let Some(next_idx) = claim_game() {
                         entry.0 = next_idx;
                         reset_slot(worker_state, &mut entry.1, next_idx);
                     } else {
@@ -377,8 +385,7 @@ where
             //    dynamically scale up active slots on demand so an entire wave of games submits
             //    requests before we notify the inference service and park.
             while slots.len() < slot_cap && !pool_exhausted {
-                let game_idx = next_game_id.fetch_add(1, Ordering::Relaxed);
-                if game_idx < total_games {
+                if let Some(game_idx) = claim_game() {
                     let slot_idx = slots.len();
                     let slot = make_slot(&mut worker_state, slot_idx, game_idx);
                     let mut entry = (game_idx, slot);
@@ -591,6 +598,7 @@ where
 
     let worker_summaries = run_parallel_games(
         rounds,
+        None,
         worker_count,
         max_slots_per_worker,
         |_worker_id| MultiMatchSummary::<N>::empty(),

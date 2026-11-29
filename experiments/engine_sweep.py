@@ -9,7 +9,8 @@ paused.
 For each configuration it prints:
 - self-play and SGD time per iteration;
 - games per training minute (the target);
-- self-play simulations/s and the experiment's final losses, a NaN check.
+- self-play simulations/s, the mean batch (positions per network call), and the experiment's
+  final losses, a NaN check.
 
 The first iteration is warm-up and is left out of the averages. The experiment records stay in the
 Experiments tab; their weight files are deleted.
@@ -57,7 +58,10 @@ def summarize(run, sims):
     n = sum(b["iteration"] - a["iteration"] for a, b in pairs)
     train = sum(b["train_secs"] - a["train_secs"] for a, b in pairs)
     games = sum(b["games"] - a["games"] for a, b in pairs)
-    self_play = sum((b["positions"] - a["positions"]) * sims / b["sims_per_sec"] for a, b in pairs if b["sims_per_sec"])
+    if pts[-1].get("self_play_secs"):
+        self_play = sum(b["self_play_secs"] - a["self_play_secs"] for a, b in pairs)
+    else:  # lab builds before self_play_secs: every position was searched in its iteration
+        self_play = sum((b["positions"] - a["positions"]) * sims / b["sims_per_sec"] for a, b in pairs if b["sims_per_sec"])
     last = pts[-1]
     losses = (last["value_loss"], last["policy_kl"])
     return {
@@ -65,6 +69,7 @@ def summarize(run, sims):
         "sgd": (train - self_play) / n,
         "games_per_min": 60 * games / train,
         "sims_per_sec": sum(b["sims_per_sec"] for _, b in pairs) / len(pairs),
+        "batch_mean": sum(b.get("batch_mean", 0) for _, b in pairs) / len(pairs),
         "nan": any(x is None or (isinstance(x, float) and math.isnan(x)) for x in losses),
     }
 
@@ -111,7 +116,7 @@ def main():
         ids.append((run["id"], cfg, sys_))
     call("/api/experiments", {"action": "run_queue"})
 
-    print(f"{'config':32s} {'self-play':>9s} {'SGD':>7s} {'games/min':>9s} {'sims/s':>7s}  system")
+    print(f"{'config':32s} {'self-play':>9s} {'SGD':>7s} {'games/min':>9s} {'sims/s':>7s} {'batch':>6s}  system")
     for run_id, cfg, sys_ in ids:
         while True:
             run = next(r for r in call("/api/experiments")["store"]["runs"] if r["id"] == run_id)
@@ -124,7 +129,7 @@ def main():
             print(f"{cfg['name']:32s} {run['status']['state']}: {run['status'].get('message', '')}", flush=True)
             continue
         print(f"{cfg['name']:32s} {s['self_play']:8.1f}s {s['sgd']:6.1f}s {s['games_per_min']:9.0f} "
-              f"{s['sims_per_sec'] / 1000:6.0f}k  {sys_['backend']} batch {sys_['infer_batch']} x "
+              f"{s['sims_per_sec'] / 1000:6.0f}k {s['batch_mean'] or float('nan'):6.0f}  {sys_['backend']} batch {sys_['infer_batch']} x "
               f"{sys_['infer_workers']} workers" + ("  NaN LOSSES" if s["nan"] else ""), flush=True)
 
 

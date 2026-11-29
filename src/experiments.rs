@@ -94,6 +94,13 @@ pub struct ExperimentPoint {
     pub value_loss: f32,
     pub policy_kl: f32,
     pub sims_per_sec: f32,
+    /// Cumulative self-play time in seconds, part of `train_secs` (0 in runs recorded before it
+    /// was kept).
+    #[serde(default)]
+    pub self_play_secs: f64,
+    /// Mean positions per network call in the last iteration's self-play.
+    #[serde(default)]
+    pub batch_mean: f32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

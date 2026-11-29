@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use rand::prelude::{SeedableRng, SmallRng};
 
 use mcts::alphazero::{
-    AlphaZeroConfig, AlphaZeroGame, AlphaZeroPlayer, SelfPlayConfig, run_self_play,
+    AlphaZeroConfig, AlphaZeroGame, AlphaZeroPlayer, SelfPlayConfig, SelfPlayPool,
     run_self_play_with_initializer,
 };
 use mcts::game::{Game, PlayerIndex};
@@ -81,6 +81,7 @@ fn run_iteration<S, const G: usize, const P: usize>(
     trainer: &mut AlphaZeroTrainer<G, P, 2>,
     service: &Arc<InferenceService<NetEvaluator<G, P, 2>, G, P, 2>>,
     buffer: &mut ReplayBuffer<G, P, 2>,
+    pool: &mut SelfPlayPool<S, G, P, 2>,
     max_batch_size: usize,
     rng: &mut SmallRng,
 ) -> candle_core::Result<()>
@@ -106,7 +107,7 @@ where
     println!("⏳ [{tag:<4} #{iter:>3}] {sp_phase}");
     hub.set_phase_for(game, iter, sp_phase);
     let sp_start = Instant::now();
-    let sp_res = run_self_play(&root, service, &knobs.self_play_config(S::SEED + iter as u64 * 131));
+    let sp_res = pool.play(&root, service, &knobs.self_play_config(S::SEED + iter as u64 * 131));
     let self_play_ms = (sp_start.elapsed().as_secs_f64() * 1000.0) as f32;
     buffer.add_games(&sp_res);
 
@@ -114,8 +115,8 @@ where
     let uniq_batch_stats = service.unique_batch_size_stats();
     let dedup_saved_pct = service.dedup_savings_ratio() * 100.0;
     let infer_stats = service.inference_time_stats();
-    let approx_sims = (sp_res.positions.len() * knobs.simulations_per_move) as f32;
-    let simulations_per_sec = approx_sims / (self_play_ms / 1000.0).max(1e-6);
+    let sims = (sp_res.searched_moves * knobs.simulations_per_move) as f32;
+    let simulations_per_sec = sims / (self_play_ms / 1000.0).max(1e-6);
 
     // 2. SGD training
     hub.set_phase_for(
@@ -398,6 +399,7 @@ where
     let infer_devices = dev.replicas(spec.infer_workers);
     let service = trainer.build_inference_service(spec.infer_batch, &infer_devices)?;
     let mut buffer = ReplayBuffer::<G, P, 2>::new(hp.buffer_capacity).with_symmetries(S::symmetries());
+    let mut pool = SelfPlayPool::default();
     let mut rng = SmallRng::seed_from_u64(S::SEED ^ (id * 7919));
     let opponents = if spec.opponents.is_empty() { default_eval_opponents(S::LAB) } else { spec.opponents.clone() };
     let start_from = if spec.init_checkpoint.is_empty() { String::new() } else { format!(" · from {}", spec.init_checkpoint) };
@@ -407,9 +409,10 @@ where
 
     let openings = S::eval_openings(spec.eval_games.div_ceil(2));
     let start = Instant::now();
-    let (mut train_secs, mut games, mut positions) = (0.0f64, 0usize, 0usize);
-    let (mut value_loss, mut policy_kl, mut sims_per_sec) = (0.0f32, 0.0f32, 0.0f32);
-    let evaluate = |iter: usize, train_secs: f64, games: usize, positions: usize, vl: f32, kl: f32, sps: f32| {
+    // The run's progress; every evaluation records it with the scores.
+    let mut progress = ExperimentPoint::default();
+    let evaluate = |progress: &ExperimentPoint| {
+        let iter = progress.iteration;
         let wdl: Vec<[usize; 3]> =
             play_opponents::<S, G, P>(&service, &openings, spec.eval_sims, &hp, &opponents, dev, 9_000 + iter as u64 * 10, |p| {
                 hub.experiment_phase(id, format!("iter {iter}: {p}"));
@@ -418,52 +421,50 @@ where
             .map(|a| a.wdl)
             .collect();
         let scores: Vec<f32> = wdl.iter().map(|&[w, d, l]| score_pct(w, d, w + d + l)).collect();
-        println!("🧪 #{id} iter {iter:>3} | {:>5.1} train-min | {games:>6} games | scores {scores:?}", train_secs / 60.0);
-        hub.experiment_point(id, ExperimentPoint {
-            iteration: iter,
-            games,
-            positions,
-            train_secs,
-            wall_secs: start.elapsed().as_secs_f64(),
-            scores,
-            wdl,
-            value_loss: vl,
-            policy_kl: kl,
-            sims_per_sec: sps,
-        });
+        println!(
+            "🧪 #{id} iter {iter:>3} | {:>5.1} train-min | {:>6} games | scores {scores:?}",
+            progress.train_secs / 60.0,
+            progress.games
+        );
+        hub.experiment_point(id, ExperimentPoint { wall_secs: start.elapsed().as_secs_f64(), scores, wdl, ..progress.clone() });
     };
-    evaluate(0, 0.0, 0, 0, 0.0, 0.0, 0.0);
+    evaluate(&progress);
 
     let budget_secs = spec.budget_minutes * 60.0;
-    let mut iter = 0usize;
     let mut last_eval = 0usize;
     let status = loop {
         if hub.experiment_should_stop(id) {
             break RunStatus::Stopped;
         }
-        if train_secs >= budget_secs || (spec.max_iterations > 0 && iter >= spec.max_iterations) {
+        if progress.train_secs >= budget_secs || (spec.max_iterations > 0 && progress.iteration >= spec.max_iterations) {
             break RunStatus::Done;
         }
-        iter += 1;
-        hub.experiment_phase(id, format!("iter {iter}: self-play + training ({:.1}/{} min)", train_secs / 60.0, spec.budget_minutes));
+        progress.iteration += 1;
+        let iter = progress.iteration;
+        hub.experiment_phase(
+            id,
+            format!("iter {iter}: self-play + training ({:.1}/{} min)", progress.train_secs / 60.0, spec.budget_minutes),
+        );
         let t = Instant::now();
         service.reset_stats();
-        let sp = run_self_play(&S::start(), &service, &hp.self_play_config(S::SEED + 31 * id + iter as u64 * 131));
+        let sp = pool.play(&S::start(), &service, &hp.self_play_config(S::SEED + 31 * id + iter as u64 * 131));
         let sp_secs = t.elapsed().as_secs_f64();
+        progress.batch_mean = service.batch_size_stats().mean();
         buffer.extend(&sp.positions);
         let m = trainer.train_epoch(&buffer, &service, hp.batch_size, hp.train_steps, &mut rng)?;
-        train_secs += t.elapsed().as_secs_f64();
-        games += sp.total_games;
-        positions += sp.positions.len();
-        (value_loss, policy_kl) = (m.value_loss, m.policy_kl);
-        sims_per_sec = (sp.positions.len() * hp.simulations_per_move) as f32 / sp_secs.max(1e-6) as f32;
+        progress.train_secs += t.elapsed().as_secs_f64();
+        progress.self_play_secs += sp_secs;
+        progress.games += sp.total_games;
+        progress.positions += sp.positions.len();
+        (progress.value_loss, progress.policy_kl) = (m.value_loss, m.policy_kl);
+        progress.sims_per_sec = (sp.searched_moves * hp.simulations_per_move) as f32 / sp_secs.max(1e-6) as f32;
         if iter.is_multiple_of(spec.eval_every) {
-            evaluate(iter, train_secs, games, positions, value_loss, policy_kl, sims_per_sec);
+            evaluate(&progress);
             last_eval = iter;
         }
     };
-    if last_eval != iter {
-        evaluate(iter, train_secs, games, positions, value_loss, policy_kl, sims_per_sec);
+    if last_eval != progress.iteration {
+        evaluate(&progress);
     }
     let ckpt = format!("{}_exp{id}_{net_name}.safetensors", S::TAG);
     trainer.save_checkpoint(checkpoints::path(&ckpt))?;
@@ -655,6 +656,9 @@ fn main() -> candle_core::Result<()> {
     let mut uttt_buffer =
         ReplayBuffer::<{ UTTT_INPUT_SIZE }, 81, 2>::new(LiveKnobs::default_uttt().buffer_capacity)
             .with_symmetries(<UltimateTicTacToe as AlphaZeroGame<{ UTTT_INPUT_SIZE }, 81, 2>>::symmetries());
+    // Self-play runs on across iterations: the games of a game's pool belong to its live network.
+    let mut ttt_pool = SelfPlayPool::default();
+    let mut uttt_pool = SelfPlayPool::default();
 
     let mut rng = SmallRng::seed_from_u64(2026);
 
@@ -689,11 +693,17 @@ fn main() -> candle_core::Result<()> {
                     LabGame::Ttt => load_live::<TicTacToe, 27, 9>(
                         &file, &mut ttt_trainer, &mut ttt_service, &knobs, train_dev, &infer_devs, max_batch_size,
                     )
-                    .map(|()| hub.attach_ttt_service(Arc::clone(&ttt_service), *ttt_trainer.net_config(), infer_devs.clone())),
+                    .map(|()| {
+                        hub.attach_ttt_service(Arc::clone(&ttt_service), *ttt_trainer.net_config(), infer_devs.clone());
+                        ttt_pool.clear();
+                    }),
                     LabGame::Uttt => load_live::<UltimateTicTacToe, { UTTT_INPUT_SIZE }, 81>(
                         &file, &mut uttt_trainer, &mut uttt_service, &knobs, train_dev, &infer_devs, max_batch_size,
                     )
-                    .map(|()| hub.attach_uttt_service(Arc::clone(&uttt_service), *uttt_trainer.net_config(), infer_devs.clone())),
+                    .map(|()| {
+                        hub.attach_uttt_service(Arc::clone(&uttt_service), *uttt_trainer.net_config(), infer_devs.clone());
+                        uttt_pool.clear();
+                    }),
                 };
                 let status = match loaded {
                     Ok(()) => format!("Loaded {file} into Live"),
@@ -712,6 +722,7 @@ fn main() -> candle_core::Result<()> {
                     reset_live::<TicTacToe, 27, 9>(&mut ttt_trainer, &mut ttt_service, &knobs, train_dev, &infer_devs, max_batch_size)?;
                     hub.attach_ttt_service(Arc::clone(&ttt_service), *ttt_trainer.net_config(), infer_devs.clone());
                     ttt_buffer.clear();
+                    ttt_pool.clear();
                     println!("🔄 Reset Tic-Tac-Toe model to fresh random weights and cleared replay buffer.");
                 }
                 TrainingCommand::Reset(LabGame::Uttt) => {
@@ -722,6 +733,7 @@ fn main() -> candle_core::Result<()> {
                     )?;
                     hub.attach_uttt_service(Arc::clone(&uttt_service), *uttt_trainer.net_config(), infer_devs.clone());
                     uttt_buffer.clear();
+                    uttt_pool.clear();
                     println!("🔄 Reset Ultimate Tic-Tac-Toe model to fresh random weights and cleared replay buffer.");
                 }
                 TrainingCommand::RunExperiment { id, spec } => {
@@ -752,6 +764,7 @@ fn main() -> candle_core::Result<()> {
                         &mut ttt_trainer,
                         &ttt_service,
                         &mut ttt_buffer,
+                        &mut ttt_pool,
                         max_batch_size,
                         &mut rng,
                     )?;
@@ -766,6 +779,7 @@ fn main() -> candle_core::Result<()> {
                         &mut uttt_trainer,
                         &uttt_service,
                         &mut uttt_buffer,
+                        &mut uttt_pool,
                         max_batch_size,
                         &mut rng,
                     )?;
@@ -783,6 +797,7 @@ fn main() -> candle_core::Result<()> {
             &mut ttt_trainer,
             &ttt_service,
             &mut ttt_buffer,
+            &mut ttt_pool,
             max_batch_size,
             &mut rng,
         )?;

@@ -25,7 +25,8 @@ The measured results are in [Reference results](#5-reference-results).
 | `self_play_threads`, `eval_threads` (`0` = all cores but two) | Knobs | No |
 | `OMP_NUM_THREADS` | Environment (`mcts-lab` sets `1`) | No |
 | `eval_every`, `eval_games` | Knobs | No, but they cost time |
-| `games_per_iteration` | Knobs | Yes: games in flight, and how fresh the data is |
+| `games_per_iteration` | Knobs | Yes: how fresh the data is, and samples per iteration |
+| `games_in_flight` (`0` = auto) | Knobs | A little: above `games_per_iteration`, a game spans more weight updates |
 | `train_steps` × `batch_size` | Knobs | Yes: samples per iteration, and the number of updates |
 | Network preset | Experiments tab, or the checkpoint | Yes |
 
@@ -46,10 +47,26 @@ You need this to read the numbers.
 
 - **Closed loop.**
   - Each self-play game has exactly one network request in flight; there is no virtual loss.
-  - Games in flight = `min(games_per_iteration, infer_batch × infer_workers × 2)`.
+  - Games in flight = the `games_in_flight` knob, or with `0` (auto)
+    `min(games_per_iteration, infer_batch × infer_workers × 2)`, at most the request queue
+    (`4 × infer_batch × infer_workers`).
   - Throughput = games in flight / round-trip time of one request.
   - The queues never "fill up". A game's next request exists only after its last answer has come
     back.
+- **Continuous self-play.** Games run on across iterations (`SelfPlayPool`).
+  - An iteration ends once `games_per_iteration` games have finished. The other games pause
+    after their current move and continue in the next iteration, with a fresh search tree, so
+    their next moves are searched with the new weights.
+  - So the batches stay full to the end of the phase. Only the paused games' last move runs with
+    shrinking batches.
+  - More games in flight than `games_per_iteration` is possible: each game then spans
+    `games_in_flight / games_per_iteration` iterations on average. How that affects learning is
+    not measured yet; stay at 2 or below until it is.
+  - Reset and Load → Live drop the paused games. After that, and after a lab start, the first
+    iteration returns the shortest games and the next ones the longest: game length and self-play
+    W/D/L wobble for two or three iterations.
+  - A run's games still in flight at its end are dropped, and they are the longer ones. Over a
+    long run that doesn't matter; a short experiment sees slightly shorter games.
 - **Inference worker.** Each worker is a serial loop, with its own model replica:
   1. collect a batch from the queue;
   2. copy it to the GPU;
@@ -60,7 +77,9 @@ You need this to read the numbers.
   The GPU idles during the host-side steps. A second worker per GPU overlaps them.
 - **Fixed cost per network call.** One call costs about the same for 16 and for 512 positions
   (MPS: 1.2–1.6 ms). So batches should be as large as the games in flight allow.
-- **Batch tail.** At the end of each self-play phase, games finish and the batches shrink.
+- **Batch tail.** Before continuous self-play, every game of an iteration started together and
+  the phase lasted until the longest one ended, with ever smaller batches. Now only the last move
+  of the paused games shrinks the batches.
 - **SGD** runs on GPU 0 in one thread and is bound by kernel launches. On the A4000 a step of the
   `block_deep` net costs about 20 ms for batch sizes 256 to 1024. So few large steps are faster
   than many small ones.
@@ -149,7 +168,7 @@ charts of the run that follows.
   1 sim.
 - It drops the first iteration as warm-up.
 - It prints self-play and SGD time per iteration, **games per training minute** (the target),
-  sims/s, and a NaN check of the losses.
+  sims/s, the mean batch (positions per network call), and a NaN check of the losses.
 - The records stay in the Experiments tab; their weight files are deleted.
 - The base hyperparameters are the lab's current knobs, plus `--set`. The system settings
   (backend, batch, workers) come from the System panel.
@@ -213,6 +232,24 @@ training, before the switch to experiments):
 
 During self-play the CPU was 53% busy (3.7 of 7 cores) and the GPU 40%.
 
+**Continuous self-play on the Mac M4** (Nov 28, tch on MPS, 1 worker, `block_deep` from deep27h,
+200 sims, 1024 games, SGD 200 × 1024; 5 iterations, the first left out). Old and new build
+alternated, back to back:
+
+| Setup | Self-play per iteration | Games per training minute | sims/s | Mean batch |
+|---|---|---|---|---|
+| Before: all games start and end within the iteration (2 runs) | 49.9 / 50.0 s | 1182 / 1178 | 217k / 216k | — |
+| Continuous, auto in flight (1024) | 46.1 s | 1273 (+8%) | 241k (+11%) | 510 of 512 |
+| Continuous, 2048 in flight, batch 1024 (earlier session) | 42.0 s | 1391 (+18%) | 257k | 1015 of 1024 |
+
+- The batches now stay full to the end of the phase.
+- 2048 in flight at batch 512 tied with 1024 (1264 games per minute): more games than the
+  pipeline holds (2 × batch × workers) add nothing.
+- A larger batch needs the games to fill it. At 1024 games per iteration that means 2048 in
+  flight, so each game spans two iterations; the effect on learning is not measured.
+- A first baseline run, right after several builds, warmed up from 164k to 226k sims/s. Alternate
+  the builds and compare only stable runs.
+
 **A4000 sweep** (Nov 23, `block_deep`, SGD 800 × 256 unless stated):
 
 | Setup | sims/s | Mean batch |
@@ -269,7 +306,8 @@ During self-play the CPU was 53% busy (3.7 of 7 cores) and the GPU 40%.
 
 - 2048 games per iteration on the A4000 at 64 sims. On the A40 at 200 sims, with twice the train
   steps, it gave +37%: this depends on the hardware, so sweep it.
-- Inference batch 1024 (a tie on CUDA, slower on MPS).
+- Inference batch 1024 (a tie on CUDA, slower on MPS), with at most 1024 games in flight. With
+  2048 in flight it was faster on MPS; see the continuous self-play table in §5.
 - 3 or more workers per GPU: slower on the A4000, a tie on the A40.
 - Two batches in flight per worker on MPS: libtorch serializes MPS calls behind a global lock.
 - More self-play threads on the Mac. On the 7-core A40 pod, all cores instead of auto gave +3–8%.

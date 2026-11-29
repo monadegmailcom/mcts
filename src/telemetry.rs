@@ -325,6 +325,7 @@ impl LiveKnobs {
                 "{{",
                 "\"paused\":{},",
                 "\"games_per_iteration\":{},",
+                "\"games_in_flight\":{},",
                 "\"simulations_per_move\":{},",
                 "\"self_play_threads\":{},",
                 "\"opening_moves\":{},",
@@ -351,6 +352,7 @@ impl LiveKnobs {
             ),
             self.paused,
             self.games_per_iteration,
+            self.games_in_flight,
             self.simulations_per_move,
             self.self_play_threads,
             self.opening_moves,
@@ -1468,7 +1470,12 @@ impl TelemetryHub {
             LabGame::Ttt => guard.ttt_context.as_ref().map(|c| c.net_config.size()),
             LabGame::Uttt => guard.uttt_context.as_ref().map(|c| c.net_config.size()),
         };
-        let knobs_effective = effective_knobs_json(game, &st.knobs, live_size);
+        let sp_config = st.knobs.self_play_config(0);
+        let games_in_flight = match game {
+            LabGame::Ttt => guard.ttt_context.as_ref().map(|c| sp_config.resolved_games_in_flight(&*c.live_service)),
+            LabGame::Uttt => guard.uttt_context.as_ref().map(|c| sp_config.resolved_games_in_flight(&*c.live_service)),
+        };
+        let knobs_effective = effective_knobs_json(game, &st.knobs, games_in_flight, live_size);
         let models = discover_game_models(game, guard.live_net_config(game).as_ref(), st.current_iteration);
         let models_json = models
             .iter()
@@ -2884,6 +2891,9 @@ fn apply_knob_updates(knobs: &mut LiveKnobs, json: &str) {
     if let Some(v) = num("games_per_iteration") {
         knobs.games_per_iteration = (v as usize).clamp(4, 4096);
     }
+    if let Some(v) = num("games_in_flight") {
+        knobs.games_in_flight = (v as usize).min(16_384);
+    }
     if let Some(v) = num("simulations_per_move") {
         knobs.simulations_per_move = (v as usize).clamp(4, 4000);
     }
@@ -2957,11 +2967,17 @@ fn apply_knob_updates(knobs: &mut LiveKnobs, json: &str) {
     }
 }
 
-/// The values the knobs where `0` means "auto" or "default" resolve to (`self_play_threads`,
-/// `eval_threads`, `eval_sims`, `net_blocks`, `net_width`), for the dashboard to show next to them.
-/// `net_blocks` / `net_width`: the size the next Reset creates; `live_net`: the running network's
-/// `[blocks, width]`.
-fn effective_knobs_json(game: LabGame, knobs: &LiveKnobs, live_size: Option<(usize, usize)>) -> String {
+/// The values the knobs where `0` means "auto" or "default" resolve to (`games_in_flight`,
+/// `self_play_threads`, `eval_threads`, `eval_sims`, `net_blocks`, `net_width`), for the dashboard
+/// to show next to them. `games_in_flight`: on the live network's inference service, if there is
+/// one; `net_blocks` / `net_width`: the size the next Reset creates; `live_net`: the running
+/// network's `[blocks, width]`.
+fn effective_knobs_json(
+    game: LabGame,
+    knobs: &LiveKnobs,
+    games_in_flight: Option<usize>,
+    live_size: Option<(usize, usize)>,
+) -> String {
     let default_net = match game {
         LabGame::Ttt => <TicTacToe as AlphaZeroGame<27, 9, 2>>::net_config(),
         LabGame::Uttt => {
@@ -2970,6 +2986,7 @@ fn effective_knobs_json(game: LabGame, knobs: &LiveKnobs, live_size: Option<(usi
     };
     let (blocks, width) = knobs.sized_net(default_net).size();
     serde_json::json!({
+        "games_in_flight": games_in_flight,
         "self_play_threads": crate::hyperparams::resolve_threads(knobs.self_play_threads),
         "eval_threads": knobs.eval_thread_count(),
         "eval_sims": knobs.eval_simulations(),
@@ -3421,9 +3438,14 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     </h2>
     <h3 class="knob-section">Self-Play</h3>
     <div class="knobs-grid">
-      <div class="knob-item" title="Games played per iteration. Value learning is limited by the number of distinct games.">
+      <div class="knob-item" title="Games finished per iteration. Value learning is limited by the number of distinct games.">
         <label>Self-Play Games / Iter</label>
         <input type="number" id="k-games" min="4" max="4096" step="4">
+      </div>
+      <div class="knob-item" title="Self-play games played at once. Unfinished games continue in the next iteration, so the network calls stay full until an iteration's last game. 0 = auto: enough to keep the inference pipeline full (2 × batch × inference workers), at most Games / Iter. More than Games / Iter spreads each game over more iterations and weight updates.">
+        <label>Games in Flight (0 = auto)</label>
+        <input type="number" id="k-in-flight" min="0" max="16384" step="64">
+        <div class="knob-eff" id="k-in-flight-eff"></div>
       </div>
       <div class="knob-item" title="PUCT simulations per self-play move.">
         <label>MCTS Sims / Move</label>
@@ -3980,6 +4002,7 @@ async function switchActiveGame(game) {
 // [knob JSON field, input id, parser: 'int' | 'float' | 'str']
 const KNOB_FIELDS = [
   ['games_per_iteration', 'k-games', 'int'],
+  ['games_in_flight', 'k-in-flight', 'int'],
   ['simulations_per_move', 'k-sims', 'int'],
   ['self_play_threads', 'k-sp-threads', 'int'],
   ['opening_moves', 'k-opening', 'int'],
@@ -4011,6 +4034,7 @@ function renderEffectiveKnobs(d) {
   const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
   const resolved = (key, zeroWord) => eff[key] === undefined ? ''
     : (k[key] === 0 ? `${zeroWord} → ${eff[key]}` : `in effect: ${eff[key]}`);
+  set('k-in-flight-eff', eff.games_in_flight == null ? '' : resolved('games_in_flight', 'auto'));
   set('k-sp-threads-eff', resolved('self_play_threads', 'auto'));
   set('k-eval-threads-eff', resolved('eval_threads', 'auto'));
   set('k-eval-sims-eff', resolved('eval_sims', 'self-play'));
@@ -4873,7 +4897,8 @@ mod tests {
         knobs.eval_sims = 0;
         knobs.simulations_per_move = 200;
         let eff: serde_json::Value =
-            serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, Some((6, 256)))).unwrap();
+            serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, Some(2048), Some((6, 256)))).unwrap();
+        assert_eq!(eff["games_in_flight"], 2048);
         assert_eq!(eff["self_play_threads"], crate::hyperparams::resolve_threads(0));
         assert_eq!(eff["eval_threads"], 3);
         assert_eq!(eff["eval_sims"], 200);
@@ -4881,7 +4906,7 @@ mod tests {
         assert_eq!(eff["live_net"], serde_json::json!([6, 256]));
         knobs.net_blocks = 8;
         knobs.net_width = 384;
-        let eff: serde_json::Value = serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, None)).unwrap();
+        let eff: serde_json::Value = serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, None, None)).unwrap();
         assert_eq!((eff["net_blocks"].as_u64(), eff["net_width"].as_u64()), (Some(8), Some(384)));
         assert!(eff["live_net"].is_null());
     }

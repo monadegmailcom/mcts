@@ -11,7 +11,13 @@ use crate::mcts::Fpu;
 #[serde(default)]
 pub struct AlphaZeroHyperparams {
     // --- Self-play ---
+    /// Games finished per iteration.
     pub games_per_iteration: usize,
+    /// Self-play games played at once (`0` = auto: enough to keep the inference pipeline full,
+    /// `2 × batch × inference workers`, at most `games_per_iteration`). Unfinished games continue
+    /// in the next iteration, so more than `games_per_iteration` spreads a game over more
+    /// iterations (and weight updates).
+    pub games_in_flight: usize,
     pub simulations_per_move: usize,
     /// Self-play CPU worker threads (`0` = auto: all cores but two).
     pub self_play_threads: usize,
@@ -62,6 +68,7 @@ impl AlphaZeroHyperparams {
     /// Defaults for a game that does not override them.
     pub const GENERIC: Self = Self {
         games_per_iteration: 128,
+        games_in_flight: 0,
         simulations_per_move: 64,
         self_play_threads: 0,
         opening_moves: 4,
@@ -88,6 +95,7 @@ impl AlphaZeroHyperparams {
     /// Self-play configuration for one iteration (`seed` should differ per iteration).
     pub fn self_play_config(&self, seed: u64) -> SelfPlayConfig {
         SelfPlayConfig::new(self.games_per_iteration, self.simulations_per_move, seed)
+            .with_games_in_flight(self.games_in_flight)
             .with_workers(resolve_threads(self.self_play_threads))
             .with_opening_moves(self.opening_moves)
             .with_puct(self.c_base, self.c_init)
