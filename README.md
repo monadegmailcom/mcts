@@ -82,9 +82,10 @@ is a cube scrambled with `n` quarter turns, solving it within `2n + 10` moves (a
 round `n + 1` (up to 26), failing ends the game, and a game scores `n + 1/r` for its last solved round (solved in `r` moves). Each
 round is searched and labelled on its own with a discounted value (`γ^(moves to solved)`), so the
 network learns how far a cube is from solved; the game moves self-play to deeper scrambles as the
-network improves. Once the early rounds are mastered, self-play can start at a later round
-(`first_round`) to spend its moves where the network still learns; evaluation always starts at
-round 1. Experience and recommended settings: [docs/playbooks/rubiks-cube.md](docs/playbooks/rubiks-cube.md).
+network improves. Self-play skips the rounds the network has mastered (`first_round`, automatic by
+default) to spend its moves where the network still learns. Evaluation solves the same number of
+cubes at every scramble depth from 1 to 26, so it measures the deep scrambles too. Experience and
+recommended settings: [docs/playbooks/rubiks-cube.md](docs/playbooks/rubiks-cube.md).
 
 ```bash
 LIBTORCH=$PWD/libtorch LIBTORCH_BYPASS_VERSION_CHECK=1 \

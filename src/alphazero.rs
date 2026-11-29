@@ -632,7 +632,8 @@ impl SelfPlayConfig {
 pub struct SelfPlayResult<const G: usize, const P: usize, const N: usize> {
     pub positions: Vec<TrainingPosition<G, P, N>>,
     /// How the episodes of each game ended (one episode per game, except in
-    /// [`run_chained_self_play`]).
+    /// [`run_chained_self_play`]), in game order: `episodes[i]` is the game the initializer
+    /// started with index `i`. [`Self::positions`] are in the same order.
     pub episodes: Vec<Vec<Episode<N>>>,
     /// Games won by each player, judged by the last episode of each game.
     pub wins: [usize; N],
@@ -667,18 +668,6 @@ impl<const G: usize, const P: usize, const N: usize> SelfPlayResult<G, P, N> {
         self.game_moves_stats.update(completed.episodes.iter().map(|e| e.moves).sum::<usize>() as f32);
         self.root_entropy_stats.join(&completed.root_entropy_stats);
         self.episodes.push(completed.episodes);
-    }
-
-    fn merge(&mut self, other: Self) {
-        self.positions.extend(other.positions);
-        self.episodes.extend(other.episodes);
-        for p in 0..N {
-            self.wins[p] += other.wins[p];
-        }
-        self.draws += other.draws;
-        self.total_games += other.total_games;
-        self.game_moves_stats.join(&other.game_moves_stats);
-        self.root_entropy_stats.join(&other.root_entropy_stats);
     }
 }
 
@@ -896,7 +885,8 @@ where
 struct SelfPlayWorkerState<const G: usize, const P: usize, const N: usize> {
     worker_id: usize,
     rng: SmallRng,
-    result: SelfPlayResult<G, P, N>,
+    /// Finished games with their game index.
+    games: Vec<(usize, CompletedSelfPlayGame<G, P, N>)>,
 }
 
 /// Runs Game-Parallel AlphaZero Self-Play starting from `initial_game` (rotating the starting
@@ -1008,7 +998,7 @@ where
                     .seed
                     .wrapping_add((worker_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
             ),
-            result: SelfPlayResult::empty(),
+            games: Vec::new(),
         },
         |w, slot_idx, game_idx| {
             let game = sample_ongoing_game(game_idx, &mut w.rng);
@@ -1021,12 +1011,14 @@ where
             let game = sample_ongoing_game(game_idx, &mut w.rng);
             slot.reset(game);
         },
-        |w, _game_idx, completed| w.result.record_game(completed),
+        |w, game_idx, completed| w.games.push((game_idx, completed)),
     );
 
+    let mut games: Vec<_> = worker_states.into_iter().flat_map(|w| w.games).collect();
+    games.sort_unstable_by_key(|&(game_idx, _)| game_idx);
     let mut total = SelfPlayResult::empty();
-    for w in worker_states {
-        total.merge(w.result);
+    for (_, completed) in games {
+        total.record_game(completed);
     }
     total
 }
@@ -1244,6 +1236,24 @@ mod tests {
         for pos in &result.positions {
             assert_eq!(pos.value, [1.0]);
         }
+    }
+
+    #[test]
+    fn self_play_reports_games_in_game_order() {
+        let blind = FnBatchEvaluator(|_: &[[f32; 324]], policies: &mut [[f32; 12]], values: &mut [[f32; 1]]| {
+            policies.fill([0.0; 12]);
+            values.fill([0.0]);
+        });
+        let service = InferenceService::new(blind, 32, 1);
+        // Game `i` fails a deep scramble after `i % 5 + 1` moves, so games end out of order.
+        let cfg = SelfPlayConfig::new(40, 8, 3).with_workers(4).with_opening_moves(0);
+        let result = run_self_play_with_initializer(&service, &cfg, |i, rng| {
+            RubiksGame::new(PlayerIndex::P0, RubiksState::scrambled(20, (i % 5 + 1) as u8, rng))
+        });
+
+        let moves: Vec<usize> = result.episodes.iter().map(|game| game[0].moves).collect();
+        assert_eq!(moves, (0..40).map(|i| i % 5 + 1).collect::<Vec<_>>());
+        assert_eq!(result.positions.len(), moves.iter().sum::<usize>());
     }
 
     #[test]

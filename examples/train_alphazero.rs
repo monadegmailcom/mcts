@@ -84,6 +84,11 @@ trait LabTraining<const G: usize, const P: usize, const N: usize>: AlphaZeroGame
     fn live_settings(hub: &TelemetryHub) -> Self::Settings;
     /// An experiment's settings (`null`: the defaults).
     fn experiment_settings(json: &serde_json::Value) -> Self::Settings;
+    /// The settings for the next self-play, given the last evaluation of games made of rounds
+    /// (the cube's automatic first round).
+    fn self_play_settings(settings: Self::Settings, _last_eval: Option<&RoundStats>) -> Self::Settings {
+        settings
+    }
     fn self_play(service: &LabService<G, P, N>, hp: &AlphaZeroHyperparams, settings: &Self::Settings, seed: u64) -> SelfPlayResult<G, P, N>;
     /// How the self-play games went, for games made of rounds.
     fn self_play_rounds(_: &Self::Settings, _: &SelfPlayResult<G, P, N>) -> Option<RoundStats> {
@@ -155,6 +160,10 @@ impl LabTraining<{ CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1> for RubiksCube {
         serde_json::from_value::<RubiksSettings>(json.clone()).unwrap_or_default().sanitized()
     }
 
+    fn self_play_settings(settings: RubiksSettings, last_eval: Option<&RoundStats>) -> RubiksSettings {
+        settings.resolved(last_eval)
+    }
+
     fn self_play(service: &CubeService, hp: &AlphaZeroHyperparams, settings: &RubiksSettings, seed: u64) -> CubeSelfPlay {
         settings.self_play(service, hp, seed)
     }
@@ -172,9 +181,13 @@ impl LabTraining<{ CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1> for RubiksCube {
         seed: u64,
         mut phase: impl FnMut(String),
     ) -> Evaluation {
-        phase(format!("in {} round games × {} sims", hp.eval_games, hp.eval_simulations()));
-        let games = settings.evaluate(service, hp, seed);
-        Evaluation { arena: Vec::new(), rounds: Some(RoundStats::new(&settings.eval_rounds(), &games.episodes)) }
+        phase(format!(
+            "on {} cubes at each depth 1–{} × {} sims",
+            hp.eval_games,
+            settings.rounds.max_rounds,
+            hp.eval_simulations()
+        ));
+        Evaluation { arena: Vec::new(), rounds: Some(settings.evaluate(service, hp, seed)) }
     }
 }
 
@@ -198,7 +211,7 @@ where
     let game = S::LAB;
     let tag = game.as_str().to_uppercase();
     let knobs = hub.knobs_for(game);
-    let settings = S::live_settings(hub);
+    let settings = S::self_play_settings(S::live_settings(hub), hub.last_round_evaluation(game).as_ref());
     trainer.set_learning_rate(knobs.learning_rate);
     trainer.set_weight_decay(knobs.weight_decay);
     trainer.set_ewa_window(knobs.ewa_window);
@@ -284,6 +297,10 @@ where
         rec.arena.iter().map(|a| format!("vs {} {}W-{}D-{}L", a.label, a.wdl[0], a.wdl[1], a.wdl[2])).collect();
     if let Some(r) = hub.elo_pool(game).and_then(|pool| pool.estimate(rec.arena.iter().map(|a| (&a.opponent, a.wdl)))) {
         eval_txt.push(format!("Elo {:.0} ± {:.0}", r.elo, r.stderr));
+    }
+    if let Some(r) = &rec.rounds {
+        let first = r.self_play.reached.iter().position(|&n| n > 0).map_or(1, |i| i + 1);
+        eval_txt.push(format!("self-play from round {first}"));
     }
     if let Some(r) = rec.rounds.as_ref().and_then(|r| r.eval.as_ref()) {
         eval_txt.push(format!("score {:.2} ± {:.2}, best round {}", r.score, r.score_stderr, r.best_round));
@@ -507,6 +524,7 @@ where
         });
         let wdl: Vec<[usize; 3]> = evaluation.arena.iter().map(|a| a.wdl).collect();
         let scores: Vec<f32> = wdl.iter().map(|&[w, d, l]| score_pct(w, d, w + d + l)).collect();
+        let rounds = evaluation.rounds.clone();
         let summary = match &evaluation.rounds {
             Some(r) => format!("score {:.2}, best round {}", r.score, r.best_round),
             None => format!("scores {scores:?}"),
@@ -525,8 +543,9 @@ where
             policy_kl: kl,
             sims_per_sec: sps,
         });
+        rounds
     };
-    evaluate(0, 0.0, 0, 0, 0.0, 0.0, 0.0);
+    let mut last_rounds = evaluate(0, 0.0, 0, 0, 0.0, 0.0, 0.0);
 
     let budget_secs = spec.budget_minutes * 60.0;
     let mut iter = 0usize;
@@ -542,7 +561,8 @@ where
         hub.experiment_phase(id, format!("iter {iter}: self-play + training ({:.1}/{} min)", train_secs / 60.0, spec.budget_minutes));
         let t = Instant::now();
         service.reset_stats();
-        let sp = S::self_play(&service, &hp, &settings, S::SEED + 31 * id + iter as u64 * 131);
+        let sp_settings = S::self_play_settings(settings, last_rounds.as_ref());
+        let sp = S::self_play(&service, &hp, &sp_settings, S::SEED + 31 * id + iter as u64 * 131);
         let sp_secs = t.elapsed().as_secs_f64();
         buffer.extend(&sp.positions);
         let m = trainer.train_epoch(&buffer, &service, hp.batch_size, hp.train_steps, &mut rng)?;
@@ -552,7 +572,7 @@ where
         (value_loss, policy_kl) = (m.value_loss, m.policy_kl);
         sims_per_sec = (sp.positions.len() * hp.simulations_per_move) as f32 / sp_secs.max(1e-6) as f32;
         if iter.is_multiple_of(spec.eval_every) {
-            evaluate(iter, train_secs, games, positions, value_loss, policy_kl, sims_per_sec);
+            last_rounds = evaluate(iter, train_secs, games, positions, value_loss, policy_kl, sims_per_sec);
             last_eval = iter;
         }
     };

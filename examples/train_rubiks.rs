@@ -4,8 +4,9 @@
 //! last solved round `n`, solved in `r` moves.
 //!
 //! Every iteration plays self-play games (with root noise), trains on the new positions, and
-//! evaluates the network in noise-free games, printing the average game score, how often each
-//! round is solved and in how many moves. The weights are saved to
+//! evaluates the network on a fixed number of cubes at every scramble depth without noise
+//! ([`RubiksSettings::evaluate`]), printing the expected round-game score, how often each depth is
+//! solved and in how many moves. The weights are saved to
 //! `checkpoints/<save>.safetensors` after every iteration, so a run can be continued with
 //! `init=<save>.safetensors`.
 //!
@@ -16,11 +17,11 @@
 //! - run: `minutes=60` (training time, evaluation excluded), `iterations=0` (`0` = no cap),
 //!   `eval_every=1`, `save=rubiks_rounds`, `init=` (checkpoint to continue from)
 //! - game: `rounds=26`; round `n` allows `budget_per_turn × n + budget_extra` moves, at most
-//!   `budget_max` (`2`, `10`, `100`); `first_round=1`: self-play starts there (evaluation always
-//!   starts at round 1)
+//!   `budget_max` (`2`, `10`, `100`); `first_round=0`: self-play starts there (`0`: automatic,
+//!   from the last evaluation)
 //! - self-play: `games=512`, `sims=200`, `discount=0.9`, `alpha=0.5`, `eps=0.25`
 //! - training: `steps=500`, `batch=512`, `lr=0.001`, `buffer=500000`
-//! - evaluation: `eval_games=128`, `eval_sims=400`
+//! - evaluation: `eval_games=32` (cubes per depth), `eval_sims=400`
 //! - compute: `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512`
 
 use std::time::Instant;
@@ -100,13 +101,14 @@ fn main() -> candle_core::Result<()> {
     let mut rng = SmallRng::seed_from_u64(7);
 
     let r = settings.rounds;
+    let first = if r.first_round == 0 { "auto".to_string() } else { r.first_round.to_string() };
     println!(
-        "=== Rubik's cube round game: rounds {} to {} in self-play, round n allows {}n + {} moves (at most {}) ===",
-        r.first_round, r.max_rounds, r.moves_per_turn, r.extra_moves, r.max_moves
+        "=== Rubik's cube round game: rounds {first} to {} in self-play, round n allows {}n + {} moves (at most {}) ===",
+        r.max_rounds, r.moves_per_turn, r.extra_moves, r.max_moves
     );
     println!("{device} · {net:?}");
     println!(
-        "self-play {} games × {} sims (γ {}) · {} steps × {} (lr {}) · eval {} games × {} sims · {minutes} min",
+        "self-play {} games × {} sims (γ {}) · {} steps × {} (lr {}) · eval {} cubes per depth × {} sims · {minutes} min",
         hp.games_per_iteration,
         hp.simulations_per_move,
         settings.discount,
@@ -118,7 +120,7 @@ fn main() -> candle_core::Result<()> {
     );
     let evaluate = |iter: usize| {
         let t = Instant::now();
-        let stats = RoundStats::new(&settings.eval_rounds(), &settings.evaluate(&service, &hp, 900_000 + iter as u64).episodes);
+        let stats = settings.evaluate(&service, &hp, 900_000 + iter as u64);
         println!(
             "   eval: score {:.2} ± {:.2} · best round {} · {:.0} s\n{}",
             stats.score,
@@ -127,25 +129,28 @@ fn main() -> candle_core::Result<()> {
             t.elapsed().as_secs_f64(),
             stats.table()
         );
+        stats
     };
-    evaluate(0);
+    let mut last_eval = evaluate(0);
 
     let mut train_secs = 0.0;
     let mut iter = 0usize;
     while train_secs < minutes * 60.0 && (max_iterations == 0 || iter < max_iterations) {
         iter += 1;
         let t = Instant::now();
-        let sp = settings.self_play(&service, &hp, 1000 + iter as u64 * 131);
+        let sp_settings = settings.resolved(Some(&last_eval));
+        let sp = sp_settings.self_play(&service, &hp, 1000 + iter as u64 * 131);
         let sp_secs = t.elapsed().as_secs_f64();
         buffer.extend(&sp.positions);
         let m = trainer.train_epoch(&buffer, &service, hp.batch_size, hp.train_steps, &mut rng)?;
         train_secs += t.elapsed().as_secs_f64();
         trainer.save_checkpoint(checkpoints::path(&save))?;
 
-        let stats = RoundStats::new(&settings.rounds, &sp.episodes);
+        let stats = RoundStats::new(&sp_settings.rounds, &sp.episodes);
         println!(
-            "iter {iter:>3} | {:>5.1} min | self-play: score {:.2}, best round {}, {} positions, {:.0}k sims/s | KL {:.3} · value loss {:.4} | buffer {}",
+            "iter {iter:>3} | {:>5.1} min | self-play from round {}: score {:.2}, best round {}, {} positions, {:.0}k sims/s | KL {:.3} · value loss {:.4} | buffer {}",
             train_secs / 60.0,
+            sp_settings.rounds.first(),
             stats.score,
             stats.best_round,
             sp.positions.len(),
@@ -155,7 +160,7 @@ fn main() -> candle_core::Result<()> {
             buffer.len()
         );
         if iter.is_multiple_of(eval_every) {
-            evaluate(iter);
+            last_eval = evaluate(iter);
         }
     }
     println!("💾 Weights: {}", checkpoints::path(&save).display());

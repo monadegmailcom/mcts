@@ -1069,6 +1069,12 @@ impl TelemetryHub {
         self.inner.lock().expect("telemetry mutex poisoned").rubiks_settings
     }
 
+    /// The last evaluation of a game made of rounds (the cube), if one was recorded.
+    pub fn last_round_evaluation(&self, game: LabGame) -> Option<RoundStats> {
+        let guard = self.inner.lock().expect("telemetry mutex poisoned");
+        guard.state_for(game).history.iter().rev().find_map(|r| r.rounds.as_ref()?.eval.clone())
+    }
+
     pub fn set_phase(&self, iteration: usize, phase: impl Into<String>) {
         let game = self.active_game();
         self.set_phase_for(game, iteration, phase);
@@ -3469,7 +3475,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         <label>Evaluate Every N Iters</label>
         <input type="number" id="k-eval-every" min="1" max="1000" step="1">
       </div>
-      <div class="knob-item" title="Arena games vs each baseline per iteration. Openings are played twice with colors swapped.">
+      <div class="knob-item" title="Arena games vs each baseline per iteration. Openings are played twice with colors swapped. Rubik's cube: cubes per scramble depth.">
         <label>Eval Games / Opponent</label>
         <input type="number" id="k-eval-games" min="2" max="2000" step="2">
       </div>
@@ -3491,10 +3497,10 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     </h2>
     <p class="hint">Round <i>n</i> is a cube scrambled with <i>n</i> quarter turns, solvable within moves-per-turn × <i>n</i> + extra moves
       (at most the maximum); solving it leads to round <i>n</i> + 1, failing ends the game. The discount γ makes the network learn
-      γ<sup>moves to solved</sup>, an estimate of the distance to the solution. Evaluation plays Eval Games round games without noise.</p>
+      γ<sup>moves to solved</sup>, an estimate of the distance to the solution. Evaluation solves Eval Games cubes at every scramble depth without noise; its score is the expected round-game score.</p>
     <div class="knobs-grid">
       <div class="knob-item" title="Per-move discount of search values and value targets"><label>Discount γ</label><input type="number" id="g-discount" step="0.01" min="0.5" max="1"></div>
-      <div class="knob-item" title="Self-play games start at this round; evaluation always starts at round 1"><label>Self-Play First Round</label><input type="number" id="g-first_round" min="1" max="40"></div>
+      <div class="knob-item" title="Self-play games start at this round. 0 = automatic: three rounds below the first depth the last evaluation solved in fewer than 95% of the cubes"><label>Self-Play First Round (0 = auto)</label><input type="number" id="g-first_round" min="0" max="40"></div>
       <div class="knob-item" title="Last round (26 quarter turns reach every cube)"><label>Max Rounds</label><input type="number" id="g-max_rounds" min="1" max="40"></div>
       <div class="knob-item"><label>Budget: Moves per Turn</label><input type="number" id="g-moves_per_turn" min="0" max="10"></div>
       <div class="knob-item"><label>Budget: Extra Moves</label><input type="number" id="g-extra_moves" min="0" max="255"></div>

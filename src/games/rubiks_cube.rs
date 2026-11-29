@@ -24,7 +24,9 @@ use std::fmt;
 use rand::prelude::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
-use crate::alphazero::{AlphaZeroGame, Episode, SelfPlayConfig, SelfPlayResult, run_chained_self_play};
+use crate::alphazero::{
+    AlphaZeroGame, Episode, SelfPlayConfig, SelfPlayResult, run_chained_self_play, run_self_play_with_initializer,
+};
 use crate::hyperparams::AlphaZeroHyperparams;
 use crate::inference::{BatchEvaluator, InferenceService};
 use crate::mcts::Fpu;
@@ -568,7 +570,8 @@ impl AlphaZeroGame<INPUT_SIZE, POLICY_SIZE, 1> for RubiksCube {
             batch_size: 512,
             learning_rate: 1e-3,
             buffer_capacity: 500_000,
-            eval_games: 128,
+            // Cubes per scramble depth (see `RubiksSettings::evaluate`).
+            eval_games: 32,
             eval_sims: 400,
             ..AlphaZeroHyperparams::GENERIC
         }
@@ -607,7 +610,7 @@ impl RubiksSettings {
         Self {
             discount: self.discount.clamp(0.5, 1.0),
             rounds: RoundGame {
-                first_round: r.first_round.clamp(1, max_rounds),
+                first_round: r.first_round.min(max_rounds),
                 max_rounds,
                 moves_per_turn: r.moves_per_turn.min(10),
                 extra_moves: r.extra_moves,
@@ -616,50 +619,54 @@ impl RubiksSettings {
         }
     }
 
+    /// These settings with an automatic first round ([`RoundGame::first_round`] `0`) resolved from
+    /// the last evaluation by [`RoundStats::auto_first_round`]: round 1 before the first one.
+    pub fn resolved(self, last_eval: Option<&RoundStats>) -> Self {
+        if self.rounds.first_round > 0 {
+            return self;
+        }
+        let first_round = last_eval.map_or(1, RoundStats::auto_first_round).min(self.rounds.max_rounds as usize);
+        Self { rounds: RoundGame { first_round: first_round as u8, ..self.rounds }, ..self }
+    }
+
     /// The self-play games of one iteration: [`Self::rounds`] with `hp`'s search settings, root
     /// noise and this discount.
     pub fn self_play<E>(&self, service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>, hp: &AlphaZeroHyperparams, seed: u64) -> SelfPlayResult<INPUT_SIZE, POLICY_SIZE, 1>
     where
         E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
     {
-        Self::play(self.rounds, service, &hp.self_play_config(seed).with_discount(self.discount))
+        let rounds = self.rounds;
+        let config = hp.self_play_config(seed).with_discount(self.discount);
+        run_chained_self_play(service, &config, &|played, rng| rounds.next_round(played, rng))
     }
 
-    /// The evaluation games: [`Self::eval_rounds`], `hp.eval_games` games at
-    /// `hp.eval_simulations()` per move, without noise.
-    pub fn evaluate<E>(&self, service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>, hp: &AlphaZeroHyperparams, seed: u64) -> SelfPlayResult<INPUT_SIZE, POLICY_SIZE, 1>
+    /// The evaluation: `hp.eval_games` cubes at every scramble depth from 1 to `max_rounds`, each
+    /// to be solved within its round's move budget, at `hp.eval_simulations()` per move without
+    /// noise. Unlike a round game, it measures every depth, also those beyond the first failure.
+    pub fn evaluate<E>(&self, service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>, hp: &AlphaZeroHyperparams, seed: u64) -> RoundStats
     where
         E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
     {
-        let config = SelfPlayConfig::new(hp.eval_games, hp.eval_simulations(), seed)
+        let (rounds, depths) = (self.rounds, self.rounds.max_rounds as usize);
+        let config = SelfPlayConfig::new(hp.eval_games * depths, hp.eval_simulations(), seed)
             .with_workers(hp.eval_thread_count())
             .with_opening_moves(0)
             .with_puct(hp.c_base, hp.c_init)
             .with_fpu(hp.fpu)
             .with_dirichlet(0.3, 0.0)
             .with_discount(self.discount);
-        Self::play(self.eval_rounds(), service, &config)
-    }
-
-    /// The rules of evaluation games: those of self-play, but always from round 1, so that
-    /// evaluation scores stay comparable when [`RoundGame::first_round`] changes.
-    pub fn eval_rounds(&self) -> RoundGame {
-        RoundGame { first_round: 1, ..self.rounds }
-    }
-
-    fn play<E>(rounds: RoundGame, service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>, config: &SelfPlayConfig) -> SelfPlayResult<INPUT_SIZE, POLICY_SIZE, 1>
-    where
-        E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
-    {
-        run_chained_self_play(service, config, &|played, rng| rounds.next_round(played, rng))
+        let games = run_self_play_with_initializer(service, &config, |game, rng| rounds.round(game % depths + 1, rng));
+        RoundStats::benchmark(&games.episodes, depths)
     }
 }
 
-/// How a set of round games went.
+/// How a set of round games went ([`Self::new`]), or the evaluation benchmark
+/// ([`Self::benchmark`]).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RoundStats {
+    /// Games played (benchmark: cubes per depth).
     pub games: usize,
-    /// Mean game score and its standard error.
+    /// Mean game score and its standard error (benchmark: the expected score of a round game).
     pub score: f64,
     pub score_stderr: f64,
     /// Highest round solved in any game.
@@ -676,7 +683,7 @@ impl RoundStats {
     /// Statistics of round games played by `rules`, whose rounds ended as `games`
     /// ([`SelfPlayResult::episodes`]).
     pub fn new(rules: &RoundGame, games: &[Vec<Episode<1>>]) -> Self {
-        let skipped = rules.first_round as usize - 1;
+        let skipped = rules.first() - 1;
         let rounds = skipped + games.iter().map(Vec::len).max().unwrap_or(0);
         let mut stats = Self {
             games: games.len(),
@@ -701,6 +708,60 @@ impl RoundStats {
         }
         stats.best_round = stats.solved.iter().rposition(|&s| s > 0).map_or(0, |i| i + 1);
         stats
+    }
+
+    /// Statistics of the evaluation benchmark ([`RubiksSettings::evaluate`]), whose game `i` was
+    /// one cube scrambled with `i % depths + 1` quarter turns.
+    ///
+    /// The score is what a round game from round 1 scores on average without the move bonus:
+    /// `Σₙ p₁⋯pₙ` for the solve rates `pₖ` at depth `k`, the expected number of rounds solved in a
+    /// row. Its standard error comes from the delta method.
+    pub fn benchmark(games: &[Vec<Episode<1>>], depths: usize) -> Self {
+        let mut stats = Self {
+            games: games.len() / depths.max(1),
+            reached: vec![0; depths],
+            solved: vec![0; depths],
+            solve_moves: vec![0; depths],
+            ..Self::default()
+        };
+        for (i, cube) in games.iter().enumerate().filter_map(|(i, game)| game.first().map(|cube| (i % depths, cube))) {
+            stats.reached[i] += 1;
+            if solved(cube) {
+                stats.solved[i] += 1;
+                stats.solve_moves[i] += cube.moves;
+            }
+        }
+        let p = stats.solve_rates();
+        // ∂score/∂pⱼ = p₁⋯pⱼ₋₁ × (1 + pⱼ₊₁ + pⱼ₊₁pⱼ₊₂ + …), from the tail backwards.
+        let mut tail = vec![1.0; depths];
+        for j in (0..depths.saturating_sub(1)).rev() {
+            tail[j] = 1.0 + p[j + 1] * tail[j + 1];
+        }
+        let (mut head, mut variance) = (1.0, 0.0);
+        for j in 0..depths {
+            let n = stats.reached[j].max(1) as f64;
+            variance += (head * tail[j]).powi(2) * p[j] * (1.0 - p[j]) / n;
+            head *= p[j];
+            stats.score += head;
+        }
+        stats.score_stderr = variance.sqrt();
+        stats.best_round = stats.solved.iter().rposition(|&s| s > 0).map_or(0, |i| i + 1);
+        stats
+    }
+
+    /// Solve rate per round (`0` for rounds no game reached).
+    pub fn solve_rates(&self) -> Vec<f64> {
+        self.reached.iter().zip(&self.solved).map(|(&r, &s)| if r == 0 { 0.0 } else { s as f64 / r as f64 }).collect()
+    }
+
+    /// The first round for self-play that these results suggest: three rounds below the first
+    /// round solved in fewer than 95% of the games. Mastered rounds are skipped (their cubes still
+    /// come up on the way to solving deeper ones), while the imperfect rounds below the frontier
+    /// stay in.
+    pub fn auto_first_round(&self) -> usize {
+        let rates = self.solve_rates();
+        let frontier = rates.iter().position(|&p| p < 0.95).unwrap_or(rates.len()) + 1;
+        frontier.saturating_sub(3).max(1)
     }
 
     /// One line per round played: games that reached it, solve rate and average moves of the solves.
@@ -733,9 +794,10 @@ impl RoundStats {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RoundGame {
-    /// First round played. Self-play can skip the rounds the network has mastered, since their
-    /// cubes still come up on the way to solving deeper scrambles (a cube `k` moves from solved is
-    /// a round-`k` cube); evaluation always starts at round 1 ([`RubiksSettings::eval_rounds`]).
+    /// First round played, `0` (the default) for automatic: from the last evaluation
+    /// ([`RubiksSettings::resolved`]); a game played with `0` starts at round 1. Self-play can skip
+    /// the rounds the network has mastered, since their cubes still come up on the way to solving
+    /// deeper scrambles (a cube `k` moves from solved is a round-`k` cube).
     pub first_round: u8,
     /// Last round (26 quarter turns reach every cube).
     pub max_rounds: u8,
@@ -749,7 +811,7 @@ pub struct RoundGame {
 
 impl Default for RoundGame {
     fn default() -> Self {
-        Self { first_round: 1, max_rounds: 26, moves_per_turn: 2, extra_moves: 10, max_moves: 100 }
+        Self { first_round: 0, max_rounds: 26, moves_per_turn: 2, extra_moves: 10, max_moves: 100 }
     }
 }
 
@@ -759,18 +821,28 @@ impl RoundGame {
         (self.moves_per_turn as usize * round + self.extra_moves as usize).min(self.max_moves as usize) as u8
     }
 
-    /// The cube of the round after `played` (`first_round` if `played` is empty), or `None` when
+    /// The first round played (`first_round`, round 1 for automatic).
+    pub fn first(&self) -> usize {
+        self.first_round.max(1) as usize
+    }
+
+    /// The cube of the round after `played` (the first round if `played` is empty), or `None` when
     /// the game is over: the last round failed or `max_rounds` were solved.
     pub fn next_round(&self, played: &[Episode<1>], rng: &mut impl Rng) -> Option<RubiksGame> {
-        let round = self.first_round as usize + played.len();
+        let round = self.first() + played.len();
         if played.last().is_some_and(|r| !solved(r)) || round > self.max_rounds as usize {
             return None;
         }
+        Some(self.round(round, rng))
+    }
+
+    /// A cube of round `round`: scrambled with `round` quarter turns, with the round's move budget.
+    pub fn round(&self, round: usize, rng: &mut impl Rng) -> RubiksGame {
         // Scrambles that cancel out (e.g. `U D U' D'`) are drawn again.
         loop {
             let state = RubiksState::scrambled(round as u8, self.move_budget(round), rng);
             if !state.is_solved() {
-                return Some(RubiksGame::new(PlayerIndex::P0, state));
+                return RubiksGame::new(PlayerIndex::P0, state);
             }
         }
     }
@@ -778,7 +850,7 @@ impl RoundGame {
     /// Score of a game whose rounds ended as `played`: `n + 1/r` of its last solved round `n`,
     /// or `first_round - 1` if it solved none.
     pub fn score(&self, played: &[Episode<1>]) -> f64 {
-        let skipped = self.first_round as usize - 1;
+        let skipped = self.first() - 1;
         played
             .iter()
             .rposition(solved)
@@ -839,9 +911,29 @@ mod tests {
         assert_eq!(stats.best_round, 5);
         assert!((stats.score - 4.6).abs() < 1e-12);
         assert_eq!(stats.table().lines().count(), 3, "a header and rounds 5 and 6:\n{}", stats.table());
+    }
 
-        let settings = RubiksSettings { rounds: game, ..RubiksSettings::default() };
-        assert_eq!(settings.eval_rounds().first_round, 1, "evaluation always starts at round 1");
+    #[test]
+    fn benchmark_scores_the_expected_round_game_and_suggests_the_first_round() {
+        let cube = |solved: bool| vec![Episode { payoffs: [if solved { 1.0 } else { 0.0 }], moves: 4 }];
+        // Two cubes at each of depths 1 to 3, game `i` at depth `i % 3 + 1`: solve rates 1, ½, 0.
+        let games = [true, true, false, true, false, false].map(cube);
+        let stats = RoundStats::benchmark(&games, 3);
+        assert_eq!((stats.games, stats.best_round), (2, 2));
+        assert_eq!((&stats.reached[..], &stats.solved[..]), (&[2; 3][..], &[2, 1, 0][..]));
+        // 1 + 1·½ + 1·½·0; only depth 2 is uncertain: ∂score/∂p₂ = p₁(1 + p₃) = 1, Var p₂ = ¼ / 2.
+        assert!((stats.score - 1.5).abs() < 1e-9);
+        assert!((stats.score_stderr - 0.125f64.sqrt()).abs() < 1e-9);
+        assert_eq!(stats.auto_first_round(), 1);
+
+        // Mastered up to round 9, 89% at round 10: self-play starts at round 7.
+        let stats = RoundStats { reached: vec![100; 12], solved: [vec![100; 9], vec![89, 50, 10]].concat(), ..RoundStats::default() };
+        assert_eq!(stats.auto_first_round(), 7);
+        let auto = RubiksSettings::default();
+        assert_eq!(auto.resolved(None).rounds.first_round, 1);
+        assert_eq!(auto.resolved(Some(&stats)).rounds.first_round, 7);
+        let fixed = RubiksSettings { rounds: RoundGame { first_round: 4, ..RoundGame::default() }, ..auto };
+        assert_eq!(fixed.resolved(Some(&stats)), fixed);
     }
 
     #[test]

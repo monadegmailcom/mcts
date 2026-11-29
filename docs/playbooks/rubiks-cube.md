@@ -1,6 +1,6 @@
 # Playbook: Rubik's cube
 
-This playbook collects experience and recommendations for the 3×3×3 cube, from Nov 21 to Nov 26,
+This playbook collects experience and recommendations for the 3×3×3 cube, from Nov 21 to Nov 28,
 2026.
 
 - How to supervise a run in general: [training-supervision.md](training-supervision.md). The cube
@@ -36,8 +36,22 @@ The cube is trained as a game of rounds of rising difficulty (`RoundGame` in
   from solved). Failing ends the game.
 - A game scores `n + 1/r` for its last solved round `n`, solved in `r` moves.
 - Self-play games start at `first_round`. The skipped rounds count as solved, so a game that fails
-  its first round scores `first_round − 1`. **Evaluation always starts at round 1**, so its scores
-  stay comparable when `first_round` changes.
+  its first round scores `first_round − 1`.
+  - `first_round` 0 (the default) picks it automatically before each iteration: three rounds below
+    the first depth the last evaluation solved in fewer than 95% of the cubes, at least 1.
+
+### The evaluation benchmark
+
+The evaluation does not play round games. It plays `eval_games` cubes (default 32) at every
+scramble depth 1–`max_rounds`, each within its round's move budget, with `eval_sims` and no noise.
+
+- **Score:** `Σₙ p₁⋯pₙ` over the solve rates `pₙ` per depth: the expected number of rounds a round
+  game would solve in a row, without the `1/r` move bonus. Its standard error comes from the delta
+  method over the per-depth rates.
+- **Why not chained games:** a chained evaluation reaches depth 15 only in the few games that
+  solved 1–14, so it says almost nothing about the deep rounds that matter. The benchmark measures
+  every depth with the same number of cubes, and it doesn't depend on `first_round`.
+- **Cost:** 26 × 32 = 832 cubes at 400 sims, about 140 s on the M4. Use `eval_every` 5.
 - Each round is one episode: searched, labelled and learned on its own. The game only decides
   *which* cubes are played, moving on to deeper scrambles as the network improves.
 
@@ -61,29 +75,29 @@ sit next to the shared knobs.
 
 | Setting | Default | Used Nov 25 | Note |
 |---|---|---|---|
-| `discount` γ | 0.9 | 0.9 | 20 moves from solved is worth 0.12, 25 moves 0.07. Raise to 0.95 once rounds ≥ 15 matter (§6) |
-| `first_round` | 1 | 1 | Self-play only. See §6 for when to raise it |
+| `discount` γ | 0.9 | 0.9 | 20 moves from solved is worth 0.12, 25 moves 0.07. 0.95 was no better in a 30-minute test (§5) |
+| `first_round` | 0 (auto) | 1 | Self-play only. Auto follows the evaluation (§1) |
 | `max_rounds` | 26 | 26 | |
 | `moves_per_turn` / `extra_moves` / `max_moves` | 2 / 10 / 100 | the same | Never the limit so far: solved rounds take about `n` moves |
 | `games_per_iteration` | 512 | 512 | |
-| `simulations_per_move` | 200 | 200 | Never varied |
+| `simulations_per_move` | 200 | 200 | 800 was no better per training minute (§5) |
 | `opening_moves` | 0 | 0 | No temperature moves: a wrong move only costs moves |
 | `dirichlet_alpha` / `_epsilon` | 0.5 / 0.25 | the same | Never varied |
 | FPU | absolute 0 | the same | An untried move is assumed to lead nowhere |
-| `value_q_weight` | 0 | 0 | |
+| `value_q_weight` | 0 | 0 | 0.5 was no better in a 30-minute test (§5) |
 | `train_steps` × `batch_size` | 500 × 512 | the same | Reuse ≈ 6 at 87 positions per game; 25 in the first iteration (§5) |
 | `learning_rate` | 1e-3 | 1e-3 | Never varied |
 | `buffer_capacity` | 500k | 500k | About 11 iterations at 44k positions each |
-| `eval_games` / `eval_sims` / `eval_every` | 128 / 400 / 1 | the same | Evaluation took 45–49% of each iteration; see §6 |
+| `eval_games` / `eval_sims` / `eval_every` | 32 per depth / 400 / 1 | 128 chained games / 400 / 1 | The benchmark (§1) takes about 140 s; use `eval_every` 5 |
 
 ## 4. Networks and their scores
 
-| Checkpoint | How it was trained | Evaluation score (128 games, 400 sims) |
+| Checkpoint | How it was trained | Benchmark score (32 cubes per depth, 400 sims) |
 |---|---|---|
-| `rubiks_alphazero` in `mcts-rubiks/checkpoints/` | Live run Nov 25, 30 iterations from scratch, defaults (§3), 77 min on the M4 | **10.82 ± 0.09**: rounds 1–9 solved every time; from the start, round 10 is solved in 88%, round 11 in 56%, round 12 in 23%, round 13 in 5% of the games |
+| `rubiks_run1_iter0030` in `mcts-rubiks/checkpoints/` | Live run Nov 25, 30 iterations from scratch, defaults (§3), 77 min on the M4 | **10.61 ± 0.19**. Solve rates by depth: 1–8 100%, 9 97%, 10 84%, 11 66%, 12 44%, 13 19%, 14–16 9–19%, 17–18 3%, 19–26 0%. The old chained evaluation gave 10.82 ± 0.09 |
 
-Save it under a run name (`rubiks_run1_iter0030`) before continuing: the live checkpoint is
-rewritten after every iteration.
+Save the live checkpoint (`rubiks_alphazero`) under a run name before continuing: it is rewritten
+after every iteration.
 
 ## 5. Run history and what it taught
 
@@ -119,31 +133,40 @@ rewritten after every iteration.
      evaluation 60–95 s. Iteration 10 took twice as long; the cause is unknown (another process?).
    - **Sample reuse** falls as the games get longer: 25 in iteration 1 (20 positions per game),
      about 6 from iteration 10 on.
+4. **Nov 28 – benchmark, automatic `first_round` and four lab experiments.** Each experiment
+   continued `rubiks_run1_iter0030` for 30 training minutes on the M4, with `first_round` auto
+   (it chose 7), `eval_every` 5 and the benchmark (§1). Only the named setting differs from the
+   defaults:
+
+   | Experiment | Iterations in 30 min | Score at start → peak → end |
+   |---|---|---|
+   | A defaults (γ 0.9, `value_q_weight` 0, 200 sims) | 21 | 10.61 → 10.95 → 10.35 |
+   | B `value_q_weight` 0.5 | 22 | 10.43 → 10.91 → 10.59 |
+   | C γ 0.95 | 21 | 10.50 → 10.78 → 10.23 |
+   | D 800 sims | 6 | 10.50 → 10.50 → 10.48 |
+
+   - **No setting stood out.** All scores lie within 10.2–11.0, while the same network scored
+     10.43–10.61 in the four start evaluations: the noise between evaluations (about ± 0.2, and
+     ± 8 points per depth with 32 cubes) is as large as anything the settings changed.
+   - **No progress in 30 minutes either.** The live run gained only 0.4 over its last 10 iterations;
+     20 more iterations are too few to show a difference, so 30-minute experiments cannot rank
+     these settings at this stage.
+   - **800 sims** costs four times as much per iteration and gave nothing in return.
 
 ## 6. Where to go next
 
-1. **Continue the run** from `rubiks_alphazero` (iteration 30), saved as `rubiks_run1_iter0030`:
-   - `first_round` 7. Rule of thumb: three rounds below the first round the evaluation solves in
-     fewer than 95% of the games that reach it (iteration 30: round 10, 89%). Raise it as that
-     round moves up.
-   - `eval_every` 5, or `eval_games` 64 (± about 0.15 instead of 0.11). Evaluation now costs as
-     much as self-play.
-   - Expect the self-play score to jump when `first_round` changes (skipped rounds count as
-     solved). Judge by the evaluation score.
-2. **Learning rate:** once 10 iterations add less than about 0.2 to the evaluation score, drop it
-   from 1e-3 to 3e-4. As with UTTT, expect a one-time gain, not a new slope.
-3. **Discount:** at round 15 and beyond, raise γ from 0.9 to 0.95, so that cubes 20 and 25 moves
-   from solved are worth 0.36 and 0.28 instead of 0.12 and 0.07. Changing γ changes every value
-   target; expect a dip of a few iterations until the buffer has turned over.
-4. **Sims per move:** 200 was never varied. With search depth mattering more for deep scrambles,
-   compare 200 vs 400 once `first_round` has removed the easy rounds.
-5. **Production:** a long run on the RunPod CUDA pod. Run the engine-tuning playbook for the cube
+1. **Longer runs before more tuning.** Changes of this size need runs of hours, not 30 minutes, or
+   a benchmark with more cubes per depth (64 halves the variance; it costs 280 s at 400 sims).
+2. **Learning rate:** progress is now below about 0.2 per 10 iterations; try 3e-4. As with UTTT,
+   expect a one-time gain, not a new slope.
+3. **Discount and `value_q_weight`:** keep 0.9 and 0 until a longer run shows the deep rounds
+   stalling; γ 0.95 values cubes 20 and 25 moves from solved at 0.36 and 0.28 instead of 0.12 and
+   0.07.
+4. **Production:** a long run on the RunPod CUDA pod. Run the engine-tuning playbook for the cube
    first: its throughput on CUDA has not been measured.
 
 **Ideas, not tried:**
 
-- An adaptive `first_round` that follows the evaluation's solve rates on its own, for unattended
-  runs.
 - A smaller `extra_moves`: failed rounds are 37% of the positions, and solved rounds never needed
   the extra room so far.
 - The cube's 48 symmetries (with color relabelling) as data augmentation.
