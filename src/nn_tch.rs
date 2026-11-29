@@ -388,24 +388,23 @@ fn lock(m: &SharedModel) -> MutexGuard<'_, TchModel> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Multi-replica libtorch evaluator: replica 0 is shared with the trainer, further replicas
-/// (one per extra GPU) are refreshed by [`TchEvaluator::sync_workers`]. Clones share weights.
+/// Multi-replica libtorch evaluator: inference worker `i` uses replica `i % replicas`, and
+/// [`TchEvaluator::sync_workers`] refreshes the replicas from `master`. A standalone evaluator
+/// evaluates on its master; one built for a trainer ([`TchEvaluator::new`]) holds copies only, so
+/// the trainer can update its weights while inference runs. Clones share weights.
 #[derive(Clone)]
 pub struct TchEvaluator {
+    master: SharedModel,
     replicas: Vec<SharedModel>,
     cfg: AlphaZeroNetConfig,
     dims: (usize, usize, usize),
 }
 
 impl TchEvaluator {
+    /// Replicas on `devices` with copies of the trainer's `master` weights.
     pub fn new(master: SharedModel, cfg: AlphaZeroNetConfig, devices: &[NnDevice], dims: (usize, usize, usize)) -> Result<Self> {
-        let mut replicas = vec![master];
-        for d in devices.iter().skip(1) {
-            replicas.push(Arc::new(Mutex::new(TchModel::new(&cfg, tch_device(*d), dims.0, dims.1, dims.2))));
-        }
-        let eval = Self { replicas, cfg, dims };
-        eval.sync_workers()?;
-        Ok(eval)
+        let replicas = devices.iter().map(|&d| Self::replica(&cfg, d, dims)).collect();
+        Self::with_replicas(master, replicas, cfg, dims)
     }
 
     pub fn standalone(cfg: &AlphaZeroNetConfig, devices: &[NnDevice], dims: (usize, usize, usize), checkpoint: Option<&Path>) -> Result<Self> {
@@ -415,33 +414,49 @@ impl TchEvaluator {
             let _mps = mps_guard(dev);
             model.vs.load(path).map_err(err)?;
         }
-        Self::new(Arc::new(Mutex::new(model)), *cfg, devices, dims)
+        let master = Arc::new(Mutex::new(model));
+        let replicas = std::iter::once(Arc::clone(&master))
+            .chain(devices.iter().skip(1).map(|&d| Self::replica(cfg, d, dims)))
+            .collect();
+        Self::with_replicas(master, replicas, *cfg, dims)
+    }
+
+    fn replica(cfg: &AlphaZeroNetConfig, device: NnDevice, dims: (usize, usize, usize)) -> SharedModel {
+        Arc::new(Mutex::new(TchModel::new(cfg, tch_device(device), dims.0, dims.1, dims.2)))
+    }
+
+    fn with_replicas(master: SharedModel, replicas: Vec<SharedModel>, cfg: AlphaZeroNetConfig, dims: (usize, usize, usize)) -> Result<Self> {
+        let eval = Self { master, replicas, cfg, dims };
+        eval.sync_workers()?;
+        Ok(eval)
     }
 
     pub fn num_replicas(&self) -> usize {
         self.replicas.len()
     }
 
+    /// Copies the master's weights into every replica that is not the master itself. A replica
+    /// is locked only while it is copied, so inference on the others goes on.
     pub fn sync_workers(&self) -> Result<()> {
-        if self.replicas.len() <= 1 {
-            return Ok(());
-        }
-        let master = lock(&self.replicas[0]);
-        for r in &self.replicas[1..] {
-            lock(r).vs.copy(&master.vs).map_err(err)?;
+        let master = lock(&self.master);
+        for replica in self.replicas.iter().filter(|r| !Arc::ptr_eq(r, &self.master)) {
+            // Lock order: master, replica, then the MPS lock (as in `evaluate_flat`).
+            let mut replica = lock(replica);
+            let _mps = mps_guard(replica.device);
+            replica.vs.copy(&master.vs).map_err(err)?;
         }
         Ok(())
     }
 
     pub fn save_safetensors(&self, path: &Path) -> Result<()> {
-        let m = lock(&self.replicas[0]);
+        let m = lock(&self.master);
         let _mps = mps_guard(m.device);
         m.vs.save(path).map_err(err)
     }
 
     pub fn load_safetensors(&self, path: &Path) -> Result<()> {
         {
-            let mut m = lock(&self.replicas[0]);
+            let mut m = lock(&self.master);
             let _mps = mps_guard(m.device);
             m.vs.load(path).map_err(err)?;
         }
@@ -450,7 +465,7 @@ impl TchEvaluator {
 
     pub fn reset_random_weights(&self) -> Result<()> {
         {
-            let mut m = lock(&self.replicas[0]);
+            let mut m = lock(&self.master);
             let fresh = TchModel::new(&self.cfg, m.device, self.dims.0, self.dims.1, self.dims.2);
             let _mps = mps_guard(m.device);
             m.vs.copy(&fresh.vs).map_err(err)?;
@@ -477,8 +492,8 @@ impl TchEvaluator {
     }
 }
 
-/// AdamW trainer over the shared replica-0 model, plus the exponentially weighted average (EWA)
-/// of its weights in a second model.
+/// AdamW trainer over its model (the master of [`TchEvaluator::new`]), plus the exponentially
+/// weighted average (EWA) of its weights in a second model.
 pub struct TchTrainer {
     model: SharedModel,
     opt: nn::Optimizer,

@@ -449,14 +449,16 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
         }
     }
 
-    /// Builds a batched [`InferenceService`] sharing this trainer's live weights: replica 0 uses
-    /// the trainer's model in place; further `devices` (e.g. extra CUDA GPUs) get copies that are
-    /// refreshed after every [`Self::train_epoch`]. `devices` must use the trainer's backend.
+    /// Builds a batched [`InferenceService`] on this trainer's weights, refreshed by
+    /// [`Self::publish`] (and so after every [`Self::train_epoch`]). With libtorch every replica
+    /// is a copy; with candle replica 0 uses the trainer's model in place and further `devices`
+    /// (e.g. extra CUDA GPUs) get copies. `devices` must use the trainer's backend.
     pub fn build_inference_service(
         &self,
         max_batch_size: usize,
         devices: &[NnDevice],
     ) -> Result<InferenceService<NetEvaluator<G, P, N>, G, P, N>> {
+        assert!(!devices.is_empty(), "inference needs at least one device");
         assert!(devices.iter().all(|d| d.backend == self.device.backend), "inference devices must use the trainer's backend");
         let evaluator = match &self.imp {
             TrainerImpl::Candle(t) => {
@@ -530,7 +532,7 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
     }
 
     /// Runs `steps` mini-batch gradient updates sampled uniformly from `buffer`, pausing
-    /// `service` during the weight update and synchronizing multi-GPU replicas before resuming.
+    /// `service` during the weight update and publishing the new weights to it before resuming.
     pub fn train_epoch(
         &mut self,
         buffer: &ReplayBuffer<G, P, N>,
@@ -539,20 +541,38 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
         steps: usize,
         rng: &mut impl RngExt,
     ) -> Result<TrainMetrics> {
-        assert!(steps > 0, "steps must be > 0");
         service.pause_inference();
+        let metrics = self.train_steps(buffer, batch_size, steps, rng);
+        let published = Self::publish(service);
+        service.resume_inference();
+        let metrics = metrics?;
+        published?;
+        Ok(metrics)
+    }
+
+    /// Whether [`Self::train_steps`] may run while the inference service of
+    /// [`Self::build_inference_service`] serves requests (see [`Backend::trains_beside_inference`]).
+    pub const fn trains_beside_inference(&self) -> bool {
+        self.device.backend.trains_beside_inference()
+    }
+
+    /// `steps` mini-batch gradient updates sampled uniformly from `buffer`; their mean losses.
+    /// The inference service keeps its weights until [`Self::publish`].
+    pub fn train_steps(
+        &mut self,
+        buffer: &ReplayBuffer<G, P, N>,
+        batch_size: usize,
+        steps: usize,
+        rng: &mut impl RngExt,
+    ) -> Result<TrainMetrics> {
+        assert!(steps > 0, "steps must be > 0");
         let mut sum = TrainMetrics::default();
+        let (mut st, mut pol, mut val) =
+            (std::mem::take(&mut self.states_scratch), std::mem::take(&mut self.policies_scratch), std::mem::take(&mut self.values_scratch));
         let mut result = Ok(());
         for _ in 0..steps {
-            let mut st = std::mem::take(&mut self.states_scratch);
-            let mut pol = std::mem::take(&mut self.policies_scratch);
-            let mut val = std::mem::take(&mut self.values_scratch);
             buffer.sample_flat_batch(batch_size, &mut st, &mut pol, &mut val, rng);
-            let res = self.train_step_flat(&st, &pol, &val, batch_size);
-            self.states_scratch = st;
-            self.policies_scratch = pol;
-            self.values_scratch = val;
-            match res {
+            match self.train_step_flat(&st, &pol, &val, batch_size) {
                 Ok(m) => {
                     sum.total_loss += m.total_loss;
                     sum.policy_loss += m.policy_loss;
@@ -565,10 +585,8 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
                 }
             }
         }
-        let synced = service.evaluator().sync_workers();
-        service.resume_inference();
+        (self.states_scratch, self.policies_scratch, self.values_scratch) = (st, pol, val);
         result?;
-        synced?;
         let inv = 1.0 / (steps as f32);
         Ok(TrainMetrics {
             total_loss: sum.total_loss * inv,
@@ -576,6 +594,12 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
             policy_kl: sum.policy_kl * inv,
             value_loss: sum.value_loss * inv,
         })
+    }
+
+    /// Copies the trained weights into the replicas of `service` (built by
+    /// [`Self::build_inference_service`]).
+    pub fn publish(service: &InferenceService<NetEvaluator<G, P, N>, G, P, N>) -> Result<()> {
+        service.evaluator().sync_workers()
     }
 
     /// Saves the model weights to `path` in `.safetensors` format, with the architecture in the
@@ -911,6 +935,64 @@ mod tests {
                 .collect();
             assert!(frozen.is_empty(), "{cfg:?}: parameters without gradient: {frozen:?}");
         }
+    }
+
+    /// With libtorch the inference service has its own weights: training runs while self-play
+    /// does, and every replica sees the trainer's weights after `publish` and after a reset.
+    #[cfg(feature = "tch")]
+    #[test]
+    fn tch_trains_during_self_play_and_publishes() {
+        use crate::inference::BatchEvaluator;
+        let dev = NnDevice::CPU_TCH;
+        let cfg = crate::games::tic_tac_toe::net_mlp();
+        let mut trainer = AlphaZeroTrainer::<27, 9, 2>::new(cfg, 3e-3, 1e-4, dev).unwrap();
+        assert!(trainer.trains_beside_inference());
+        let service = trainer.build_inference_service(16, &[dev, dev]).unwrap();
+        let root = TttGame::new(PlayerIndex::PLAYER1, EMPTY_STATE);
+        let sp_cfg = SelfPlayConfig::new(8, 16, 7).with_workers(2);
+        let mut buffer = ReplayBuffer::<27, 9, 2>::new(4096);
+        buffer.extend(&run_self_play(&root, &service, &sp_cfg).positions);
+
+        let mut rng = SmallRng::seed_from_u64(5);
+        let (mut st, mut pol, mut val) = (Vec::new(), Vec::new(), Vec::new());
+        buffer.sample_flat_batch(8, &mut st, &mut pol, &mut val, &mut rng);
+        let states = st.as_chunks::<27>().0.to_vec();
+        let outputs = |ev: &NetEvaluator<27, 9, 2>, worker: usize| {
+            let mut p = vec![[0f32; 9]; states.len()];
+            let mut v = vec![[0f32; 2]; states.len()];
+            ev.evaluate_batch(worker, &states, &mut p, &mut v);
+            p.as_flattened().iter().chain(v.as_flattened()).copied().collect::<Vec<f32>>()
+        };
+        let trainer_outputs = |t: &AlphaZeroTrainer<27, 9, 2>| {
+            let path = std::env::temp_dir().join(format!("mcts_publish_{}.safetensors", std::process::id()));
+            t.save_checkpoint(&path).unwrap();
+            let ev = NetEvaluator::<27, 9, 2>::standalone(&cfg, &[dev], Some(&path)).unwrap();
+            let _ = std::fs::remove_file(&path);
+            outputs(&ev, 0)
+        };
+        let close = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5);
+        let service_matches = |expected: &[f32]| (0..2).all(|w| close(&outputs(service.evaluator(), w), expected));
+
+        let before = trainer_outputs(&trainer);
+        assert!(service_matches(&before));
+        let (played, metrics) = std::thread::scope(|scope| {
+            let games = scope.spawn(|| run_self_play(&root, &service, &sp_cfg));
+            let metrics = trainer.train_steps(&buffer, 32, 20, &mut rng).unwrap();
+            (games.join().unwrap(), metrics)
+        });
+        assert_eq!(played.total_games, 8);
+        assert!(metrics.total_loss.is_finite());
+        assert!(service_matches(&before), "the service keeps its weights until they are published");
+
+        AlphaZeroTrainer::publish(&service).unwrap();
+        let trained = trainer_outputs(&trainer);
+        assert!(!close(&trained, &before), "training changed the weights");
+        assert!(service_matches(&trained));
+
+        trainer.reset(&service, 3e-3, 1e-4).unwrap();
+        let fresh = trainer_outputs(&trainer);
+        assert!(!close(&fresh, &trained), "reset drew new weights");
+        assert!(service_matches(&fresh), "reset reaches the service");
     }
 
     /// From identical weights and data, both backends follow the same loss trajectory.

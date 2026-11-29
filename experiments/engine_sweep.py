@@ -2,12 +2,13 @@
 
 Queues one short experiment per configuration. All start from the same checkpoint and differ only
 in the engine settings: backend, inference batch and workers, games per iteration, self-play
-threads, SGD split. Experiments have their own network, replay buffer and inference service, so
+threads, SGD split, SGD during self-play. Experiments have their own network, replay buffer and inference service, so
 the live network and its training charts stay untouched. They run only while live training is
 paused.
 
 For each configuration it prints:
-- self-play and SGD time per iteration;
+- self-play time per iteration, and the SGD time beyond it (with train_during_self_play only the
+  part self-play does not cover);
 - games per training minute (the target);
 - self-play simulations/s, the mean batch (positions per network call), and the experiment's
   final losses, a NaN check.
@@ -39,6 +40,7 @@ def standard_sweep(hp, system, gpus, cores):
     sweep += [(f"{2 * games} games, {2 * steps} steps", {}, {"games_per_iteration": 2 * games, "train_steps": 2 * steps})]
     sweep += [(f"SGD {2 * steps} x {batch // 2}", {}, {"train_steps": 2 * steps, "batch_size": batch // 2})]
     sweep += [(f"{cores} self-play threads", {}, {"self_play_threads": cores})]
+    sweep += [("SGD during self-play", {}, {"train_during_self_play": True})]
     return [{"name": n, "system": {**system, **s}, "knobs": k} for n, s, k in sweep]
 
 
