@@ -66,7 +66,8 @@ costs 12–60 moves.
 | ResMlp (default) | 1024 wide, 6 residual blocks, heads 256; about 13M parameters | Chosen to be able to learn a full solver when fully trained (DeepCubeA used a similar MLP). Solved rounds 1–9 every time after about 25 minutes on the M4 |
 
 - Convolutions don't fit: neighbouring stickers lie on different faces.
-- Smaller or larger nets have not been compared.
+- Smaller or larger nets have not been compared. `net_blocks` / `net_width` resize the default for
+  the next **Reset** or experiment (0 = the default 6 × 1024).
 
 ## 3. Settings and hyperparameters
 
@@ -80,6 +81,7 @@ sit next to the shared knobs.
 | `max_rounds` | 26 | 26 | |
 | `moves_per_turn` / `extra_moves` / `max_moves` | 2 / 10 / 100 | the same | Never the limit so far: solved rounds take about `n` moves |
 | `games_per_iteration` | 512 | 512 | |
+| `games_in_flight` | 0 (auto) | — | Continuous self-play (Nov 29, from UTTT): an iteration ends once `games_per_iteration` games have finished; the others pause and continue in the next iteration, in the same round. Not measured for the cube yet |
 | `simulations_per_move` | 200 | 200 | 800 was no better per training minute (§5) |
 | `opening_moves` | 0 | 0 | No temperature moves: a wrong move only costs moves |
 | `dirichlet_alpha` / `_epsilon` | 0.5 / 0.25 | the same | Never varied |

@@ -25,7 +25,7 @@ use rand::prelude::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
 
 use crate::alphazero::{
-    AlphaZeroGame, Episode, SelfPlayConfig, SelfPlayResult, run_chained_self_play, run_self_play_with_initializer,
+    AlphaZeroGame, Episode, SelfPlayConfig, SelfPlayPool, SelfPlayResult, run_self_play_with_initializer,
 };
 use crate::hyperparams::AlphaZeroHyperparams;
 use crate::inference::{BatchEvaluator, InferenceService};
@@ -630,14 +630,20 @@ impl RubiksSettings {
     }
 
     /// The self-play games of one iteration: [`Self::rounds`] with `hp`'s search settings, root
-    /// noise and this discount.
-    pub fn self_play<E>(&self, service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>, hp: &AlphaZeroHyperparams, seed: u64) -> SelfPlayResult<INPUT_SIZE, POLICY_SIZE, 1>
+    /// noise and this discount. Games paused in `pool` continue first (see [`SelfPlayPool`]).
+    pub fn self_play<E>(
+        &self,
+        service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>,
+        hp: &AlphaZeroHyperparams,
+        seed: u64,
+        pool: &mut SelfPlayPool<RubiksCube, INPUT_SIZE, POLICY_SIZE, 1>,
+    ) -> SelfPlayResult<INPUT_SIZE, POLICY_SIZE, 1>
     where
         E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
     {
         let rounds = self.rounds;
         let config = hp.self_play_config(seed).with_discount(self.discount);
-        run_chained_self_play(service, &config, &|played, rng| rounds.next_round(played, rng))
+        pool.play_chained(service, &config, &|played, rng| rounds.next_round(played, rng))
     }
 
     /// The evaluation: `hp.eval_games` cubes at every scramble depth from 1 to `max_rounds`, each

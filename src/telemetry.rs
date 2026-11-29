@@ -6,17 +6,19 @@
 //! - `GET /`: The interactive **AlphaZero Browser Lab, Multi-Engine Arena & Play Inspector**.
 //! - `GET /api/state`: Live JSON snapshot of the active game (`"ttt"` or `"uttt"`), training
 //!   lifecycle status (`paused`, `phase`, `current_iteration`), per-game training history,
-//!   tunable hyperparameter knobs, registered `.safetensors` models, hardware calibration report,
-//!   and multi-match history.
+//!   tunable hyperparameter knobs, registered `.safetensors` models with their architecture,
+//!   hardware calibration report, and multi-match history.
 //! - `POST /api/train_control`: Interactive training lifecycle control (`start`, `pause`, `step`,
 //!   `reset`, `set_game`, `set_targets`).
 //! - `POST /api/knobs`: Updates live training hyperparameter knobs for the active game.
 //! - `POST /api/models`: Saves the live NN to `checkpoints/<game>_<name>.safetensors`, takes a 1-click
-//!   iteration snapshot, loads a `.safetensors` checkpoint into the live model, or deletes a checkpoint.
+//!   iteration snapshot, loads a `.safetensors` checkpoint into the live model, deletes a checkpoint,
+//!   or converts a block network to one policy context per block (`widen_policy_context`).
 //! - `POST /api/calibrate`: Benchmarks actual per-move thinking times (`µs/sim`, `µs/eval`, and
 //!   per-depth Minimax `µs/move`) on the current hardware for fair equal-compute matches.
 //! - `POST /api/match`: Runs a parallel role-swapped multi-match (`ttt` or `uttt`) between any two
-//!   configurable engines (`alphazero`, `mcts`, `tree-minimax`, `minimax`, `random`) and reports
+//!   configurable engines (`alphazero`, `mcts`, `tree-minimax`, `minimax`, `random`, and for
+//!   `uttt` also `utttai`, see [`crate::utttai`]) and reports
 //!   both W/D/L and actual measured thinking time (`µs/move`) per engine.
 //! - `POST /api/play`: Board and engine analysis for a single game in the Play tab (see [`crate::play`]).
 //! - `POST /api/elo`: Queues a calibration of the game's Elo anchors (`anchors`, `games_per_pair`);
@@ -24,7 +26,8 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -45,6 +48,7 @@ use crate::checkpoints;
 use crate::opponents::{self, OpponentSpec};
 use crate::play::{self, PlayRequest, PlayableGame};
 use crate::utilization::UtilizationMonitor;
+use crate::utttai::UtttAiNet;
 use crate::inference::InferenceService;
 use crate::matchup::{RandomPlayer, run_multi_match, run_multi_match_with_openings};
 use crate::mcts::{Fpu, MctsConfig, MctsPlayer, PlayoutEvaluator, Uct};
@@ -358,6 +362,7 @@ impl LiveKnobs {
                 "{{",
                 "\"paused\":{},",
                 "\"games_per_iteration\":{},",
+                "\"games_in_flight\":{},",
                 "\"simulations_per_move\":{},",
                 "\"self_play_threads\":{},",
                 "\"opening_moves\":{},",
@@ -374,6 +379,8 @@ impl LiveKnobs {
                 "\"weight_decay\":{:.6},",
                 "\"buffer_capacity\":{},",
                 "\"ewa_window\":{},",
+                "\"net_blocks\":{},",
+                "\"net_width\":{},",
                 "\"eval_games\":{},",
                 "\"eval_sims\":{},",
                 "\"eval_threads\":{},",
@@ -382,6 +389,7 @@ impl LiveKnobs {
             ),
             self.paused,
             self.games_per_iteration,
+            self.games_in_flight,
             self.simulations_per_move,
             self.self_play_threads,
             self.opening_moves,
@@ -398,6 +406,8 @@ impl LiveKnobs {
             self.weight_decay,
             self.buffer_capacity,
             self.ewa_window,
+            self.net_blocks,
+            self.net_width,
             self.eval_games,
             self.eval_sims,
             self.eval_threads,
@@ -487,17 +497,20 @@ pub struct ModelInfo {
     pub game: &'static str,
     pub size_bytes: u64,
     pub description: String,
+    /// The network at a glance (see [`checkpoints::describe`]); `"unknown"` if it can't be read.
+    pub architecture: String,
 }
 
 impl ModelInfo {
     fn to_json(&self) -> String {
         format!(
-            "{{\"id\":\"{}\",\"kind\":\"{}\",\"game\":\"{}\",\"size_bytes\":{},\"description\":\"{}\"}}",
+            "{{\"id\":\"{}\",\"kind\":\"{}\",\"game\":\"{}\",\"size_bytes\":{},\"description\":\"{}\",\"architecture\":\"{}\"}}",
             escape_json(&self.id),
             self.kind,
             self.game,
             self.size_bytes,
             escape_json(&self.description),
+            escape_json(&self.architecture),
         )
     }
 }
@@ -530,6 +543,8 @@ pub struct CalibrationReport {
     pub mcts_us_per_sim_4tree: f32,
     pub tree_minimax_us_per_eval: f32,
     pub minimax_depths: Vec<MinimaxDepthTiming>,
+    /// uttt.ai's search (UTTT only; `0` when its network is not on disk).
+    pub utttai_us_per_sim: f32,
 }
 
 impl CalibrationReport {
@@ -550,6 +565,7 @@ impl CalibrationReport {
                 "\"mcts_us_per_sim_1tree\":{:.3},",
                 "\"mcts_us_per_sim_4tree\":{:.3},",
                 "\"tree_minimax_us_per_eval\":{:.3},",
+                "\"utttai_us_per_sim\":{:.3},",
                 "\"minimax_depths\":[{}]",
                 "}}"
             ),
@@ -559,6 +575,7 @@ impl CalibrationReport {
             finite_or_zero(self.mcts_us_per_sim_1tree),
             finite_or_zero(self.mcts_us_per_sim_4tree),
             finite_or_zero(self.tree_minimax_us_per_eval),
+            finite_or_zero(self.utttai_us_per_sim),
             depths_json,
         )
     }
@@ -567,7 +584,7 @@ impl CalibrationReport {
 /// Configuration for one side of a Multi-Match in the Browser Lab (`ttt` or `uttt`).
 #[derive(Clone, Debug)]
 pub struct TttEngineConfig {
-    /// `"alphazero"`, `"mcts"`, `"tree-minimax"`, `"minimax"`, or `"random"`.
+    /// `"alphazero"`, `"mcts"`, `"tree-minimax"`, `"minimax"`, `"random"`, or (UTTT only) `"utttai"`.
     pub engine: String,
     /// Minimax search depth (`0..=9`).
     pub depth: u32,
@@ -579,7 +596,7 @@ pub struct TttEngineConfig {
     pub budget_val: usize,
     /// TreeMinimax arena node capacity.
     pub arena_cap: usize,
-    /// MCTS / AlphaZero simulations per tree per move.
+    /// MCTS / AlphaZero simulations per tree per move; uttt.ai's root visits per move.
     pub sims: usize,
     /// MCTS / AlphaZero root-parallel trees `K` per move (`1` = single tree, `> 1` = root parallel).
     pub num_trees: usize,
@@ -650,6 +667,7 @@ impl TttEngineConfig {
                 self.c_init,
                 self.dir_eps
             ),
+            "utttai" => format!("uttt.ai({} sims)", self.sims.max(1)),
             _ => "Random".to_string(),
         }
     }
@@ -667,6 +685,10 @@ pub struct TttMatchRecord {
     pub wins_a: usize,
     pub draws: usize,
     pub wins_b: usize,
+    /// Engine A's wins, draws and losses when it moved first from the opening position.
+    pub a_first_wdl: [usize; 3],
+    /// Engine A's wins, draws and losses when it moved second.
+    pub a_second_wdl: [usize; 3],
     pub score_a_pct: f32,
     pub avg_moves: f32,
     pub duration_ms: f32,
@@ -695,6 +717,8 @@ impl TttMatchRecord {
                 "\"wins_a\":{},",
                 "\"draws\":{},",
                 "\"wins_b\":{},",
+                "\"a_first_wdl\":[{},{},{}],",
+                "\"a_second_wdl\":[{},{},{}],",
                 "\"score_a_pct\":{:.2},",
                 "\"avg_moves\":{:.2},",
                 "\"duration_ms\":{:.2},",
@@ -716,6 +740,12 @@ impl TttMatchRecord {
             self.wins_a,
             self.draws,
             self.wins_b,
+            self.a_first_wdl[0],
+            self.a_first_wdl[1],
+            self.a_first_wdl[2],
+            self.a_second_wdl[0],
+            self.a_second_wdl[1],
+            self.a_second_wdl[2],
             finite_or_zero(self.score_a_pct),
             finite_or_zero(self.avg_moves),
             finite_or_zero(self.duration_ms),
@@ -790,9 +820,11 @@ impl<const G: usize, const P: usize, const N: usize> ModelContext<G, P, N> {
 }
 
 impl<const G: usize, const P: usize, const N: usize> ModelContext<G, P, N> {
-    /// Preset name of the live network's architecture (`custom` if it matches none).
-    fn live_net_name<R: AlphaZeroGame<G, P, N>>(&self) -> &'static str {
-        checkpoints::preset_name::<R, G, P, N>(&self.net_config)
+    /// Preset name of the live network's architecture (`custom` if it matches none) with its
+    /// depth × width, e.g. `block_deeper 10×256`.
+    fn live_net_name<R: AlphaZeroGame<G, P, N>>(&self) -> String {
+        let (blocks, width) = self.net_config.size();
+        format!("{} {blocks}×{width}", checkpoints::preset_name::<R, G, P, N>(&self.net_config))
     }
 
     /// Network for an arena engine: the live model, untrained weights of the live architecture,
@@ -913,6 +945,15 @@ struct HubInner {
 }
 
 impl HubInner {
+    /// Architecture of `game`'s live network, if one is attached.
+    fn live_net_config(&self, game: LabGame) -> Option<AlphaZeroNetConfig> {
+        match game {
+            LabGame::Ttt => self.ttt_context.as_ref().map(|c| c.net_config),
+            LabGame::Uttt => self.uttt_context.as_ref().map(|c| c.net_config),
+            LabGame::Rubiks => self.rubiks_context.as_ref().map(|c| c.net_config),
+        }
+    }
+
     fn state_for(&self, game: LabGame) -> &GameLabState {
         match game {
             LabGame::Ttt => &self.ttt_state,
@@ -933,8 +974,8 @@ impl HubInner {
         self.state_for(self.active_game)
     }
 
-    /// Preset name of a game's live network; `None` before a live model is attached.
-    fn live_net_name(&self, game: LabGame) -> Option<&'static str> {
+    /// Preset name and size of a game's live network; `None` before a live model is attached.
+    fn live_net_name(&self, game: LabGame) -> Option<String> {
         match game {
             LabGame::Ttt => self.ttt_context.as_ref().map(|c| c.live_net_name::<TicTacToe>()),
             LabGame::Uttt => self.uttt_context.as_ref().map(|c| c.live_net_name::<UltimateTicTacToe>()),
@@ -1301,7 +1342,7 @@ impl TelemetryHub {
         let guard = self.inner.lock().expect("telemetry mutex poisoned");
         let game = guard.active_game;
         let iter = guard.state_for(game).current_iteration;
-        discover_game_models(game, guard.live_net_name(game).is_some(), iter)
+        discover_game_models(game, guard.live_net_config(game).as_ref(), iter)
     }
 
     /// Runs a fast empirical timing calibration for `game` (`Tic-Tac-Toe` or `Ultimate Tic-Tac-Toe`),
@@ -1375,6 +1416,10 @@ impl TelemetryHub {
 
         let a_is_az = cfg_a.engine == "alphazero";
         let b_is_az = cfg_b.engine == "alphazero";
+        let uses_utttai = cfg_a.engine == "utttai" || cfg_b.engine == "utttai";
+        if uses_utttai && game != LabGame::Uttt {
+            return Err("the uttt.ai engine plays only Ultimate Tic-Tac-Toe".to_string());
+        }
 
         let record = match game {
             LabGame::Ttt => {
@@ -1454,15 +1499,17 @@ impl TelemetryHub {
                     }
                 }
 
+                let utttai = if uses_utttai { Some(UtttAiNet::load()?) } else { None };
                 let svc_a_ref = svc_a.as_deref();
                 let svc_b_ref = svc_b.as_deref();
+                let utttai_ref = utttai.as_ref();
                 let factory_a =
                     |g: &UtttGame, s: u64| -> Box<dyn Player<UltimateTicTacToe, 2> + '_> {
-                        build_uttt_player(cfg_a, svc_a_ref, g, s)
+                        build_uttt_player(cfg_a, svc_a_ref, utttai_ref, g, s)
                     };
                 let factory_b =
                     |g: &UtttGame, s: u64| -> Box<dyn Player<UltimateTicTacToe, 2> + '_> {
-                        build_uttt_player(cfg_b, svc_b_ref, g, s)
+                        build_uttt_player(cfg_b, svc_b_ref, utttai_ref, g, s)
                     };
 
                 let openings = UltimateTicTacToe::eval_openings(games / 2);
@@ -1498,7 +1545,21 @@ impl TelemetryHub {
         let game = guard.active_game;
         let st = guard.state_for(game);
         let live_net = guard.live_net_name(game);
-        let models = discover_game_models(game, live_net.is_some(), st.current_iteration);
+        let live_config = guard.live_net_config(game);
+        let sp_config = st.knobs.self_play_config(0);
+        let games_in_flight = match game {
+            LabGame::Ttt => guard.ttt_context.as_ref().map(|c| sp_config.resolved_games_in_flight(&*c.live_service)),
+            LabGame::Uttt => guard.uttt_context.as_ref().map(|c| sp_config.resolved_games_in_flight(&*c.live_service)),
+            LabGame::Rubiks => guard.rubiks_context.as_ref().map(|c| sp_config.resolved_games_in_flight(&*c.live_service)),
+        };
+        // The cube's first self-play round, as the next iteration resolves it.
+        let first_round = (game == LabGame::Rubiks).then(|| {
+            let last_eval = st.history.iter().rev().find_map(|r| r.rounds.as_ref()?.eval.as_ref());
+            guard.rubiks_settings.resolved(last_eval).rounds.first_round
+        });
+        let knobs_effective =
+            effective_knobs_json(game, &st.knobs, games_in_flight, live_config.map(|c| c.size()), first_round);
+        let models = discover_game_models(game, live_config.as_ref(), st.current_iteration);
         let models_json = models
             .iter()
             .map(ModelInfo::to_json)
@@ -1533,6 +1594,7 @@ impl TelemetryHub {
                 "\"total_iterations\":{},",
                 "\"auto_save_every\":{},",
                 "\"knobs\":{},",
+                "\"knobs_effective\":{},",
                 "\"eval_opponents\":{},",
                 "\"models\":[{}],",
                 "\"utilization\":{},",
@@ -1553,6 +1615,7 @@ impl TelemetryHub {
             st.total_iterations,
             st.auto_save_every,
             st.knobs.to_json(),
+            knobs_effective,
             serde_json::to_string(&st.eval_opponents).unwrap_or_else(|_| "[]".into()),
             models_json,
             guard.utilization.as_ref().map_or_else(|| "null".to_string(), |u| u.to_json().to_string()),
@@ -1744,6 +1807,11 @@ fn summarize_match_outcome<const G: usize, const P: usize>(
     let wins_a = outcome.wins[0];
     let wins_b = outcome.wins[1];
     let draws = outcome.draws;
+    // Engine A's record from seat `a_seat`; engine B then sits at the other seat.
+    let a_wdl = |a_seat: usize| {
+        let (w, l) = (outcome.seat_wins[0][a_seat], outcome.seat_wins[1][1 - a_seat]);
+        [w, outcome.seat_rounds[0][a_seat] - w - l, l]
+    };
     let score_a_pct = (((wins_a as f32) + 0.5 * (draws as f32)) / (games as f32).max(1.0)) * 100.0;
     let total_moves = outcome.choose_time_us[0].count() + outcome.choose_time_us[1].count();
     let avg_moves = (total_moves as f32) / (games as f32).max(1.0);
@@ -1758,6 +1826,8 @@ fn summarize_match_outcome<const G: usize, const P: usize>(
         wins_a,
         draws,
         wins_b,
+        a_first_wdl: a_wdl(0),
+        a_second_wdl: a_wdl(1),
         score_a_pct,
         avg_moves,
         duration_ms,
@@ -1889,6 +1959,7 @@ fn calibrate_ttt(ctx: Option<&ModelContext<27, 9, 2>>) -> Result<CalibrationRepo
         mcts_us_per_sim_4tree,
         tree_minimax_us_per_eval,
         minimax_depths,
+        utttai_us_per_sim: 0.0,
     })
 }
 
@@ -2005,6 +2076,13 @@ fn calibrate_uttt(ctx: Option<&ModelContext<{ ultimate_ttt::INPUT_SIZE }, 81, 2>
         mcts_us_per_sim_4tree,
         tree_minimax_us_per_eval,
         minimax_depths,
+        utttai_us_per_sim: UtttAiNet::load().map_or(0.0, |net| {
+            const SIMS: usize = 64;
+            let mut player = net.player(root, SIMS, 0);
+            let start = Instant::now();
+            player.choose_move();
+            start.elapsed().as_secs_f32() * 1e6 / SIMS as f32
+        }),
     })
 }
 
@@ -2097,6 +2175,7 @@ fn build_ttt_player<'a>(
 fn build_uttt_player<'a>(
     cfg: &'a TttEngineConfig,
     service: Option<&'a InferenceService<NetEvaluator<{ ultimate_ttt::INPUT_SIZE }, 81, 2>, { ultimate_ttt::INPUT_SIZE }, 81, 2>>,
+    utttai: Option<&UtttAiNet>,
     game: &UtttGame,
     seed: u64,
 ) -> Box<dyn Player<UltimateTicTacToe, 2> + 'a> {
@@ -2177,19 +2256,67 @@ fn build_uttt_player<'a>(
                 .with_opening_moves(cfg.opening_moves);
             Box::new(AlphaZeroPlayer::new(*game, svc, az_cfg))
         }
+        "utttai" => Box::new(utttai.expect("uttt.ai engine requires its network").player(*game, cfg.sims, seed)),
         _ => Box::new(RandomPlayer::new(*game, seed)),
     }
 }
 
-/// File names of `game`'s checkpoints in the checkpoint folder.
-fn disk_checkpoints(game: LabGame) -> Vec<String> {
-    discover_game_models(game, false, 0).into_iter().filter(|m| m.kind == "disk").map(|m| m.id).collect()
+/// `(file name, size in bytes)` of `game`'s checkpoints in the checkpoint folder.
+fn game_checkpoints(game: LabGame) -> impl Iterator<Item = (String, u64)> {
+    checkpoints::list().into_iter().filter(move |(name, _)| LabGame::of_checkpoint(name) == game)
 }
 
-fn discover_game_models(game: LabGame, has_live: bool, current_iter: usize) -> Vec<ModelInfo> {
+/// File names of `game`'s checkpoints in the checkpoint folder.
+fn disk_checkpoints(game: LabGame) -> Vec<String> {
+    game_checkpoints(game).map(|(name, _)| name).collect()
+}
+
+/// `compute()`, remembered under `key` for the life of the process.
+fn memoized(key: String, compute: impl FnOnce() -> String) -> String {
+    static CACHE: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Mutex::default);
+    if let Some(hit) = CACHE.lock().expect("cache mutex poisoned").get(&key) {
+        return hit.clone();
+    }
+    let value = compute();
+    CACHE.lock().expect("cache mutex poisoned").insert(key, value.clone());
+    value
+}
+
+/// [`checkpoints::describe`] for `game`; memoized, since it builds the network to count parameters.
+fn net_architecture(game: LabGame, config: &AlphaZeroNetConfig) -> String {
+    let key = format!("{}:{}", game.as_str(), serde_json::to_string(config).unwrap_or_default());
+    memoized(key, || match game {
+        LabGame::Ttt => checkpoints::describe::<TicTacToe, 27, 9, 2>(config),
+        LabGame::Uttt => checkpoints::describe::<UltimateTicTacToe, { ultimate_ttt::INPUT_SIZE }, 81, 2>(config),
+        LabGame::Rubiks => checkpoints::describe::<RubiksCube, { rubiks_cube::INPUT_SIZE }, { rubiks_cube::POLICY_SIZE }, 1>(config),
+    })
+}
+
+/// The architecture of checkpoint `name`; memoized by name and size, since a file without
+/// metadata is matched against the presets by loading it.
+fn checkpoint_architecture(game: LabGame, name: &str, size_bytes: u64) -> String {
+    memoized(format!("{}:{name}:{size_bytes}", game.as_str()), || {
+        let path = checkpoints::dir().join(name);
+        let config = match game {
+            LabGame::Ttt => checkpoints::net_config::<TicTacToe, 27, 9, 2>(&path),
+            LabGame::Uttt => {
+                checkpoints::net_config::<UltimateTicTacToe, { ultimate_ttt::INPUT_SIZE }, 81, 2>(&path)
+            }
+            LabGame::Rubiks => {
+                checkpoints::net_config::<RubiksCube, { rubiks_cube::INPUT_SIZE }, { rubiks_cube::POLICY_SIZE }, 1>(&path)
+            }
+        };
+        config.map_or_else(|_| "unknown".to_string(), |c| net_architecture(game, &c))
+    })
+}
+
+/// The models `game` offers: the live network (`live`, if one is attached), untrained weights of
+/// its architecture, and the checkpoints on disk.
+fn discover_game_models(game: LabGame, live: Option<&AlphaZeroNetConfig>, current_iter: usize) -> Vec<ModelInfo> {
     let mut list = Vec::new();
     let g_str = game.as_str();
-    if has_live {
+    let live_architecture = live.map_or_else(|| "unknown".to_string(), |c| net_architecture(game, c));
+    if live.is_some() {
         list.push(ModelInfo {
             id: "live".to_string(),
             kind: "live",
@@ -2200,6 +2327,7 @@ fn discover_game_models(game: LabGame, has_live: bool, current_iter: usize) -> V
                 game.title(),
                 current_iter
             ),
+            architecture: live_architecture.clone(),
         });
     }
     list.push(ModelInfo {
@@ -2208,18 +2336,18 @@ fn discover_game_models(game: LabGame, has_live: bool, current_iter: usize) -> V
         game: g_str,
         size_bytes: 0,
         description: format!("Untrained Random {} Weights (Iter 0 Baseline)", game.title()),
+        architecture: live_architecture,
     });
 
-    for (name, size_bytes) in checkpoints::list() {
-        if LabGame::of_checkpoint(&name) == game {
-            list.push(ModelInfo {
-                id: name,
-                kind: "disk",
-                game: g_str,
-                size_bytes,
-                description: format!("Saved {} checkpoint on disk", game.title()),
-            });
-        }
+    for (name, size_bytes) in game_checkpoints(game) {
+        list.push(ModelInfo {
+            architecture: checkpoint_architecture(game, &name, size_bytes),
+            id: name,
+            kind: "disk",
+            game: g_str,
+            size_bytes,
+            description: format!("Saved {} checkpoint on disk", game.title()),
+        });
     }
     list
 }
@@ -2678,6 +2806,47 @@ fn handle_http_connection(mut stream: TcpStream, hub: &TelemetryHub) -> std::io:
                     let _ = std::fs::remove_file(checkpoints::path(&filename));
                 }
             }
+            "widen_policy_context" => {
+                // `name` -> `target` (default `<name>_ctx`): the same network with one policy
+                // context per block, computing the same outputs (see `checkpoints::widen_policy_context`).
+                let target = extract_json_str(body, "target").unwrap_or_else(|| {
+                    format!("{}_ctx", raw_target_name.trim().trim_end_matches(checkpoints::EXTENSION))
+                });
+                let (Some(src), Some(dst)) =
+                    (checkpoints::sanitize_name(&raw_target_name), checkpoints::sanitize_name(&target))
+                else {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        "{\"error\":\"Invalid model name\"}",
+                    );
+                };
+                let (src, dst) = (checkpoints::path(&src), checkpoints::path(&dst));
+                let res = if dst.exists() {
+                    Err(format!("{} already exists", dst.display()))
+                } else {
+                    match game {
+                        LabGame::Ttt => checkpoints::widen_policy_context::<TicTacToe, 27, 9, 2>(&src, &dst),
+                        LabGame::Uttt => checkpoints::widen_policy_context::<
+                            UltimateTicTacToe,
+                            { ultimate_ttt::INPUT_SIZE },
+                            81,
+                            2,
+                        >(&src, &dst),
+                        LabGame::Rubiks => checkpoints::widen_policy_context::<
+                            RubiksCube,
+                            { rubiks_cube::INPUT_SIZE },
+                            { rubiks_cube::POLICY_SIZE },
+                            1,
+                        >(&src, &dst),
+                    }
+                };
+                if let Err(e) = res {
+                    let msg = format!("{{\"error\":\"{}\"}}", escape_json(&e));
+                    return write_http_response(&mut stream, "400 Bad Request", "application/json", &msg);
+                }
+            }
             _ => {}
         }
 
@@ -2853,6 +3022,9 @@ fn apply_knob_updates(knobs: &mut LiveKnobs, json: &str) {
     if let Some(v) = num("games_per_iteration") {
         knobs.games_per_iteration = (v as usize).clamp(4, 4096);
     }
+    if let Some(v) = num("games_in_flight") {
+        knobs.games_in_flight = (v as usize).min(16_384);
+    }
     if let Some(v) = num("simulations_per_move") {
         knobs.simulations_per_move = (v as usize).clamp(4, 4000);
     }
@@ -2906,6 +3078,12 @@ fn apply_knob_updates(knobs: &mut LiveKnobs, json: &str) {
     if let Some(v) = num("ewa_window") {
         knobs.ewa_window = (v as usize).clamp(1, 1_000_000);
     }
+    if let Some(v) = num("net_blocks") {
+        knobs.net_blocks = (v as usize).min(64);
+    }
+    if let Some(v) = num("net_width") {
+        knobs.net_width = (v as usize).min(4096);
+    }
     if let Some(v) = num("eval_games") {
         knobs.eval_games = (v as usize).clamp(2, 2_000);
     }
@@ -2918,6 +3096,41 @@ fn apply_knob_updates(knobs: &mut LiveKnobs, json: &str) {
     if let Some(v) = num("eval_every") {
         knobs.eval_every = (v as usize).clamp(1, 1_000);
     }
+}
+
+/// The values the knobs where `0` means "auto" or "default" resolve to (`games_in_flight`,
+/// `self_play_threads`, `eval_threads`, `eval_sims`, `net_blocks`, `net_width`), for the dashboard
+/// to show next to them. `games_in_flight`: on the live network's inference service, if there is
+/// one; `net_blocks` / `net_width`: the size the next Reset creates; `live_net`: the running
+/// network's `[blocks, width]`; `first_round`: the cube's next first self-play round.
+fn effective_knobs_json(
+    game: LabGame,
+    knobs: &LiveKnobs,
+    games_in_flight: Option<usize>,
+    live_size: Option<(usize, usize)>,
+    first_round: Option<u8>,
+) -> String {
+    let default_net = match game {
+        LabGame::Ttt => <TicTacToe as AlphaZeroGame<27, 9, 2>>::net_config(),
+        LabGame::Uttt => {
+            <UltimateTicTacToe as AlphaZeroGame<{ ultimate_ttt::INPUT_SIZE }, { ultimate_ttt::POLICY_SIZE }, 2>>::net_config()
+        }
+        LabGame::Rubiks => {
+            <RubiksCube as AlphaZeroGame<{ rubiks_cube::INPUT_SIZE }, { rubiks_cube::POLICY_SIZE }, 1>>::net_config()
+        }
+    };
+    let (blocks, width) = knobs.sized_net(default_net).size();
+    serde_json::json!({
+        "games_in_flight": games_in_flight,
+        "self_play_threads": crate::hyperparams::resolve_threads(knobs.self_play_threads),
+        "eval_threads": knobs.eval_thread_count(),
+        "eval_sims": knobs.eval_simulations(),
+        "net_blocks": blocks,
+        "net_width": width,
+        "live_net": live_size.map(|(b, w)| [b, w]),
+        "first_round": first_round,
+    })
+    .to_string()
 }
 
 /// Replaces the evaluation opponents if the request body carries a non-empty `eval_opponents` list.
@@ -3202,6 +3415,12 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     letter-spacing: 0.05em;
     margin: 12px 0 6px;
   }
+  .knob-eff {
+    font-size: 0.7rem;
+    color: var(--muted);
+    margin-top: 3px;
+    min-height: 0.9em;
+  }
   .knob-item label {
     display: block;
     font-size: 0.73rem;
@@ -3395,9 +3614,14 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
     </h2>
     <h3 class="knob-section">Self-Play</h3>
     <div class="knobs-grid">
-      <div class="knob-item" title="Games played per iteration. Value learning is limited by the number of distinct games.">
+      <div class="knob-item" title="Games finished per iteration. Value learning is limited by the number of distinct games.">
         <label>Self-Play Games / Iter</label>
         <input type="number" id="k-games" min="4" max="4096" step="4">
+      </div>
+      <div class="knob-item" title="Self-play games played at once. Unfinished games continue in the next iteration, so the network calls stay full until an iteration's last game. 0 = auto: enough to keep the inference pipeline full (2 × batch × inference workers), at most Games / Iter. More than Games / Iter spreads each game over more iterations and weight updates.">
+        <label>Games in Flight (0 = auto)</label>
+        <input type="number" id="k-in-flight" min="0" max="16384" step="64">
+        <div class="knob-eff" id="k-in-flight-eff"></div>
       </div>
       <div class="knob-item" title="PUCT simulations per self-play move.">
         <label>MCTS Sims / Move</label>
@@ -3406,6 +3630,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       <div class="knob-item" title="CPU worker threads running self-play games. 0 = all cores but two.">
         <label>Self-Play Threads (0 = auto)</label>
         <input type="number" id="k-sp-threads" min="0" max="256" step="1">
+        <div class="knob-eff" id="k-sp-threads-eff"></div>
       </div>
       <div class="knob-item" title="The first N moves of each game are sampled from the visit counts (exploration); later moves play the most-visited move.">
         <label>Sampled Opening Moves</label>
@@ -3469,6 +3694,19 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
         <input type="number" id="k-ewa" min="1" max="1000000" step="100">
       </div>
     </div>
+    <h3 class="knob-section">Network Size (applies on Reset)</h3>
+    <div class="knobs-grid">
+      <div class="knob-item" title="Residual blocks of the network that the next Reset creates. 0 = the game's default architecture (UTTT: block_deeper, 10 blocks). The running network keeps its size; Load → Live takes the size stored in the checkpoint.">
+        <label>Residual Blocks (0 = default)</label>
+        <input type="number" id="k-net-blocks" min="0" max="64" step="1">
+        <div class="knob-eff" id="k-net-blocks-eff"></div>
+      </div>
+      <div class="knob-item" title="Width (hidden size) of the residual tower of the network that the next Reset creates. 0 = the game's default (UTTT: 256). Cost per network call grows about with width², parameters too.">
+        <label>Tower Width (0 = default)</label>
+        <input type="number" id="k-net-width" min="0" max="4096" step="32">
+        <div class="knob-eff" id="k-net-width-eff"></div>
+      </div>
+    </div>
     <h3 class="knob-section">Arena Evaluation</h3>
     <div class="knobs-grid">
       <div class="knob-item" title="Play the arena after every N-th iteration only: with strong AlphaZero opponents it can take longer than self-play and training together.">
@@ -3482,10 +3720,12 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       <div class="knob-item" title="AlphaZero simulations per move in the arena.">
         <label>Eval Sims / Move (0 = self-play)</label>
         <input type="number" id="k-eval-sims" min="0" max="10000" step="8">
+        <div class="knob-eff" id="k-eval-sims-eff"></div>
       </div>
       <div class="knob-item" title="Arena worker threads. 0 = all cores but two.">
         <label>Eval Threads (0 = auto)</label>
         <input type="number" id="k-eval-threads" min="0" max="256" step="1">
+        <div class="knob-eff" id="k-eval-threads-eff"></div>
       </div>
     </div>
   </div>
@@ -3500,7 +3740,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
       γ<sup>moves to solved</sup>, an estimate of the distance to the solution. Evaluation solves Eval Games cubes at every scramble depth without noise; its score is the expected round-game score.</p>
     <div class="knobs-grid">
       <div class="knob-item" title="Per-move discount of search values and value targets"><label>Discount γ</label><input type="number" id="g-discount" step="0.01" min="0.5" max="1"></div>
-      <div class="knob-item" title="Self-play games start at this round. 0 = automatic: three rounds below the first depth the last evaluation solved in fewer than 95% of the cubes"><label>Self-Play First Round (0 = auto)</label><input type="number" id="g-first_round" min="0" max="40"></div>
+      <div class="knob-item" title="Self-play games start at this round. 0 = automatic: three rounds below the first depth the last evaluation solved in fewer than 95% of the cubes"><label>Self-Play First Round (0 = auto)</label><input type="number" id="g-first_round" min="0" max="40"><div class="knob-eff" id="g-first_round-eff"></div></div>
       <div class="knob-item" title="Last round (26 quarter turns reach every cube)"><label>Max Rounds</label><input type="number" id="g-max_rounds" min="1" max="40"></div>
       <div class="knob-item"><label>Budget: Moves per Turn</label><input type="number" id="g-moves_per_turn" min="0" max="10"></div>
       <div class="knob-item"><label>Budget: Extra Moves</label><input type="number" id="g-extra_moves" min="0" max="255"></div>
@@ -3587,6 +3827,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           <th>Model ID</th>
           <th>Kind</th>
           <th>Size</th>
+          <th>Architecture</th>
           <th>Description</th>
           <th>Actions</th>
         </tr>
@@ -3645,6 +3886,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           <option value="tree-minimax">Tree-Minimax (Arena Subtree Reuse)</option>
           <option value="minimax">Recursive Minimax (Alpha-Beta)</option>
           <option value="random">Random Player (Baseline)</option>
+          <option value="utttai" class="uttt-only">uttt.ai (Its Network + Search)</option>
         </select>
       </div>
 
@@ -3733,6 +3975,13 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           </select>
         </div>
       </div>
+
+      <div id="a-params-utttai" class="engine-params knobs-grid hidden">
+        <div class="knob-item" title="Root visits per move. The subtree of the played move is kept, so earlier visits count. uttt.ai plays 1000 on desktops, 100 on phones.">
+          <label>Simulations / Move</label>
+          <input type="number" id="a-utttai-sims" value="1000" min="1" max="50000" step="100" oninput="updateEstimatedTimes()">
+        </div>
+      </div>
     </div>
 
     <!-- ENGINE B -->
@@ -3749,6 +3998,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           <option value="tree-minimax">Tree-Minimax (Arena Subtree Reuse)</option>
           <option value="minimax">Recursive Minimax (Alpha-Beta)</option>
           <option value="random">Random Player (Baseline)</option>
+          <option value="utttai" class="uttt-only">uttt.ai (Its Network + Search)</option>
         </select>
       </div>
 
@@ -3837,6 +4087,13 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           </select>
         </div>
       </div>
+
+      <div id="b-params-utttai" class="engine-params knobs-grid hidden">
+        <div class="knob-item" title="Root visits per move. The subtree of the played move is kept, so earlier visits count. uttt.ai plays 1000 on desktops, 100 on phones.">
+          <label>Simulations / Move</label>
+          <input type="number" id="b-utttai-sims" value="1000" min="1" max="50000" step="100" oninput="updateEstimatedTimes()">
+        </div>
+      </div>
     </div>
   </div>
 
@@ -3880,6 +4137,7 @@ const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
           <th>Engine A vs Engine B</th>
           <th>Games</th>
           <th>A Wins / Draws / B Wins</th>
+          <th>A First / A Second (W-D-L)</th>
           <th>A Score %</th>
           <th>Actual Compute (A vs B µs/mv)</th>
           <th>Speed</th>
@@ -3938,6 +4196,7 @@ async function switchActiveGame(game) {
 // [knob JSON field, input id, parser: 'int' | 'float' | 'str']
 const KNOB_FIELDS = [
   ['games_per_iteration', 'k-games', 'int'],
+  ['games_in_flight', 'k-in-flight', 'int'],
   ['simulations_per_move', 'k-sims', 'int'],
   ['self_play_threads', 'k-sp-threads', 'int'],
   ['opening_moves', 'k-opening', 'int'],
@@ -3953,11 +4212,33 @@ const KNOB_FIELDS = [
   ['weight_decay', 'k-wd', 'float'],
   ['buffer_capacity', 'k-buffer', 'int'],
   ['ewa_window', 'k-ewa', 'int'],
+  ['net_blocks', 'k-net-blocks', 'int'],
+  ['net_width', 'k-net-width', 'int'],
   ['eval_games', 'k-eval-games', 'int'],
   ['eval_sims', 'k-eval-sims', 'int'],
   ['eval_threads', 'k-eval-threads', 'int'],
   ['eval_every', 'k-eval-every', 'int'],
 ];
+
+// What the knobs where 0 means "auto" / "default" resolve to (server values, so they reflect the
+// applied knobs, not unsaved edits in the form).
+function renderEffectiveKnobs(d) {
+  const eff = d.knobs_effective || {};
+  const k = d.knobs || {};
+  const set = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  const resolved = (key, zeroWord) => eff[key] === undefined ? ''
+    : (k[key] === 0 ? `${zeroWord} → ${eff[key]}` : `in effect: ${eff[key]}`);
+  set('k-in-flight-eff', eff.games_in_flight == null ? '' : resolved('games_in_flight', 'auto'));
+  set('k-sp-threads-eff', resolved('self_play_threads', 'auto'));
+  set('k-eval-threads-eff', resolved('eval_threads', 'auto'));
+  set('k-eval-sims-eff', resolved('eval_sims', 'self-play'));
+  set('k-net-blocks-eff', eff.net_blocks === undefined ? ''
+    : `${k.net_blocks === 0 ? 'default → ' : ''}next Reset: ${eff.net_blocks}` + (eff.live_net ? ` · live: ${eff.live_net[0]}` : ''));
+  set('k-net-width-eff', eff.net_width === undefined ? ''
+    : `${k.net_width === 0 ? 'default → ' : ''}next Reset: ${eff.net_width}` + (eff.live_net ? ` · live: ${eff.live_net[1]}` : ''));
+  set('g-first_round-eff', eff.first_round == null ? ''
+    : `${(d.game_settings || {}).first_round === 0 ? 'auto → ' : ''}next iteration: ${eff.first_round}`);
+}
 
 function collectKnobs() {
   const out = {};
@@ -4117,7 +4398,7 @@ function renderDashboard(d) {
   document.getElementById('cal-game-label').textContent = title;
   document.getElementById('match-game-label').textContent = title;
   document.getElementById('hist-game-label').textContent = title;
-
+  document.querySelectorAll('option.uttt-only').forEach(o => { o.hidden = activeGame !== 'uttt'; });
 
   document.getElementById('device-badge').textContent = 'Device: ' + d.device_name;
   document.getElementById('net-badge').textContent = 'Network: ' + (d.live_net || '–');
@@ -4157,6 +4438,7 @@ function renderDashboard(d) {
   }
   document.getElementById('iter-badge').textContent = `Iter: ${d.current_iteration} / ${d.total_iterations}`;
 
+  renderEffectiveKnobs(d);
   if (knobsInitializedForGame !== activeGame) {
     for (const [key, id] of KNOB_FIELDS) {
       if (d.knobs[key] !== undefined) document.getElementById(id).value = d.knobs[key];
@@ -4431,7 +4713,7 @@ function clearCanvas(id) {
 }
 
 function renderModels(models) {
-  const sig = activeGame + ':' + models.map(m => `${m.id}:${m.size_bytes}:${m.description}`).join('|');
+  const sig = activeGame + ':' + models.map(m => `${m.id}:${m.size_bytes}:${m.architecture}:${m.description}`).join('|');
   if (sig !== modelsSignature) {
     modelsSignature = sig;
     const tbody = document.getElementById('models-tbody');
@@ -4450,6 +4732,7 @@ function renderModels(models) {
         <td><b>${m.id}</b></td>
         <td><span class="badge">${m.kind}</span></td>
         <td>${szText}</td>
+        <td style="white-space:nowrap">${m.architecture}</td>
         <td style="color:var(--muted)">${m.description}</td>
         <td>${actions}</td>
       `;
@@ -4509,6 +4792,10 @@ function estimateEngineUs(prefix) {
     const trees = parseInt(document.getElementById(`${prefix}-az-trees`).value, 10) || 1;
     const perSim = trees > 1 ? cal.alphazero_us_per_sim_4tree : cal.alphazero_us_per_sim_1tree;
     return sims * trees * perSim;
+  }
+  if (eng === 'utttai') {
+    const sims = parseInt(document.getElementById(`${prefix}-utttai-sims`).value, 10) || 1;
+    return cal.utttai_us_per_sim ? sims * cal.utttai_us_per_sim : null;
   }
   if (eng === 'mcts') {
     const sims = parseInt(document.getElementById(`${prefix}-mcts-sims`).value, 10) || 1;
@@ -4676,6 +4963,7 @@ function renderMatches(matches) {
       <td><span style="color:var(--accent)">${m.engine_a}</span> <span style="color:var(--muted)">vs</span> <span style="color:var(--rose)">${m.engine_b}</span></td>
       <td>${m.num_games}</td>
       <td><b>${m.wins_a}W</b> - ${m.draws}D - <b>${m.wins_b}L</b></td>
+      <td>${m.a_first_wdl.join('-')} / ${m.a_second_wdl.join('-')}</td>
       <td style="color:${m.score_a_pct >= 50 ? 'var(--green)' : 'var(--rose)'}"><b>${m.score_a_pct.toFixed(1)}%</b></td>
       <td>${computeText}</td>
       <td>${m.games_per_sec.toFixed(0)} g/s (${m.duration_ms.toFixed(0)} ms)</td>
@@ -4691,6 +4979,7 @@ function updateEngineForm(prefix) {
   document.getElementById(`${prefix}-params-mcts`).classList.toggle('hidden', eng !== 'mcts');
   document.getElementById(`${prefix}-params-tm`).classList.toggle('hidden', eng !== 'tree-minimax');
   document.getElementById(`${prefix}-params-mm`).classList.toggle('hidden', eng !== 'minimax');
+  document.getElementById(`${prefix}-params-utttai`).classList.toggle('hidden', eng !== 'utttai');
   updateEstimatedTimes();
 }
 
@@ -4717,6 +5006,8 @@ function collectEngineConfig(prefix) {
   } else if (eng === 'minimax') {
     out[`${prefix}_depth`] = parseInt(document.getElementById(`${prefix}-mm-depth`).value, 10);
     out[`${prefix}_use_heuristic`] = document.getElementById(`${prefix}-mm-heur`).value === 'true';
+  } else if (eng === 'utttai') {
+    out[`${prefix}_sims`] = parseInt(document.getElementById(`${prefix}-utttai-sims`).value, 10);
   }
   return out;
 }
@@ -4886,6 +5177,31 @@ mod tests {
     use super::*;
     use crate::training::AlphaZeroTrainer;
     use rand::SeedableRng;
+
+    #[test]
+    fn effective_knobs_resolve_zero_to_auto_and_default_values() {
+        let mut knobs = LiveKnobs::default_uttt();
+        knobs.self_play_threads = 0;
+        knobs.eval_threads = 3;
+        knobs.eval_sims = 0;
+        knobs.simulations_per_move = 200;
+        let eff: serde_json::Value =
+            serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, Some(2048), Some((6, 256)), None)).unwrap();
+        assert_eq!(eff["games_in_flight"], 2048);
+        assert_eq!(eff["self_play_threads"], crate::hyperparams::resolve_threads(0));
+        assert_eq!(eff["eval_threads"], 3);
+        assert_eq!(eff["eval_sims"], 200);
+        assert_eq!((eff["net_blocks"].as_u64(), eff["net_width"].as_u64()), (Some(10), Some(256)));
+        assert_eq!(eff["live_net"], serde_json::json!([6, 256]));
+        knobs.net_blocks = 8;
+        knobs.net_width = 384;
+        let eff: serde_json::Value = serde_json::from_str(&effective_knobs_json(LabGame::Uttt, &knobs, None, None, None)).unwrap();
+        assert_eq!((eff["net_blocks"].as_u64(), eff["net_width"].as_u64()), (Some(8), Some(384)));
+        assert!(eff["live_net"].is_null());
+        assert!(eff["first_round"].is_null());
+        let eff: serde_json::Value = serde_json::from_str(&effective_knobs_json(LabGame::Rubiks, &knobs, None, None, Some(7))).unwrap();
+        assert_eq!(eff["first_round"], 7);
+    }
 
     #[test]
     fn telemetry_hub_json_and_play_analysis_work() {

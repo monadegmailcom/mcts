@@ -17,7 +17,7 @@
 //!   factories directly from the caller's stack without `Arc` or `'static` bounds, returning
 //!   thread-local summaries by value on join—zero `Mutex` needed!
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -172,6 +172,11 @@ pub struct MultiMatchSummary<const N: usize> {
     pub wins: [usize; N],
     /// Rounds where all `N` participants tied (for `N == 1`, rounds with `payoffs[0] == 0.0`).
     pub draws: usize,
+    /// Rounds per participant and seat: `seat_rounds[p][s]` counts the rounds participant `p`
+    /// played from seat `s` (seat 0 moves first from the initial position).
+    pub seat_rounds: [[usize; N]; N],
+    /// Sole first-place finishes per participant and seat, indexed like `seat_rounds`.
+    pub seat_wins: [[usize; N]; N],
     /// Rounds in `N >= 3` games where `2..N` participants tied for highest payoff.
     pub partial_ties: usize,
     /// Sum of terminal payoffs earned by each participant across all rounds.
@@ -188,6 +193,8 @@ impl<const N: usize> MultiMatchSummary<N> {
             rounds: 0,
             wins: [0; N],
             draws: 0,
+            seat_rounds: [[0; N]; N],
+            seat_wins: [[0; N]; N],
             partial_ties: 0,
             payoff_sums: [0.0; N],
             durations: [Duration::ZERO; N],
@@ -211,6 +218,7 @@ impl<const N: usize> MultiMatchSummary<N> {
         // Participant `p` sat at seat `(p + round_idx) % N`.
         for p in 0..N {
             let seat = (p + round_idx) % N;
+            self.seat_rounds[p][seat] += 1;
             self.payoff_sums[p] += outcome.payoffs[seat] as f64;
             self.durations[p] += outcome.seat_durations[seat];
             self.choose_time_us[p].join(&outcome.choose_time_us[seat]);
@@ -219,6 +227,7 @@ impl<const N: usize> MultiMatchSummary<N> {
         if N == 1 {
             if outcome.payoffs[0] > 0.0 {
                 self.wins[0] += 1;
+                self.seat_wins[0][0] += 1;
             } else if outcome.payoffs[0] == 0.0 {
                 self.draws += 1;
             }
@@ -245,6 +254,7 @@ impl<const N: usize> MultiMatchSummary<N> {
             // Invert `seat = (p + round_idx) % N` -> `p = (seat + N - (round_idx % N)) % N`.
             let winner_participant = (last_top_seat + N - (round_idx % N)) % N;
             self.wins[winner_participant] += 1;
+            self.seat_wins[winner_participant][last_top_seat] += 1;
         } else if top_count == N {
             self.draws += 1;
         } else {
@@ -258,6 +268,10 @@ impl<const N: usize> MultiMatchSummary<N> {
         self.partial_ties += other.partial_ties;
         for p in 0..N {
             self.wins[p] += other.wins[p];
+            for seat in 0..N {
+                self.seat_rounds[p][seat] += other.seat_rounds[p][seat];
+                self.seat_wins[p][seat] += other.seat_wins[p][seat];
+            }
             self.payoff_sums[p] += other.payoff_sums[p];
             self.durations[p] += other.durations[p];
             self.choose_time_us[p].join(&other.choose_time_us[p]);
@@ -285,7 +299,8 @@ pub trait PollableSlot {
 /// Shared dynamic game-parallel multiplexer used by both [`run_multi_match`] and
 /// [`crate::alphazero::run_self_play_with_initializer`].
 ///
-/// Runs `total_games` across `num_workers` OS threads, dynamically scaling the number of
+/// Runs up to `total_games` across `num_workers` OS threads (no new game starts once `stop` is
+/// set; the running ones play on until their slots return [`Poll::Ready`]), dynamically scaling the number of
 /// concurrent [`PollableSlot`]s per worker from `1` up to `max_slots_per_worker` whenever
 /// existing slots return [`Poll::Pending`]:
 /// - When all participants/evaluators are synchronous CPU agents, `poll_step()` always returns
@@ -294,8 +309,10 @@ pub trait PollableSlot {
 ///   each worker automatically scales up active game slots on demand up to `max_slots_per_worker`
 ///   so an entire wave of games submits neural network requests into the same GPU batch before
 ///   calling `notify_pending()` and parking.
+#[allow(clippy::too_many_arguments)]
 pub fn run_parallel_games<S, W, InitWorker, MakeSlot, ResetSlot, RecordOutput>(
     total_games: usize,
+    stop: Option<&AtomicBool>,
     num_workers: usize,
     max_slots_per_worker: usize,
     init_worker: InitWorker,
@@ -318,6 +335,12 @@ where
     let worker_count = num_workers.max(1).min(total_games);
     let slot_cap = max_slots_per_worker.max(1);
     let next_game_id = AtomicUsize::new(0);
+    let claim_game = || {
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return None;
+        }
+        Some(next_game_id.fetch_add(1, Ordering::Relaxed)).filter(|&idx| idx < total_games)
+    };
 
     // Advances `(game_idx, slot)` until it returns `Poll::Pending` (`true`) or the shared
     // game pool is exhausted (`false`).
@@ -330,8 +353,7 @@ where
                 Poll::Pending => return true,
                 Poll::Ready(output) => {
                     record_output(worker_state, entry.0, output);
-                    let next_idx = next_game_id.fetch_add(1, Ordering::Relaxed);
-                    if next_idx < total_games {
+                    if let Some(next_idx) = claim_game() {
                         entry.0 = next_idx;
                         reset_slot(worker_state, &mut entry.1, next_idx);
                     } else {
@@ -363,8 +385,7 @@ where
             //    dynamically scale up active slots on demand so an entire wave of games submits
             //    requests before we notify the inference service and park.
             while slots.len() < slot_cap && !pool_exhausted {
-                let game_idx = next_game_id.fetch_add(1, Ordering::Relaxed);
-                if game_idx < total_games {
+                if let Some(game_idx) = claim_game() {
                     let slot_idx = slots.len();
                     let slot = make_slot(&mut worker_state, slot_idx, game_idx);
                     let mut entry = (game_idx, slot);
@@ -577,6 +598,7 @@ where
 
     let worker_summaries = run_parallel_games(
         rounds,
+        None,
         worker_count,
         max_slots_per_worker,
         |_worker_id| MultiMatchSummary::<N>::empty(),
@@ -658,6 +680,23 @@ mod tests {
         assert_eq!(single.draws, multi.draws);
         assert!((single.payoff_sums[0] - multi.payoff_sums[0]).abs() < 1e-9);
         assert!((single.payoff_sums[1] - multi.payoff_sums[1]).abs() < 1e-9);
+        assert_eq!(single.seat_wins, multi.seat_wins);
+    }
+
+    #[test]
+    fn seat_tallies_split_results_by_who_moved_first() {
+        let game = TttGame::new(PlayerIndex::PLAYER1, EMPTY_STATE);
+        let f = |g: &TttGame, seed: u64| -> Box<dyn Player<TicTacToe, 2>> { Box::new(RandomPlayer::new(*g, seed)) };
+        let r = run_multi_match(&game, [&f, &f], 400, 2, 7);
+
+        assert_eq!(r.seat_rounds, [[200, 200], [200, 200]]);
+        for p in 0..2 {
+            assert_eq!(r.seat_wins[p][0] + r.seat_wins[p][1], r.wins[p]);
+        }
+        // Random tic-tac-toe: the first mover wins about 58% of the games, the second about 29%.
+        let first_mover_wins = r.seat_wins[0][0] + r.seat_wins[1][0];
+        let second_mover_wins = r.seat_wins[0][1] + r.seat_wins[1][1];
+        assert!(first_mover_wins > 3 * second_mover_wins / 2, "{first_mover_wins} vs {second_mover_wins}");
     }
 
     #[test]

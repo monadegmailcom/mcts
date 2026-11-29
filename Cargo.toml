@@ -20,6 +20,7 @@ libc = "0.2"
 tch = { version = "0.22", optional = true }
 # Direct dependency only so build.rs receives libtorch's lib dir (`links` metadata) for the rpath.
 torch-sys = { version = "0.22", optional = true }
+tract-onnx = "0.23"
 
 [features]
 default = []

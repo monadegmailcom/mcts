@@ -26,6 +26,8 @@
 //!    initializers), `N = 2` zero-sum games (Tic-Tac-Toe, Ultimate Tic-Tac-Toe), and `N >= 3`
 //!    multi-player games via player-relative value vectors `[f32; N]`.
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::Poll;
 
 use rand::prelude::{Rng, SeedableRng, SmallRng};
@@ -514,6 +516,10 @@ impl ValueQSchedule {
 pub struct SelfPlayConfig {
     /// Total self-play games to complete across all worker threads.
     pub total_games: usize,
+    /// Games played at once (`0` = auto: as many as keep the inference pipeline full,
+    /// `2 × batch × inference workers`, at most `total_games`). Only continuous self-play
+    /// ([`SelfPlayPool`]) plays more than `total_games` at once.
+    pub games_in_flight: usize,
     /// Number of CPU self-play worker threads feeding the [`InferenceService`]
     /// (`0` automatically uses `std::thread::available_parallelism()`).
     pub num_workers: usize,
@@ -553,6 +559,7 @@ impl SelfPlayConfig {
     pub const fn new(total_games: usize, simulations_per_move: usize, seed: u64) -> Self {
         Self {
             total_games,
+            games_in_flight: 0,
             num_workers: 0,
             simulations_per_move,
             opening_moves: 4,
@@ -582,6 +589,25 @@ impl SelfPlayConfig {
     pub const fn with_value_q_schedule(mut self, schedule: ValueQSchedule) -> Self {
         self.value_q_schedule = schedule;
         self
+    }
+
+    pub const fn with_games_in_flight(mut self, games_in_flight: usize) -> Self {
+        self.games_in_flight = games_in_flight;
+        self
+    }
+
+    /// [`Self::games_in_flight`] on `service`: auto keeps its pipeline full (two batches per
+    /// inference worker); never more than its request queue holds.
+    pub fn resolved_games_in_flight<E, const G: usize, const P: usize, const N: usize>(
+        &self,
+        service: &InferenceService<E, G, P, N>,
+    ) -> usize
+    where
+        E: BatchEvaluator<G, P, N> + 'static,
+    {
+        let pipeline = 2 * service.max_batch_size() * service.num_workers();
+        let requested = if self.games_in_flight > 0 { self.games_in_flight } else { pipeline.min(self.total_games) };
+        requested.min(service.queue_capacity())
     }
 
     pub const fn with_workers(mut self, num_workers: usize) -> Self {
@@ -633,7 +659,8 @@ pub struct SelfPlayResult<const G: usize, const P: usize, const N: usize> {
     pub positions: Vec<TrainingPosition<G, P, N>>,
     /// How the episodes of each game ended (one episode per game, except in
     /// [`run_chained_self_play`]), in game order: `episodes[i]` is the game the initializer
-    /// started with index `i`. [`Self::positions`] are in the same order.
+    /// started with index `i` (in a [`SelfPlayPool`], the games carried over come first).
+    /// [`Self::positions`] are in the same order.
     pub episodes: Vec<Vec<Episode<N>>>,
     /// Games won by each player, judged by the last episode of each game.
     pub wins: [usize; N],
@@ -641,6 +668,9 @@ pub struct SelfPlayResult<const G: usize, const P: usize, const N: usize> {
     pub total_games: usize,
     pub game_moves_stats: Statistics,
     pub root_entropy_stats: Statistics,
+    /// Moves searched during the run. With [`SelfPlayPool`] some of them belong to games still in
+    /// progress, and the returned games include moves searched in earlier runs.
+    pub searched_moves: usize,
 }
 
 impl<const G: usize, const P: usize, const N: usize> SelfPlayResult<G, P, N> {
@@ -653,6 +683,7 @@ impl<const G: usize, const P: usize, const N: usize> SelfPlayResult<G, P, N> {
             total_games: 0,
             game_moves_stats: Statistics::new(),
             root_entropy_stats: Statistics::new(),
+            searched_moves: 0,
         }
     }
 
@@ -700,6 +731,46 @@ pub struct Episode<const N: usize> {
 pub type NextEpisode<'a, R, const N: usize> =
     dyn Fn(&[Episode<N>], &mut SmallRng) -> Option<Game<R, N>> + Sync + 'a;
 
+/// What a self-play game has recorded so far: the labelled positions of its finished episodes
+/// and the searched turns of the current one.
+#[derive(Default)]
+struct GameRecord<const G: usize, const P: usize, const N: usize> {
+    /// Moves played in the current episode.
+    episode_moves: usize,
+    /// Searched turns of the current episode, labelled when it ends.
+    pending_turns: Vec<PendingTurn<G, P, N>>,
+    /// Labelled positions and outcomes of the finished episodes.
+    positions: Vec<TrainingPosition<G, P, N>>,
+    episodes: Vec<Episode<N>>,
+    root_entropy_stats: Statistics,
+}
+
+/// A self-play game between two moves: its position and its record. The search tree is not
+/// kept; the game continues with a fresh one.
+struct UnfinishedGame<R: GameRules<N>, const G: usize, const P: usize, const N: usize> {
+    game: Game<R, N>,
+    record: GameRecord<G, P, N>,
+}
+
+impl<R: GameRules<N>, const G: usize, const P: usize, const N: usize> UnfinishedGame<R, G, P, N> {
+    fn new(game: Game<R, N>) -> Self {
+        Self { game, record: GameRecord::default() }
+    }
+}
+
+/// How a game left its slot.
+enum SlotExit<R: GameRules<N>, const G: usize, const P: usize, const N: usize> {
+    Finished(CompletedSelfPlayGame<G, P, N>),
+    /// Stopped between two moves because enough games have finished (see [`SelfPlayPool`]).
+    Paused(UnfinishedGame<R, G, P, N>),
+}
+
+struct SlotOutput<R: GameRules<N>, const G: usize, const P: usize, const N: usize> {
+    /// Moves searched since the game entered the slot.
+    searched_moves: usize,
+    exit: SlotExit<R, G, P, N>,
+}
+
 /// A single self-play game slot pairing [`MctsSearch`] with [`NnEvaluator`] and recording
 /// `(state, policy_target)` training examples at every turn.
 struct SelfPlaySlot<'a, R, E, const G: usize, const P: usize, const N: usize>
@@ -716,14 +787,11 @@ where
     discount: f32,
     /// Starts the next episode of a chained game (`None`: every game is a single episode).
     next_episode: Option<&'a NextEpisode<'a, R, N>>,
+    /// Once set, the game pauses after its current move (continuous self-play).
+    pause: Option<&'a AtomicBool>,
     rng: SmallRng,
-    /// Moves played in the current episode.
-    episode_moves: usize,
-    pending_turns: Vec<PendingTurn<G, P, N>>,
-    /// Labelled positions and outcomes of the finished episodes of the current game.
-    positions: Vec<TrainingPosition<G, P, N>>,
-    episodes: Vec<Episode<N>>,
-    root_entropy_stats: Statistics,
+    record: GameRecord<G, P, N>,
+    searched_moves: usize,
 }
 
 impl<'a, R, E, const G: usize, const P: usize, const N: usize> SelfPlaySlot<'a, R, E, G, P, N>
@@ -732,15 +800,16 @@ where
     E: BatchEvaluator<G, P, N> + 'static,
 {
     fn new(
-        game: Game<R, N>,
+        start: UnfinishedGame<R, G, P, N>,
         service: &'a InferenceService<E, G, P, N>,
         config: &SelfPlayConfig,
         next_episode: Option<&'a NextEpisode<'a, R, N>>,
+        pause: Option<&'a AtomicBool>,
         slot_seed: u64,
     ) -> Self {
         let puct = Puct::new(config.c_base, config.c_init).with_fpu(config.fpu);
         let search = MctsSearch::new(
-            game,
+            start.game,
             R::SENTINEL_MOVE,
             puct,
             config.resolved_arena_capacity(),
@@ -759,35 +828,33 @@ where
             value_q_schedule: config.value_q_schedule,
             discount: config.discount,
             next_episode,
+            pause,
             rng: SmallRng::seed_from_u64(slot_seed ^ 0x94D0_49BB_1331_11EB),
-            episode_moves: 0,
-            pending_turns: Vec::with_capacity(64),
-            positions: Vec::new(),
-            episodes: Vec::new(),
-            root_entropy_stats: Statistics::new(),
+            record: start.record,
+            searched_moves: 0,
         }
     }
 
-    /// Resets this slot for a new game, reusing its generational tree arena allocation in-place.
-    fn reset(&mut self, new_game: Game<R, N>) {
-        self.start_episode(new_game);
-        self.positions.clear();
-        self.episodes.clear();
-        self.root_entropy_stats.reset();
+    /// Continues `start` in this slot, reusing its generational tree arena allocation in-place.
+    fn begin(&mut self, start: UnfinishedGame<R, G, P, N>) {
+        self.search.reset(start.game, R::SENTINEL_MOVE);
+        self.record = start.record;
+        self.searched_moves = 0;
     }
 
     fn start_episode(&mut self, game: Game<R, N>) {
         self.search.reset(game, R::SENTINEL_MOVE);
-        self.episode_moves = 0;
-        self.pending_turns.clear();
+        self.record.episode_moves = 0;
+        self.record.pending_turns.clear();
     }
 
     /// Labels the positions of the finished episode with its outcome `payoffs`: a position `k`
     /// moves before the end gets `γ^k × payoffs`, blended with the search value by `value_q_weight`.
     fn finish_episode(&mut self, payoffs: [f32; N]) {
-        let len = self.pending_turns.len();
+        let record = &mut self.record;
+        let len = record.pending_turns.len();
         let (max_w, schedule, discount) = (self.value_q_weight, self.value_q_schedule, self.discount);
-        self.positions.extend(self.pending_turns.drain(..).enumerate().map(|(index, turn)| {
+        record.positions.extend(record.pending_turns.drain(..).enumerate().map(|(index, turn)| {
             let mut value = absolute_to_relative_values(turn.actor, &payoffs).map(|v| v * discount.powi((len - index) as i32));
             let w = schedule.weight(max_w, index, len);
             if w > 0.0 {
@@ -799,15 +866,14 @@ where
             }
             TrainingPosition { state: turn.state, policy: turn.policy, value }
         }));
-        self.episodes.push(Episode { payoffs, moves: len });
+        record.episodes.push(Episode { payoffs, moves: len });
     }
 
     /// Records `(encoded_root_state, visit_distribution_policy)` for the current turn, chooses a
     /// move (proportional sampling during `opening_moves`, argmax thereafter), and advances the
     /// tree to the chosen child.
     fn record_turn_and_advance(&mut self) {
-        self.root_entropy_stats
-            .update(self.search.root_visit_entropy());
+        self.record.root_entropy_stats.update(self.search.root_visit_entropy());
 
         let mut policy_target = [0.0f32; P];
         {
@@ -824,20 +890,25 @@ where
 
         let mut encoded_root = [0.0f32; G];
         R::encode_state(self.search.root_game(), &mut encoded_root);
-        self.pending_turns.push(PendingTurn {
+        self.record.pending_turns.push(PendingTurn {
             actor: self.search.root_game().current_player(),
             state: encoded_root,
             policy: policy_target,
             root_q: self.search.root_value_estimate(),
         });
 
-        self.episode_moves += 1;
-        let (chosen_id, chosen_mv) = if self.episode_moves <= self.opening_moves {
+        self.record.episode_moves += 1;
+        self.searched_moves += 1;
+        let (chosen_id, chosen_mv) = if self.record.episode_moves <= self.opening_moves {
             self.search.sample_root_child_by_visits()
         } else {
             self.search.best_root_child()
         };
         self.search.advance_to_child(chosen_id, chosen_mv);
+    }
+
+    fn exit(&mut self, exit: SlotExit<R, G, P, N>) -> Poll<SlotOutput<R, G, P, N>> {
+        Poll::Ready(SlotOutput { searched_moves: self.searched_moves, exit })
     }
 }
 
@@ -847,21 +918,22 @@ where
     R: AlphaZeroGame<G, P, N>,
     E: BatchEvaluator<G, P, N> + 'static,
 {
-    type Output = CompletedSelfPlayGame<G, P, N>;
+    type Output = SlotOutput<R, G, P, N>;
 
     fn poll_step(&mut self) -> Poll<Self::Output> {
         loop {
             if let GameStatus::Terminal(payoffs) = self.search.root_game().status() {
                 self.finish_episode(payoffs);
-                if let Some(next) = self.next_episode.and_then(|next| next(&self.episodes, &mut self.rng)) {
+                if let Some(next) = self.next_episode.and_then(|next| next(&self.record.episodes, &mut self.rng)) {
                     self.start_episode(next);
                     continue;
                 }
-                return Poll::Ready(CompletedSelfPlayGame {
-                    positions: std::mem::take(&mut self.positions),
-                    episodes: std::mem::take(&mut self.episodes),
-                    root_entropy_stats: self.root_entropy_stats,
-                });
+                let record = std::mem::take(&mut self.record);
+                return self.exit(SlotExit::Finished(CompletedSelfPlayGame {
+                    positions: record.positions,
+                    episodes: record.episodes,
+                    root_entropy_stats: record.root_entropy_stats,
+                }));
             }
 
             if self
@@ -873,6 +945,12 @@ where
             }
 
             self.record_turn_and_advance();
+            let paused = self.pause.is_some_and(|pause| pause.load(Ordering::Relaxed));
+            if paused && self.search.root_game().status().is_ongoing() {
+                let game = self.search.root_game().clone();
+                let record = std::mem::take(&mut self.record);
+                return self.exit(SlotExit::Paused(UnfinishedGame { game, record }));
+            }
         }
     }
 
@@ -882,11 +960,96 @@ where
     }
 }
 
-struct SelfPlayWorkerState<const G: usize, const P: usize, const N: usize> {
+struct SelfPlayWorkerState<R: GameRules<N>, const G: usize, const P: usize, const N: usize> {
     worker_id: usize,
     rng: SmallRng,
-    /// Finished games with their game index.
-    games: Vec<(usize, CompletedSelfPlayGame<G, P, N>)>,
+    /// Finished games with their claim index (the game index for games started in this call).
+    finished: Vec<(usize, CompletedSelfPlayGame<G, P, N>)>,
+    paused: Vec<UnfinishedGame<R, G, P, N>>,
+    new_games: usize,
+    searched_moves: usize,
+}
+
+/// Continuous self-play: games run on across calls of [`Self::play`] instead of all starting
+/// and ending within one call.
+///
+/// - Each call returns exactly `total_games` finished games. Once enough games have finished,
+///   the others pause after their current move; the next call continues them before it starts
+///   new games. Games that finish beyond the count go to the next call.
+/// - So the network calls stay full until the end of a call, instead of shrinking while the
+///   last, longest games finish; and [`SelfPlayConfig::games_in_flight`] may exceed
+///   `total_games`.
+/// - A continued game searches with a fresh tree: after a weight update between two calls its
+///   search uses only the new network. Its earlier positions keep the targets they were searched
+///   with.
+pub struct SelfPlayPool<R: GameRules<N>, const G: usize, const P: usize, const N: usize> {
+    unfinished: Vec<UnfinishedGame<R, G, P, N>>,
+    finished: Vec<CompletedSelfPlayGame<G, P, N>>,
+    /// Games started so far, for the rotation of the starting player.
+    games_started: usize,
+}
+
+impl<R: GameRules<N>, const G: usize, const P: usize, const N: usize> Default for SelfPlayPool<R, G, P, N> {
+    fn default() -> Self {
+        Self { unfinished: Vec::new(), finished: Vec::new(), games_started: 0 }
+    }
+}
+
+impl<R, const G: usize, const P: usize, const N: usize> SelfPlayPool<R, G, P, N>
+where
+    R: AlphaZeroGame<G, P, N>,
+{
+    /// Games started but not returned yet: paused, or finished beyond a call's count.
+    pub fn games_in_progress(&self) -> usize {
+        self.unfinished.len() + self.finished.len()
+    }
+
+    /// Drops the games in progress, e.g. when the network is replaced.
+    pub fn clear(&mut self) {
+        self.unfinished.clear();
+        self.finished.clear();
+    }
+
+    /// Plays until `config.total_games` games have finished, continuing the paused games first.
+    /// New games start from `initial_game` with the starting player rotating as in
+    /// [`run_self_play`].
+    pub fn play<E>(
+        &mut self,
+        initial_game: &Game<R, N>,
+        service: &InferenceService<E, G, P, N>,
+        config: &SelfPlayConfig,
+    ) -> SelfPlayResult<G, P, N>
+    where
+        E: BatchEvaluator<G, P, N> + 'static,
+    {
+        run_self_play_games(service, config, rotating_start(initial_game), None, Some(self))
+    }
+
+    /// [`Self::play`] for games made of episodes (see [`run_chained_self_play`]). A paused game
+    /// keeps its finished episodes and continues the current one.
+    pub fn play_chained<E>(
+        &mut self,
+        service: &InferenceService<E, G, P, N>,
+        config: &SelfPlayConfig,
+        next_episode: &NextEpisode<'_, R, N>,
+    ) -> SelfPlayResult<G, P, N>
+    where
+        E: BatchEvaluator<G, P, N> + 'static,
+    {
+        let first = |_: usize, rng: &mut SmallRng| next_episode(&[], rng).expect("every game has a first episode");
+        run_self_play_games(service, config, first, Some(next_episode), Some(self))
+    }
+}
+
+/// New games from `initial_game`, the starting player rotating with the game index.
+fn rotating_start<R: GameRules<N>, const N: usize>(
+    initial_game: &Game<R, N>,
+) -> impl Fn(usize, &mut SmallRng) -> Game<R, N> + Sync + '_ {
+    let base_player = initial_game.current_player().index();
+    move |game_idx, _rng| {
+        let start_player = PlayerIndex::<N>::new(((base_player + game_idx) % N) as u8);
+        Game::<R, N>::new(start_player, initial_game.state().clone())
+    }
 }
 
 /// Runs Game-Parallel AlphaZero Self-Play starting from `initial_game` (rotating the starting
@@ -900,18 +1063,14 @@ where
     R: AlphaZeroGame<G, P, N>,
     E: BatchEvaluator<G, P, N> + 'static,
 {
-    let base_state = initial_game.state();
-    let base_player = initial_game.current_player().index();
-    run_self_play_with_initializer(service, config, move |game_idx, _rng| {
-        let start_player = PlayerIndex::<N>::new(((base_player + game_idx) % N) as u8);
-        Game::<R, N>::new(start_player, base_state.clone())
-    })
+    run_self_play_games(service, config, rotating_start(initial_game), None, None)
 }
 
 /// Runs Game-Parallel AlphaZero Self-Play using a custom `init_game(game_idx, &mut rng)` closure.
 ///
 /// Powered by [`run_parallel_games`] and [`SelfPlaySlot`]: dynamically scales active game slots
-/// up to `max_slots_per_worker` on demand and reuses each slot's tree arena across games.
+/// up to [`SelfPlayConfig::games_in_flight`] on demand and reuses each slot's tree arena across
+/// games.
 pub fn run_self_play_with_initializer<R, E, F, const G: usize, const P: usize, const N: usize>(
     service: &InferenceService<E, G, P, N>,
     config: &SelfPlayConfig,
@@ -922,7 +1081,7 @@ where
     E: BatchEvaluator<G, P, N> + 'static,
     F: Fn(usize, &mut SmallRng) -> Game<R, N> + Sync,
 {
-    run_self_play_games(service, config, init_game, None)
+    run_self_play_games(service, config, init_game, None, None)
 }
 
 /// Runs self-play games made of consecutive episodes, e.g. puzzle rounds of rising difficulty:
@@ -940,14 +1099,17 @@ where
     E: BatchEvaluator<G, P, N> + 'static,
 {
     let first = |_: usize, rng: &mut SmallRng| next_episode(&[], rng).expect("every game has a first episode");
-    run_self_play_games(service, config, first, Some(next_episode))
+    run_self_play_games(service, config, first, Some(next_episode), None)
 }
 
+/// Plays `config.total_games` games: all of them within this call (`pool` = `None`), or
+/// continuing and leaving games in `pool` (see [`SelfPlayPool`]).
 fn run_self_play_games<R, E, F, const G: usize, const P: usize, const N: usize>(
     service: &InferenceService<E, G, P, N>,
     config: &SelfPlayConfig,
     init_game: F,
     next_episode: Option<&NextEpisode<'_, R, N>>,
+    pool: Option<&mut SelfPlayPool<R, G, P, N>>,
 ) -> SelfPlayResult<G, P, N>
 where
     R: AlphaZeroGame<G, P, N>,
@@ -958,69 +1120,105 @@ where
         config.simulations_per_move > 0,
         "simulations_per_move must be > 0"
     );
-    if config.total_games == 0 {
-        return SelfPlayResult::empty();
-    }
+    let continuous = pool.is_some();
+    let mut one_shot = SelfPlayPool::default();
+    let pool = pool.unwrap_or(&mut one_shot);
+    let mut finished = std::mem::take(&mut pool.finished);
+    let needed = config.total_games.saturating_sub(finished.len());
+    let mut searched_moves = 0;
 
-    let default_threads = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    let num_workers = if config.num_workers > 0 {
-        config.num_workers
-    } else {
-        default_threads
-    }
-    .min(config.total_games);
-
-    // Derive the per-worker concurrent game cap directly from the InferenceService's pipeline
-    // capacity (`2 * max_batch_size * num_inference_workers`), bounding memory in the opening phase.
-    let total_pipeline_cap = (service.max_batch_size() * service.num_workers() * 2)
-        .min(config.total_games)
-        .max(num_workers);
-    let max_slots_per_worker = total_pipeline_cap.div_ceil(num_workers);
-
-    let sample_ongoing_game = |game_idx: usize, rng: &mut SmallRng| -> Game<R, N> {
-        let mut game = init_game(game_idx, rng);
-        while !game.status().is_ongoing() {
-            game = init_game(game_idx, rng);
+    if needed > 0 {
+        let mut in_flight = config.resolved_games_in_flight(service);
+        if !continuous {
+            in_flight = in_flight.min(needed);
         }
-        game
-    };
+        let threads = if config.num_workers > 0 {
+            config.num_workers
+        } else {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        };
+        let num_workers = threads.min(in_flight).max(1);
+        let slots_per_worker = in_flight.div_ceil(num_workers);
 
-    let worker_states = run_parallel_games(
-        config.total_games,
-        num_workers,
-        max_slots_per_worker,
-        |worker_id| SelfPlayWorkerState {
-            worker_id,
-            rng: SmallRng::seed_from_u64(
-                config
-                    .seed
-                    .wrapping_add((worker_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-            ),
-            games: Vec::new(),
-        },
-        |w, slot_idx, game_idx| {
-            let game = sample_ongoing_game(game_idx, &mut w.rng);
-            let slot_seed = config.seed.wrapping_add(
-                ((w.worker_id * 4096 + slot_idx) as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
-            );
-            SelfPlaySlot::new(game, service, config, next_episode, slot_seed)
-        },
-        |w, slot, game_idx| {
-            let game = sample_ongoing_game(game_idx, &mut w.rng);
-            slot.reset(game);
-        },
-        |w, game_idx, completed| w.games.push((game_idx, completed)),
-    );
+        // Claims `0..num_resumed` continue the paused games; later claims start new ones.
+        let resumed = std::mem::take(&mut pool.unfinished);
+        let num_resumed = resumed.len();
+        let resumed = Mutex::new(resumed);
+        let first_new_game = pool.games_started;
+        let start_game = |w: &mut SelfPlayWorkerState<R, G, P, N>, game_idx: usize| {
+            if game_idx < num_resumed {
+                return resumed.lock().unwrap().pop().expect("one paused game per claim below num_resumed");
+            }
+            w.new_games += 1;
+            let idx = first_new_game + game_idx - num_resumed;
+            let mut game = init_game(idx, &mut w.rng);
+            while !game.status().is_ongoing() {
+                game = init_game(idx, &mut w.rng);
+            }
+            UnfinishedGame::new(game)
+        };
+        let stop = AtomicBool::new(false);
+        let finished_now = AtomicUsize::new(0);
 
-    let mut games: Vec<_> = worker_states.into_iter().flat_map(|w| w.games).collect();
-    games.sort_unstable_by_key(|&(game_idx, _)| game_idx);
-    let mut total = SelfPlayResult::empty();
-    for (_, completed) in games {
-        total.record_game(completed);
+        let worker_states = run_parallel_games(
+            if continuous { usize::MAX } else { needed },
+            continuous.then_some(&stop),
+            num_workers,
+            slots_per_worker,
+            |worker_id| SelfPlayWorkerState {
+                worker_id,
+                rng: SmallRng::seed_from_u64(
+                    config
+                        .seed
+                        .wrapping_add((worker_id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+                ),
+                finished: Vec::new(),
+                paused: Vec::new(),
+                new_games: 0,
+                searched_moves: 0,
+            },
+            |w, slot_idx, game_idx| {
+                let start = start_game(w, game_idx);
+                let slot_seed = config.seed.wrapping_add(
+                    ((w.worker_id * 4096 + slot_idx) as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                );
+                SelfPlaySlot::new(start, service, config, next_episode, continuous.then_some(&stop), slot_seed)
+            },
+            |w, slot, game_idx| slot.begin(start_game(w, game_idx)),
+            |w, game_idx, output| {
+                w.searched_moves += output.searched_moves;
+                match output.exit {
+                    SlotExit::Finished(game) => {
+                        w.finished.push((game_idx, game));
+                        if finished_now.fetch_add(1, Ordering::Relaxed) + 1 >= needed {
+                            stop.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    SlotExit::Paused(game) => w.paused.push(game),
+                }
+            },
+        );
+
+        pool.unfinished = resumed.into_inner().unwrap();
+        let mut played = Vec::new();
+        for w in worker_states {
+            played.extend(w.finished);
+            pool.unfinished.extend(w.paused);
+            pool.games_started += w.new_games;
+            searched_moves += w.searched_moves;
+        }
+        // In game order, so that a game's index tells what it played (e.g. a benchmark's depth).
+        played.sort_unstable_by_key(|&(game_idx, _)| game_idx);
+        finished.extend(played.into_iter().map(|(_, game)| game));
     }
-    total
+
+    pool.finished = finished.split_off(config.total_games.min(finished.len()));
+    let mut result = SelfPlayResult::empty();
+    result.searched_moves = searched_moves;
+    for game in finished {
+        result.record_game(game);
+    }
+    result
 }
 
 #[inline]
@@ -1194,6 +1392,38 @@ mod tests {
     }
 
     #[test]
+    fn continuous_self_play_returns_exact_counts_and_loses_no_game() {
+        let uniform = FnBatchEvaluator(|_: &[[f32; 27]], policies: &mut [[f32; 9]], values: &mut [[f32; 2]]| {
+            policies.fill([0.0; 9]);
+            values.fill([0.0; 2]);
+        });
+        let service = InferenceService::new(uniform, 16, 1);
+        let game = TttGame::new(PlayerIndex::PLAYER1, EMPTY_STATE);
+        let mut pool = SelfPlayPool::default();
+        let (mut returned_games, mut returned_moves, mut searched_moves) = (0, 0, 0);
+        // More games in flight than per call, fewer than paused (resumed over several rounds), auto.
+        for (round, in_flight) in [40, 40, 8, 0].into_iter().enumerate() {
+            let cfg = SelfPlayConfig::new(12, 16, 7 + round as u64).with_workers(2).with_games_in_flight(in_flight);
+            let res = pool.play(&game, &service, &cfg);
+            assert_eq!((res.total_games, res.episodes.len()), (12, 12));
+            let moves: usize = res.episodes.iter().flatten().map(|e| e.moves).sum();
+            assert_eq!(res.positions.len(), moves, "positions line up with the games' moves");
+            if in_flight > 12 {
+                assert!(pool.games_in_progress() > 0, "the games beyond the count wait for the next call");
+            }
+            returned_games += res.total_games;
+            returned_moves += moves;
+            searched_moves += res.searched_moves;
+        }
+        let pending_moves: usize = pool.unfinished.iter().map(|g| g.record.pending_turns.len()).sum::<usize>()
+            + pool.finished.iter().map(|g| g.positions.len()).sum::<usize>();
+        assert_eq!(pool.games_started, returned_games + pool.games_in_progress(), "every started game is returned or in the pool");
+        assert_eq!(searched_moves, returned_moves + pending_moves, "every searched move is counted once");
+        pool.clear();
+        assert_eq!(pool.games_in_progress(), 0);
+    }
+
+    #[test]
     fn single_player_rubiks_cube_curriculum_self_play_solves_short_scrambles() {
         // Untrained uniform-prior + sticker-count value estimator for 3x3x3 Rubik's Cube (N = 1).
         let cube_eval = FnBatchEvaluator(
@@ -1254,6 +1484,30 @@ mod tests {
         let moves: Vec<usize> = result.episodes.iter().map(|game| game[0].moves).collect();
         assert_eq!(moves, (0..40).map(|i| i % 5 + 1).collect::<Vec<_>>());
         assert_eq!(result.positions.len(), moves.iter().sum::<usize>());
+    }
+
+    #[test]
+    fn continuous_chained_self_play_resumes_games_within_their_round() {
+        use crate::games::rubiks_cube::RoundGame;
+        let blind = FnBatchEvaluator(|_: &[[f32; 324]], policies: &mut [[f32; 12]], values: &mut [[f32; 1]]| {
+            policies.fill([0.0; 12]);
+            values.fill([0.0]);
+        });
+        let service = InferenceService::new(blind, 16, 1);
+        let rounds = RoundGame { max_rounds: 5, moves_per_turn: 1, extra_moves: 2, max_moves: 8, ..RoundGame::default() };
+        let mut pool = SelfPlayPool::default();
+        for call in 0..3 {
+            let cfg = SelfPlayConfig::new(8, 40, 11 + call).with_workers(2).with_games_in_flight(24).with_discount(0.9);
+            let res = pool.play_chained(&service, &cfg, &|played, rng| rounds.next_round(played, rng));
+            assert_eq!(res.episodes.len(), 8);
+            assert!(pool.games_in_progress() > 0, "the games beyond the count wait for the next call");
+            for game in &res.episodes {
+                assert!((1..=5).contains(&game.len()));
+                assert!(game[..game.len() - 1].iter().all(|r| r.payoffs[0] > 0.0), "only the last round can fail: {game:?}");
+            }
+            let moves: usize = res.episodes.iter().flatten().map(|e| e.moves).sum();
+            assert_eq!(res.positions.len(), moves, "a resumed round keeps the positions searched before the pause");
+        }
     }
 
     #[test]

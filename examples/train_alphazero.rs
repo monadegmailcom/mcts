@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use rand::prelude::{SeedableRng, SmallRng};
 
 use mcts::alphazero::{
-    AlphaZeroConfig, AlphaZeroGame, AlphaZeroPlayer, SelfPlayConfig, SelfPlayResult, run_self_play,
+    AlphaZeroConfig, AlphaZeroGame, AlphaZeroPlayer, SelfPlayConfig, SelfPlayPool, SelfPlayResult,
     run_self_play_with_initializer,
 };
 use mcts::game::{Game, PlayerIndex};
@@ -89,7 +89,14 @@ trait LabTraining<const G: usize, const P: usize, const N: usize>: AlphaZeroGame
     fn self_play_settings(settings: Self::Settings, _last_eval: Option<&RoundStats>) -> Self::Settings {
         settings
     }
-    fn self_play(service: &LabService<G, P, N>, hp: &AlphaZeroHyperparams, settings: &Self::Settings, seed: u64) -> SelfPlayResult<G, P, N>;
+    /// One iteration's self-play games, continuing the games paused in `pool`.
+    fn self_play(
+        service: &LabService<G, P, N>,
+        hp: &AlphaZeroHyperparams,
+        settings: &Self::Settings,
+        seed: u64,
+        pool: &mut SelfPlayPool<Self, G, P, N>,
+    ) -> SelfPlayResult<G, P, N>;
     /// How the self-play games went, for games made of rounds.
     fn self_play_rounds(_: &Self::Settings, _: &SelfPlayResult<G, P, N>) -> Option<RoundStats> {
         None
@@ -128,8 +135,14 @@ where
 
     fn experiment_settings(_: &serde_json::Value) {}
 
-    fn self_play(service: &LabService<G, P, 2>, hp: &AlphaZeroHyperparams, _: &(), seed: u64) -> SelfPlayResult<G, P, 2> {
-        run_self_play(&S::start(), service, &hp.self_play_config(seed))
+    fn self_play(
+        service: &LabService<G, P, 2>,
+        hp: &AlphaZeroHyperparams,
+        _: &(),
+        seed: u64,
+        pool: &mut SelfPlayPool<S, G, P, 2>,
+    ) -> SelfPlayResult<G, P, 2> {
+        pool.play(&S::start(), service, &hp.self_play_config(seed))
     }
 
     fn evaluate(
@@ -164,8 +177,14 @@ impl LabTraining<{ CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1> for RubiksCube {
         settings.resolved(last_eval)
     }
 
-    fn self_play(service: &CubeService, hp: &AlphaZeroHyperparams, settings: &RubiksSettings, seed: u64) -> CubeSelfPlay {
-        settings.self_play(service, hp, seed)
+    fn self_play(
+        service: &CubeService,
+        hp: &AlphaZeroHyperparams,
+        settings: &RubiksSettings,
+        seed: u64,
+        pool: &mut SelfPlayPool<RubiksCube, { CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1>,
+    ) -> CubeSelfPlay {
+        settings.self_play(service, hp, seed, pool)
     }
 
     fn self_play_rounds(settings: &RubiksSettings, games: &CubeSelfPlay) -> Option<RoundStats> {
@@ -202,6 +221,7 @@ fn run_iteration<S, const G: usize, const P: usize, const N: usize>(
     trainer: &mut AlphaZeroTrainer<G, P, N>,
     service: &Arc<LabService<G, P, N>>,
     buffer: &mut ReplayBuffer<G, P, N>,
+    pool: &mut SelfPlayPool<S, G, P, N>,
     max_batch_size: usize,
     rng: &mut SmallRng,
 ) -> candle_core::Result<()>
@@ -226,7 +246,7 @@ where
     println!("⏳ [{tag:<4} #{iter:>3}] {sp_phase}");
     hub.set_phase_for(game, iter, sp_phase);
     let sp_start = Instant::now();
-    let sp_res = S::self_play(service, &knobs, &settings, S::SEED + iter as u64 * 131);
+    let sp_res = S::self_play(service, &knobs, &settings, S::SEED + iter as u64 * 131, pool);
     let self_play_ms = (sp_start.elapsed().as_secs_f64() * 1000.0) as f32;
     buffer.add_games(&sp_res);
 
@@ -234,8 +254,8 @@ where
     let uniq_batch_stats = service.unique_batch_size_stats();
     let dedup_saved_pct = service.dedup_savings_ratio() * 100.0;
     let infer_stats = service.inference_time_stats();
-    let approx_sims = (sp_res.positions.len() * knobs.simulations_per_move) as f32;
-    let simulations_per_sec = approx_sims / (self_play_ms / 1000.0).max(1e-6);
+    let sims = (sp_res.searched_moves * knobs.simulations_per_move) as f32;
+    let simulations_per_sec = sims / (self_play_ms / 1000.0).max(1e-6);
 
     // 2. SGD training
     hub.set_phase_for(
@@ -441,7 +461,8 @@ where
 }
 
 /// Plays a round-robin between `anchors` (`games_per_pair` games per pairing from the evaluation
-/// openings, colors swapped) and fits their Elo ratings.
+/// openings, colors swapped) and fits their Elo ratings. Pairings the current pool already holds
+/// with the same number of games are reused, so adding anchors plays only their new pairings.
 fn calibrate_elo<S, const G: usize, const P: usize>(
     hub: &TelemetryHub,
     anchors: Vec<OpponentSpec>,
@@ -459,8 +480,24 @@ where
     let openings = S::eval_openings(games_per_pair.div_ceil(2));
     let threads = hub.knobs_for(S::LAB).eval_thread_count();
     let pairs: Vec<(usize, usize)> = (0..anchors.len()).flat_map(|a| (a + 1..anchors.len()).map(move |b| (a, b))).collect();
+    let old = hub.elo_pool(S::LAB).filter(|p| p.games_per_pair == openings.len() * 2);
+    let known = |a: usize, b: usize| -> Option<[usize; 3]> {
+        let pool = old.as_ref()?;
+        let ia = pool.anchors.iter().position(|x| x.opponent == anchors[a])?;
+        let ib = pool.anchors.iter().position(|x| x.opponent == anchors[b])?;
+        pool.pairings.iter().find_map(|p| match (p.a, p.b) {
+            (x, y) if x == ia && y == ib => Some(p.wdl),
+            (x, y) if x == ib && y == ia => Some([p.wdl[2], p.wdl[1], p.wdl[0]]),
+            _ => None,
+        })
+    };
     let mut pairings = Vec::with_capacity(pairs.len());
     for (k, &(a, b)) in pairs.iter().enumerate() {
+        if let Some(wdl) = known(a, b) {
+            println!("⚖️  {} vs {}: {}W-{}D-{}L (kept from the current pool)", anchors[a].label(), anchors[b].label(), wdl[0], wdl[1], wdl[2]);
+            pairings.push(Pairing { a, b, wdl });
+            continue;
+        }
         hub.set_elo_status(S::LAB, format!("Pairing {}/{}: {} vs {}", k + 1, pairs.len(), anchors[a].label(), anchors[b].label()));
         let f_a = |g: &Game<S, 2>, seed: u64| opponent_player::<S, G, P>(&anchors[a], g, seed, nets[a].as_ref());
         let f_b = |g: &Game<S, 2>, seed: u64| opponent_player::<S, G, P>(&anchors[b], g, seed, nets[b].as_ref());
@@ -483,11 +520,12 @@ where
 {
     let backend = Backend::parse(&spec.backend).filter(|b| b.is_available()).unwrap_or(Backend::Candle);
     let dev = if spec.device == "cpu" { NnDevice::cpu(backend) } else { NnDevice::best(backend) };
-    let (net_name, cfg) = S::net_presets()
+    let (net_name, preset) = S::net_presets()
         .into_iter()
         .find(|(n, _)| *n == spec.net)
         .unwrap_or_else(|| S::net_presets()[0]);
     let hp = spec.hp;
+    let cfg = hp.sized_net(preset);
     let mut trainer = AlphaZeroTrainer::<G, P, N>::new(cfg, hp.learning_rate, hp.weight_decay, dev)?;
     trainer.set_ewa_window(hp.ewa_window);
     if !spec.init_checkpoint.is_empty() {
@@ -506,6 +544,7 @@ where
     let service = trainer.build_inference_service(spec.infer_batch, &infer_devices)?;
     let mut buffer = ReplayBuffer::<G, P, N>::new(hp.buffer_capacity).with_symmetries(S::symmetries());
     let settings = S::experiment_settings(&spec.game_settings);
+    let mut pool = SelfPlayPool::default();
     let mut rng = SmallRng::seed_from_u64(S::SEED ^ (id * 7919));
     let opponents = if spec.opponents.is_empty() { default_eval_opponents(S::LAB) } else { spec.opponents.clone() };
     let start_from = if spec.init_checkpoint.is_empty() { String::new() } else { format!(" · from {}", spec.init_checkpoint) };
@@ -516,68 +555,73 @@ where
     // Evaluation games and simulations are the experiment's, identical for all runs.
     let eval_hp = AlphaZeroHyperparams { eval_games: spec.eval_games, eval_sims: spec.eval_sims, ..hp };
     let start = Instant::now();
-    let (mut train_secs, mut games, mut positions) = (0.0f64, 0usize, 0usize);
-    let (mut value_loss, mut policy_kl, mut sims_per_sec) = (0.0f32, 0.0f32, 0.0f32);
-    let evaluate = |iter: usize, train_secs: f64, games: usize, positions: usize, vl: f32, kl: f32, sps: f32| {
+    // The run's progress; every evaluation records it with the scores. Returns the round
+    // statistics, which steer the cube's next self-play.
+    let mut progress = ExperimentPoint::default();
+    let evaluate = |progress: &ExperimentPoint| {
+        let iter = progress.iteration;
         let evaluation = S::evaluate(&service, &eval_hp, &settings, &opponents, dev, 9_000 + iter as u64 * 10, |p| {
             hub.experiment_phase(id, format!("iter {iter}: evaluation {p}"));
         });
         let wdl: Vec<[usize; 3]> = evaluation.arena.iter().map(|a| a.wdl).collect();
         let scores: Vec<f32> = wdl.iter().map(|&[w, d, l]| score_pct(w, d, w + d + l)).collect();
-        let rounds = evaluation.rounds.clone();
         let summary = match &evaluation.rounds {
             Some(r) => format!("score {:.2}, best round {}", r.score, r.best_round),
             None => format!("scores {scores:?}"),
         };
-        println!("🧪 #{id} iter {iter:>3} | {:>5.1} train-min | {games:>6} games | {summary}", train_secs / 60.0);
+        println!(
+            "🧪 #{id} iter {iter:>3} | {:>5.1} train-min | {:>6} games | {summary}",
+            progress.train_secs / 60.0,
+            progress.games
+        );
+        let rounds = evaluation.rounds;
         hub.experiment_point(id, ExperimentPoint {
-            iteration: iter,
-            games,
-            positions,
-            train_secs,
             wall_secs: start.elapsed().as_secs_f64(),
             scores,
             wdl,
-            rounds: evaluation.rounds,
-            value_loss: vl,
-            policy_kl: kl,
-            sims_per_sec: sps,
+            rounds: rounds.clone(),
+            ..progress.clone()
         });
         rounds
     };
-    let mut last_rounds = evaluate(0, 0.0, 0, 0, 0.0, 0.0, 0.0);
+    let mut last_rounds = evaluate(&progress);
 
     let budget_secs = spec.budget_minutes * 60.0;
-    let mut iter = 0usize;
     let mut last_eval = 0usize;
     let status = loop {
         if hub.experiment_should_stop(id) {
             break RunStatus::Stopped;
         }
-        if train_secs >= budget_secs || (spec.max_iterations > 0 && iter >= spec.max_iterations) {
+        if progress.train_secs >= budget_secs || (spec.max_iterations > 0 && progress.iteration >= spec.max_iterations) {
             break RunStatus::Done;
         }
-        iter += 1;
-        hub.experiment_phase(id, format!("iter {iter}: self-play + training ({:.1}/{} min)", train_secs / 60.0, spec.budget_minutes));
+        progress.iteration += 1;
+        let iter = progress.iteration;
+        hub.experiment_phase(
+            id,
+            format!("iter {iter}: self-play + training ({:.1}/{} min)", progress.train_secs / 60.0, spec.budget_minutes),
+        );
         let t = Instant::now();
         service.reset_stats();
         let sp_settings = S::self_play_settings(settings, last_rounds.as_ref());
-        let sp = S::self_play(&service, &hp, &sp_settings, S::SEED + 31 * id + iter as u64 * 131);
+        let sp = S::self_play(&service, &hp, &sp_settings, S::SEED + 31 * id + iter as u64 * 131, &mut pool);
         let sp_secs = t.elapsed().as_secs_f64();
+        progress.batch_mean = service.batch_size_stats().mean();
         buffer.extend(&sp.positions);
         let m = trainer.train_epoch(&buffer, &service, hp.batch_size, hp.train_steps, &mut rng)?;
-        train_secs += t.elapsed().as_secs_f64();
-        games += sp.total_games;
-        positions += sp.positions.len();
-        (value_loss, policy_kl) = (m.value_loss, m.policy_kl);
-        sims_per_sec = (sp.positions.len() * hp.simulations_per_move) as f32 / sp_secs.max(1e-6) as f32;
+        progress.train_secs += t.elapsed().as_secs_f64();
+        progress.self_play_secs += sp_secs;
+        progress.games += sp.total_games;
+        progress.positions += sp.positions.len();
+        (progress.value_loss, progress.policy_kl) = (m.value_loss, m.policy_kl);
+        progress.sims_per_sec = (sp.searched_moves * hp.simulations_per_move) as f32 / sp_secs.max(1e-6) as f32;
         if iter.is_multiple_of(spec.eval_every) {
-            last_rounds = evaluate(iter, train_secs, games, positions, value_loss, policy_kl, sims_per_sec);
+            last_rounds = evaluate(&progress);
             last_eval = iter;
         }
     };
-    if last_eval != iter {
-        evaluate(iter, train_secs, games, positions, value_loss, policy_kl, sims_per_sec);
+    if last_eval != progress.iteration {
+        evaluate(&progress);
     }
     let ckpt = format!("{}exp{id}_{net_name}.safetensors", S::LAB.prefix());
     trainer.save_checkpoint(checkpoints::path(&ckpt))?;
@@ -592,25 +636,24 @@ fn device_label(train: NnDevice, infer: &[NnDevice], infer_batch: usize) -> Stri
 type LiveService<const G: usize, const P: usize, const N: usize> =
     Arc<InferenceService<NetEvaluator<G, P, N>, G, P, N>>;
 
-/// The live network of one game: its trainer, inference service and replay buffer.
-struct LiveModel<const G: usize, const P: usize, const N: usize> {
+/// The live network of game `R`: its trainer, inference service, replay buffer and the
+/// self-play games in progress.
+struct LiveModel<R: LabTraining<G, P, N>, const G: usize, const P: usize, const N: usize> {
     trainer: AlphaZeroTrainer<G, P, N>,
     service: LiveService<G, P, N>,
     buffer: ReplayBuffer<G, P, N>,
+    /// Self-play runs on across iterations; its games belong to the live network.
+    pool: SelfPlayPool<R, G, P, N>,
 }
 
-type UtttModel = LiveModel<{ UTTT_INPUT_SIZE }, 81, 2>;
-type CubeModel = LiveModel<{ CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1>;
+type TttModel = LiveModel<TicTacToe, 27, 9, 2>;
+type UtttModel = LiveModel<UltimateTicTacToe, { UTTT_INPUT_SIZE }, 81, 2>;
+type CubeModel = LiveModel<RubiksCube, { CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1>;
 
-impl<const G: usize, const P: usize, const N: usize> LiveModel<G, P, N> {
-    /// The live network of game `R`: with `resume`, the weights and architecture of its live
-    /// checkpoint, if there is one; otherwise fresh weights of the game's default architecture.
-    fn new<R: LabTraining<G, P, N>>(
-        resume: bool,
-        train_device: NnDevice,
-        infer_devices: &[NnDevice],
-        infer_batch: usize,
-    ) -> candle_core::Result<Self> {
+impl<R: LabTraining<G, P, N>, const G: usize, const P: usize, const N: usize> LiveModel<R, G, P, N> {
+    /// The live network: with `resume`, the weights and architecture of its live checkpoint, if
+    /// there is one; otherwise fresh weights of the game's default architecture.
+    fn new(resume: bool, train_device: NnDevice, infer_devices: &[NnDevice], infer_batch: usize) -> candle_core::Result<Self> {
         let hp = R::hyperparams();
         let file = live_checkpoint(R::LAB);
         let resume = resume && file.exists();
@@ -623,21 +666,14 @@ impl<const G: usize, const P: usize, const N: usize> LiveModel<G, P, N> {
         }
         let service = Arc::new(trainer.build_inference_service(infer_batch, infer_devices)?);
         let buffer = ReplayBuffer::<G, P, N>::new(hp.buffer_capacity).with_symmetries(R::symmetries());
-        Ok(Self { trainer, service, buffer })
+        Ok(Self { trainer, service, buffer, pool: SelfPlayPool::default() })
     }
 
     /// Replaces the network with checkpoint `file`, in the architecture recorded in it
-    /// (**Load → Live**). The optimizer state restarts; the replay buffer stays, since its
-    /// positions don't depend on the network. The live checkpoint is rewritten right away, so a
-    /// restarted lab comes back with the loaded network.
-    fn load<R: LabTraining<G, P, N>>(
-        &mut self,
-        file: &str,
-        hub: &TelemetryHub,
-        train_dev: NnDevice,
-        infer_devs: &[NnDevice],
-        infer_batch: usize,
-    ) -> candle_core::Result<()> {
+    /// (**Load → Live**). The optimizer state restarts and the games in progress are dropped; the
+    /// replay buffer stays, since its positions don't depend on the network. The live checkpoint
+    /// is rewritten right away, so a restarted lab comes back with the loaded network.
+    fn load(&mut self, file: &str, hub: &TelemetryHub, train_dev: NnDevice, infer_devs: &[NnDevice], infer_batch: usize) -> candle_core::Result<()> {
         let knobs = hub.knobs_for(R::LAB);
         let path = checkpoints::path(file);
         let cfg = checkpoints::net_config::<R, G, P, N>(&path).map_err(candle_core::Error::Msg)?;
@@ -646,21 +682,15 @@ impl<const G: usize, const P: usize, const N: usize> LiveModel<G, P, N> {
         fresh.save_checkpoint(live_checkpoint(R::LAB))?;
         self.service = Arc::new(fresh.build_inference_service(infer_batch, infer_devs)?);
         self.trainer = fresh;
+        self.pool.clear();
         Ok(())
     }
 
     /// Moves the model onto new devices: copies the weights into a fresh trainer on `train_dev`
     /// (the AdamW moment estimates restart) and builds a new inference service around it.
-    fn rebuild(
-        &mut self,
-        hub: &TelemetryHub,
-        game: LabGame,
-        train_dev: NnDevice,
-        infer_devs: &[NnDevice],
-        infer_batch: usize,
-    ) -> candle_core::Result<()> {
-        let knobs = hub.knobs_for(game);
-        let tmp = std::env::temp_dir().join(format!("mcts_lab_{}_{}.safetensors", game.as_str(), std::process::id()));
+    fn rebuild(&mut self, hub: &TelemetryHub, train_dev: NnDevice, infer_devs: &[NnDevice], infer_batch: usize) -> candle_core::Result<()> {
+        let knobs = hub.knobs_for(R::LAB);
+        let tmp = std::env::temp_dir().join(format!("mcts_lab_{}_{}.safetensors", R::LAB.as_str(), std::process::id()));
         self.trainer.save_checkpoint(&tmp)?;
         let mut fresh =
             AlphaZeroTrainer::<G, P, N>::new(*self.trainer.net_config(), knobs.learning_rate, knobs.weight_decay, train_dev)?;
@@ -671,22 +701,27 @@ impl<const G: usize, const P: usize, const N: usize> LiveModel<G, P, N> {
         Ok(())
     }
 
-    /// Fresh random weights and an empty replay buffer.
-    fn reset(&mut self, hub: &TelemetryHub, game: LabGame) -> candle_core::Result<()> {
-        let knobs = hub.knobs_for(game);
-        self.trainer.reset(&self.service, knobs.learning_rate, knobs.weight_decay)?;
+    /// Fresh random weights in the architecture the knobs ask for (the game's default resized by
+    /// `net_blocks` / `net_width`; **Reset**), with a new optimizer and inference service, an
+    /// empty replay buffer and no games in progress. The live checkpoint is rewritten right away,
+    /// so a restarted lab comes back with the new network.
+    fn reset(&mut self, hub: &TelemetryHub, train_dev: NnDevice, infer_devs: &[NnDevice], infer_batch: usize) -> candle_core::Result<()> {
+        let knobs = hub.knobs_for(R::LAB);
+        let cfg = knobs.sized_net(R::net_config());
+        let mut fresh = AlphaZeroTrainer::<G, P, N>::new(cfg, knobs.learning_rate, knobs.weight_decay, train_dev)?;
+        fresh.set_ewa_window(knobs.ewa_window);
+        fresh.save_checkpoint(live_checkpoint(R::LAB))?;
+        self.service = Arc::new(fresh.build_inference_service(infer_batch, infer_devs)?);
+        self.trainer = fresh;
         self.buffer.clear();
+        self.pool.clear();
+        let (blocks, width) = cfg.size();
+        println!("🧱 New {} network: {} {blocks}×{width}", R::LAB.title(), checkpoints::preset_name::<R, G, P, N>(&cfg));
         Ok(())
     }
 
-    fn run_iteration<R: LabTraining<G, P, N>>(
-        &mut self,
-        iter: usize,
-        hub: &TelemetryHub,
-        max_batch_size: usize,
-        rng: &mut SmallRng,
-    ) -> candle_core::Result<()> {
-        run_iteration::<R, G, P, N>(iter, hub, &mut self.trainer, &self.service, &mut self.buffer, max_batch_size, rng)
+    fn run_iteration(&mut self, iter: usize, hub: &TelemetryHub, max_batch_size: usize, rng: &mut SmallRng) -> candle_core::Result<()> {
+        run_iteration::<R, G, P, N>(iter, hub, &mut self.trainer, &self.service, &mut self.buffer, &mut self.pool, max_batch_size, rng)
     }
 }
 
@@ -759,14 +794,14 @@ fn main() -> candle_core::Result<()> {
     let mut max_batch_size = system.infer_batch;
 
     // The live models; the lab continues from each game's saved live checkpoint.
-    let mut ttt = LiveModel::new::<TicTacToe>(interactive_lab, train_device, &infer_devices, max_batch_size)?;
-    let mut uttt = LiveModel::new::<UltimateTicTacToe>(interactive_lab, train_device, &infer_devices, max_batch_size)?;
+    let mut ttt = TttModel::new(interactive_lab, train_device, &infer_devices, max_batch_size)?;
+    let mut uttt = UtttModel::new(interactive_lab, train_device, &infer_devices, max_batch_size)?;
     let mut cube = if interactive_lab {
-        Some(LiveModel::new::<RubiksCube>(true, train_device, &infer_devices, max_batch_size)?)
+        Some(CubeModel::new(true, train_device, &infer_devices, max_batch_size)?)
     } else {
         None
     };
-    let attach_all = |ttt: &LiveModel<27, 9, 2>, uttt: &UtttModel, cube: Option<&CubeModel>, devices: &[NnDevice]| {
+    let attach_all = |ttt: &TttModel, uttt: &UtttModel, cube: Option<&CubeModel>, devices: &[NnDevice]| {
         hub.attach_ttt_service(Arc::clone(&ttt.service), *ttt.trainer.net_config(), devices.to_vec());
         hub.attach_uttt_service(Arc::clone(&uttt.service), *uttt.trainer.net_config(), devices.to_vec());
         if let Some(cube) = cube {
@@ -787,9 +822,9 @@ fn main() -> candle_core::Result<()> {
         loop {
             if let Some(new_sys) = hub.take_system_change() {
                 let (train_dev, infer_devs) = new_sys.devices();
-                ttt.rebuild(&hub, LabGame::Ttt, train_dev, &infer_devs, new_sys.infer_batch)?;
-                uttt.rebuild(&hub, LabGame::Uttt, train_dev, &infer_devs, new_sys.infer_batch)?;
-                cube.rebuild(&hub, LabGame::Rubiks, train_dev, &infer_devs, new_sys.infer_batch)?;
+                ttt.rebuild(&hub, train_dev, &infer_devs, new_sys.infer_batch)?;
+                uttt.rebuild(&hub, train_dev, &infer_devs, new_sys.infer_batch)?;
+                cube.rebuild(&hub, train_dev, &infer_devs, new_sys.infer_batch)?;
                 attach_all(&ttt, &uttt, Some(cube), &infer_devs);
                 max_batch_size = new_sys.infer_batch;
                 // Report what is actually in effect (e.g. Metal always uses one worker).
@@ -802,9 +837,9 @@ fn main() -> candle_core::Result<()> {
             if let Some((game, file)) = hub.take_live_load() {
                 let (train_dev, infer_devs) = hub.system_settings().devices();
                 let loaded = match game {
-                    LabGame::Ttt => ttt.load::<TicTacToe>(&file, &hub, train_dev, &infer_devs, max_batch_size),
-                    LabGame::Uttt => uttt.load::<UltimateTicTacToe>(&file, &hub, train_dev, &infer_devs, max_batch_size),
-                    LabGame::Rubiks => cube.load::<RubiksCube>(&file, &hub, train_dev, &infer_devs, max_batch_size),
+                    LabGame::Ttt => ttt.load(&file, &hub, train_dev, &infer_devs, max_batch_size),
+                    LabGame::Uttt => uttt.load(&file, &hub, train_dev, &infer_devs, max_batch_size),
+                    LabGame::Rubiks => cube.load(&file, &hub, train_dev, &infer_devs, max_batch_size),
                 };
                 attach_all(&ttt, &uttt, Some(cube), &infer_devs);
                 let status = match loaded {
@@ -819,11 +854,13 @@ fn main() -> candle_core::Result<()> {
                     std::thread::sleep(Duration::from_millis(80));
                 }
                 TrainingCommand::Reset(game) => {
+                    let (train_dev, infer_devs) = hub.system_settings().devices();
                     match game {
-                        LabGame::Ttt => ttt.reset(&hub, game)?,
-                        LabGame::Uttt => uttt.reset(&hub, game)?,
-                        LabGame::Rubiks => cube.reset(&hub, game)?,
+                        LabGame::Ttt => ttt.reset(&hub, train_dev, &infer_devs, max_batch_size)?,
+                        LabGame::Uttt => uttt.reset(&hub, train_dev, &infer_devs, max_batch_size)?,
+                        LabGame::Rubiks => cube.reset(&hub, train_dev, &infer_devs, max_batch_size)?,
                     }
+                    attach_all(&ttt, &uttt, Some(cube), &infer_devs);
                     println!("🔄 Reset the {} model to fresh random weights and cleared its replay buffer.", game.title());
                 }
                 TrainingCommand::RunExperiment { id, spec } => {
@@ -847,9 +884,9 @@ fn main() -> candle_core::Result<()> {
                     hub.finish_elo_calibration(game, result);
                 }
                 TrainingCommand::RunIteration { game, iteration } => match game {
-                    LabGame::Ttt => ttt.run_iteration::<TicTacToe>(iteration, &hub, max_batch_size, &mut rng)?,
-                    LabGame::Uttt => uttt.run_iteration::<UltimateTicTacToe>(iteration, &hub, max_batch_size, &mut rng)?,
-                    LabGame::Rubiks => cube.run_iteration::<RubiksCube>(iteration, &hub, max_batch_size, &mut rng)?,
+                    LabGame::Ttt => ttt.run_iteration(iteration, &hub, max_batch_size, &mut rng)?,
+                    LabGame::Uttt => uttt.run_iteration(iteration, &hub, max_batch_size, &mut rng)?,
+                    LabGame::Rubiks => cube.run_iteration(iteration, &hub, max_batch_size, &mut rng)?,
                 },
             }
         }
@@ -858,7 +895,7 @@ fn main() -> candle_core::Result<()> {
     // Non-interactive CLI batch showcase (`cargo run --release --example train_alphazero`)
     println!("=== Part 1: Training AlphaZero on Tic-Tac-Toe (G=27, P=9, N=2) ===");
     for iter in 1..=iterations {
-        ttt.run_iteration::<TicTacToe>(iter, &hub, max_batch_size, &mut rng)?;
+        ttt.run_iteration(iter, &hub, max_batch_size, &mut rng)?;
     }
     println!();
 

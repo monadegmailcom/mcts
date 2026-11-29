@@ -11,7 +11,13 @@ use crate::mcts::Fpu;
 #[serde(default)]
 pub struct AlphaZeroHyperparams {
     // --- Self-play ---
+    /// Games finished per iteration.
     pub games_per_iteration: usize,
+    /// Self-play games played at once (`0` = auto: enough to keep the inference pipeline full,
+    /// `2 × batch × inference workers`, at most `games_per_iteration`). Unfinished games continue
+    /// in the next iteration, so more than `games_per_iteration` spreads a game over more
+    /// iterations (and weight updates).
+    pub games_in_flight: usize,
     pub simulations_per_move: usize,
     /// Self-play CPU worker threads (`0` = auto: all cores but two).
     pub self_play_threads: usize,
@@ -41,6 +47,14 @@ pub struct AlphaZeroHyperparams {
     /// averaged weights shows how much the learning rate's step noise costs (see
     /// [`crate::training::AlphaZeroTrainer::held_out_losses`]).
     pub ewa_window: usize,
+    // --- Network size ---
+    /// Residual blocks of a *fresh* network (`0` = the architecture's default). Takes effect when
+    /// a network is created: Reset in the live lab, or the start of an experiment. A loaded
+    /// checkpoint keeps the architecture stored in it.
+    pub net_blocks: usize,
+    /// Width of a fresh network's residual tower (hidden size; channels for a ResNet; `0` = the
+    /// architecture's default). Takes effect like [`Self::net_blocks`].
+    pub net_width: usize,
     // --- Arena evaluation ---
     /// Games per arena opponent (each opening is played once per seat).
     pub eval_games: usize,
@@ -54,6 +68,7 @@ impl AlphaZeroHyperparams {
     /// Defaults for a game that does not override them.
     pub const GENERIC: Self = Self {
         games_per_iteration: 128,
+        games_in_flight: 0,
         simulations_per_move: 64,
         self_play_threads: 0,
         opening_moves: 4,
@@ -70,6 +85,8 @@ impl AlphaZeroHyperparams {
         weight_decay: 1e-4,
         buffer_capacity: 100_000,
         ewa_window: 2_000,
+        net_blocks: 0,
+        net_width: 0,
         eval_games: 40,
         eval_sims: 0,
         eval_threads: 0,
@@ -78,6 +95,7 @@ impl AlphaZeroHyperparams {
     /// Self-play configuration for one iteration (`seed` should differ per iteration).
     pub fn self_play_config(&self, seed: u64) -> SelfPlayConfig {
         SelfPlayConfig::new(self.games_per_iteration, self.simulations_per_move, seed)
+            .with_games_in_flight(self.games_in_flight)
             .with_workers(resolve_threads(self.self_play_threads))
             .with_opening_moves(self.opening_moves)
             .with_puct(self.c_base, self.c_init)
@@ -94,6 +112,11 @@ impl AlphaZeroHyperparams {
 
     pub fn eval_thread_count(&self) -> usize {
         resolve_threads(self.eval_threads)
+    }
+
+    /// `base` resized by [`Self::net_blocks`] and [`Self::net_width`] (the architecture of a fresh network).
+    pub fn sized_net(&self, base: crate::nn::AlphaZeroNetConfig) -> crate::nn::AlphaZeroNetConfig {
+        base.with_size(self.net_blocks, self.net_width)
     }
 }
 

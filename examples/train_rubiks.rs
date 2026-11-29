@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use rand::prelude::{SeedableRng, SmallRng};
 
-use mcts::alphazero::AlphaZeroGame;
+use mcts::alphazero::{AlphaZeroGame, SelfPlayPool};
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
@@ -133,13 +133,14 @@ fn main() -> candle_core::Result<()> {
     };
     let mut last_eval = evaluate(0);
 
+    let mut pool = SelfPlayPool::default();
     let mut train_secs = 0.0;
     let mut iter = 0usize;
     while train_secs < minutes * 60.0 && (max_iterations == 0 || iter < max_iterations) {
         iter += 1;
         let t = Instant::now();
         let sp_settings = settings.resolved(Some(&last_eval));
-        let sp = sp_settings.self_play(&service, &hp, 1000 + iter as u64 * 131);
+        let sp = sp_settings.self_play(&service, &hp, 1000 + iter as u64 * 131, &mut pool);
         let sp_secs = t.elapsed().as_secs_f64();
         buffer.extend(&sp.positions);
         let m = trainer.train_epoch(&buffer, &service, hp.batch_size, hp.train_steps, &mut rng)?;

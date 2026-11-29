@@ -12,7 +12,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use candle_core::{DType, Device};
+use candle_core::{DType, Device, Tensor};
 use candle_nn::{VarBuilder, VarMap};
 
 use crate::alphazero::AlphaZeroGame;
@@ -60,15 +60,27 @@ pub fn list() -> Vec<(String, u64)> {
 /// Metadata key holding the network architecture.
 const NET_CONFIG_KEY: &str = "net_config";
 
+/// Reads the JSON header at the start of the safetensors file `file` (at `path`).
+fn read_json_header(file: &mut File, path: &Path) -> io::Result<serde_json::Value> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {msg}", path.display()));
+    let mut len = [0; 8];
+    file.read_exact(&mut len)?;
+    let len = usize::try_from(u64::from_le_bytes(len)).map_err(|_| invalid("header too long"))?;
+    if len > file.metadata()?.len() as usize {
+        return Err(invalid("truncated header"));
+    }
+    let mut header = vec![0; len];
+    file.read_exact(&mut header)?;
+    serde_json::from_slice(&header).map_err(|e| invalid(&e.to_string()))
+}
+
 /// Splits a safetensors file into its JSON header and the tensor data after it.
 fn read_header(path: &Path) -> io::Result<(serde_json::Value, Vec<u8>)> {
-    let mut bytes = Vec::new();
-    File::open(path)?.read_to_end(&mut bytes)?;
-    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, format!("{}: {msg}", path.display()));
-    let len = u64::from_le_bytes(bytes.get(..8).ok_or_else(|| invalid("too short"))?.try_into().expect("8 bytes")) as usize;
-    let header = bytes.get(8..8 + len).ok_or_else(|| invalid("truncated header"))?;
-    let json = serde_json::from_slice(header).map_err(|e| invalid(&e.to_string()))?;
-    Ok((json, bytes.split_off(8 + len)))
+    let mut file = File::open(path)?;
+    let json = read_json_header(&mut file, path)?;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)?;
+    Ok((json, data))
 }
 
 /// Records `config` in the metadata of the safetensors file at `path` (rewrites the header; the
@@ -96,7 +108,7 @@ pub fn write_net_config(path: &Path, config: &AlphaZeroNetConfig) -> io::Result<
 
 /// The architecture recorded in the checkpoint's metadata (`None` for files without it).
 pub fn read_net_config(path: &Path) -> Option<AlphaZeroNetConfig> {
-    let (header, _) = read_header(path).ok()?;
+    let header = read_json_header(&mut File::open(path).ok()?, path).ok()?;
     serde_json::from_str(header["__metadata__"][NET_CONFIG_KEY].as_str()?).ok()
 }
 
@@ -122,11 +134,58 @@ pub fn net_config<R: AlphaZeroGame<G, P, N>, const G: usize, const P: usize, con
         .ok_or_else(|| format!("{} matches none of the game's network presets", path.display()))
 }
 
+/// Converts the block-network checkpoint `src`, whose policy head shares one context among all
+/// blocks, into the same network with one context per block (`per_block_context`) and writes it to
+/// `dst`. Every block starts with a copy of the shared projection, so the result computes exactly
+/// what `src` computes and can then learn block-specific contexts, e.g. to continue a run with the
+/// wider head. Returns the new architecture.
+pub fn widen_policy_context<R: AlphaZeroGame<G, P, N>, const G: usize, const P: usize, const N: usize>(
+    src: &Path,
+    dst: &Path,
+) -> Result<AlphaZeroNetConfig, String> {
+    let mut config = net_config::<R, G, P, N>(src)?;
+    let AlphaZeroNetConfig::BlockNet { board_height, board_width, block_height, block_width, per_block_context, .. } =
+        &mut config
+    else {
+        return Err(format!("{} is not a block network", src.display()));
+    };
+    if *per_block_context {
+        return Err(format!("{} already has one policy context per block", src.display()));
+    }
+    *per_block_context = true;
+    let blocks = (*board_height / *block_height) * (*board_width / *block_width);
+
+    let mut tensors = candle_core::safetensors::load(src, &Device::Cpu).map_err(|e| e.to_string())?;
+    for name in ["policy_ctx.weight", "policy_ctx.bias"] {
+        let shared = tensors.get(name).ok_or_else(|| format!("{} has no {name}", src.display()))?;
+        // Output rows are block-major: rows `k * local_dim..(k + 1) * local_dim` are block `k`'s.
+        let tiled = Tensor::cat(&vec![shared; blocks], 0).map_err(|e| e.to_string())?;
+        tensors.insert(name.to_string(), tiled);
+    }
+    candle_core::safetensors::save(&tensors, dst).map_err(|e| e.to_string())?;
+    write_net_config(dst, &config).map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
 /// Name of the game preset with this architecture, or `"custom"`.
 pub fn preset_name<R: AlphaZeroGame<G, P, N>, const G: usize, const P: usize, const N: usize>(
     config: &AlphaZeroNetConfig,
 ) -> &'static str {
     R::net_presets().into_iter().find(|(_, c)| c == config).map_or("custom", |(name, _)| name)
+}
+
+/// The architecture at a glance, e.g. `block_deeper 10×256 · 1.52M params` (preset, residual
+/// blocks × width, parameter count).
+pub fn describe<R: AlphaZeroGame<G, P, N>, const G: usize, const P: usize, const N: usize>(
+    config: &AlphaZeroNetConfig,
+) -> String {
+    let varmap = VarMap::new();
+    let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
+    let params = AlphaZeroNet::<G, P, N>::new(vb, config)
+        .map(|_| varmap.all_vars().iter().map(|v| v.elem_count()).sum::<usize>());
+    let (blocks, width) = config.size();
+    let params = params.map_or_else(|_| String::new(), |p| format!(" · {:.2}M params", p as f64 / 1e6));
+    format!("{} {blocks}×{width}{params}", preset_name::<R, G, P, N>(config))
 }
 
 #[cfg(test)]
@@ -168,6 +227,17 @@ mod tests {
         assert_eq!(read_net_config(&bare), None);
         assert_eq!(net_config::<UltimateTicTacToe, G, 81, 2>(&bare), Ok(mlp));
         assert_eq!(preset_name::<UltimateTicTacToe, G, 81, 2>(&mlp), "mlp");
+
+        // Metadata written before `per_block_context` existed reads as the shared context.
+        let old_json = r#"{"kind":"block_net","in_planes":7,"board_height":9,"board_width":9,"block_height":3,"block_width":3,"local_dim":64,"hidden_dim":256,"num_res_blocks":10,"head_hidden":64}"#;
+        let old: AlphaZeroNetConfig = serde_json::from_str(old_json).unwrap();
+        assert_eq!(old, ultimate_ttt::net_block_deeper());
+        assert_eq!(preset_name::<UltimateTicTacToe, G, 81, 2>(&old), "block_deeper");
+        assert_eq!(preset_name::<UltimateTicTacToe, G, 81, 2>(&ultimate_ttt::net_block_ctx()), "block_ctx");
+        assert_eq!(
+            describe::<UltimateTicTacToe, G, 81, 2>(&ultimate_ttt::net_block_ctx()),
+            "block_ctx 10×256 · 1.65M params"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

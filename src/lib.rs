@@ -30,3 +30,4 @@ pub mod telemetry;
 pub mod training;
 pub mod tree;
 pub mod utilization;
+pub mod utttai;
