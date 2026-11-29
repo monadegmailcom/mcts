@@ -1,0 +1,29 @@
+# Vertex AI custom job: a short test of the image on the T4 (see docs/vertex-ai.md).
+# Checks that the CUDA 12.8 image runs on the T4's driver and measures the throughput.
+# Replace IMAGE_TAG with the short commit hash of the image build.
+workerPoolSpecs:
+  - replicaCount: 1
+    machineSpec:
+      machineType: n1-standard-8
+      acceleratorType: NVIDIA_TESLA_T4
+      acceleratorCount: 1
+    containerSpec:
+      imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
+      # Replaces the image's start command (SSH server + Browser Lab); the job ends when it exits.
+      command: [train_rubiks]
+      args:
+        - backend=tch
+        - init=rubiks_run1_iter0030.safetensors
+        - save=rubiks_vertex_test
+        - minutes=10
+        - iterations=3
+        - eval_every=3
+        - eval_games=8
+      env:
+        - name: MCTS_CHECKPOINT_DIR
+          value: /gcs/rosi-487402-mcts/checkpoints
+        - name: OMP_NUM_THREADS
+          value: "1"
+scheduling:
+  # A hard cap on what the job can cost if it hangs.
+  timeout: 2700s

@@ -1,0 +1,26 @@
+# Vertex AI custom job: a long cube training run on the T4 (see docs/vertex-ai.md).
+# Replace IMAGE_TAG with the short commit hash of the image build, and set init/save/minutes.
+workerPoolSpecs:
+  - replicaCount: 1
+    machineSpec:
+      machineType: n1-standard-8
+      acceleratorType: NVIDIA_TESLA_T4
+      acceleratorCount: 1
+    containerSpec:
+      imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
+      command: [train_rubiks]
+      args:
+        - backend=tch
+        - init=rubiks_run1_iter0030.safetensors
+        - save=rubiks_vertex_run1
+        # Training time; evaluations come on top (about 10% at eval_every=5).
+        - minutes=480
+        - eval_every=5
+      env:
+        - name: MCTS_CHECKPOINT_DIR
+          value: /gcs/rosi-487402-mcts/checkpoints
+        - name: OMP_NUM_THREADS
+          value: "1"
+scheduling:
+  # minutes plus evaluations plus the image pull, with room to spare.
+  timeout: 36000s
