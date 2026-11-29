@@ -15,6 +15,10 @@ workerPoolSpecs:
       # list, e.g. "2 workers:infer_workers=2" "big batch:infer_batch=1024,in_flight=2048".
       args: [rubiks_run1_iter0030.safetensors]
       env:
+        # Vertex mounts the NVIDIA driver (libcuda) at /usr/local/nvidia; the image only lists the
+        # CUDA toolkit, because RunPod's container runtime puts the driver on the default path.
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/cuda/lib64:/usr/local/nvidia/lib64
         - name: MCTS_CHECKPOINT_DIR
           value: /gcs/rosi-487402-mcts/checkpoints
         # Options for every configuration: self-play from round 7 as in a continued run.

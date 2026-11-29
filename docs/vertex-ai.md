@@ -8,7 +8,7 @@ keeps goes to a bucket.
 | | |
 |---|---|
 | Project | `rosi-487402`, region `europe-west4` |
-| GPU quota | 1 × NVIDIA T4 granted; 1 × NVIDIA L4 requested (see [GPU](#gpu)) |
+| GPU quota | 1 × NVIDIA L4 and 1 × NVIDIA T4 for custom training (see [GPU](#gpu)) |
 | Machine | `g2-standard-8` (8 vCPUs, 32 GB) + 1 L4 |
 | Bucket | `gs://rosi-487402-mcts`, mounted in the job at `/gcs/rosi-487402-mcts` |
 | Image | `europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:<commit>` |
@@ -39,16 +39,18 @@ The plan has three stages:
 - **T4** (`n1-standard-8` + `NVIDIA_TESLA_T4`): quota 1 in `europe-west4`. The first test job
   waited 36 minutes and then failed with "Resources are insufficient in region: europe-west4":
   Google had no T4 free. No machine was allocated.
-- **L4** (`g2-standard-8` + `NVIDIA_L4`): quota requested on Nov 29, 2026 (Cloud Quotas
-  preference `vertex-l4-europe-west4`, 1 GPU, quota `CustomModelTrainingL4GPUsPerProjectPerRegion`).
-  The L4 exists in all three `europe-west4` zones. The job configs use it. Check the request:
-
-  ```bash
-  gcloud alpha quotas preferences describe vertex-l4-europe-west4 --project=rosi-487402 --format="yaml(quotaConfig)"
-  ```
-
-  `grantedValue: '1'` means approved. To go back to the T4, change `machineType` and
-  `acceleratorType` in the configs.
+- **L4** (`g2-standard-8` + `NVIDIA_L4`): quota granted on Nov 29, 2026 within about an hour of
+  the request (Cloud Quotas preference `vertex-l4-europe-west4`, quota
+  `CustomModelTrainingL4GPUsPerProjectPerRegion`). The job configs use it; to go back to the T4,
+  change `machineType` and `acceleratorType`.
+- **Test result** (L4, image `ceb088f`, the defaults of `train_rubiks`): 313k sims/s, 23 s of
+  self-play + 5 s of SGD per iteration, mean inference batch 387. The M4 does 110–140k sims/s and
+  about 80 s per iteration. The machine came within a minute; the first job's image pull took
+  about 7 minutes, the next job started 30 seconds after it was created.
+- **The driver path:** Vertex mounts the NVIDIA driver at `/usr/local/nvidia` (driver 580, CUDA
+  13.0 on the test machine). The image's `LD_LIBRARY_PATH` lists only `/usr/local/cuda/lib64`, so
+  the configs add `/usr/local/nvidia/lib64`; without it `train_rubiks` stops with "error while
+  loading shared libraries: libcuda.so.1" (exit status 127).
 - The configs use backend `tch`. On the L4 (compute capability 8.9) candle's kernels, compiled
   for 8.0, should run too (untested); on the T4 (7.5) they don't.
 - `g2-standard-12` or `-16` give the L4 more CPU cores for self-play threads, at a higher price.
@@ -171,8 +173,6 @@ gcloud storage buckets update gs://rosi-487402-mcts --clear-soft-delete
 
 ## Open questions
 
-- Whether the L4 quota is granted.
-- Whether one L4 with 4 physical cores is faster than the M4. The test job tells.
 - The `latest` tag: the workflow tags every build `latest`, whichever branch it builds. Vertex
   jobs use commit tags and are not affected, but a RunPod pod started from `latest` would run
   whatever branch was built last.

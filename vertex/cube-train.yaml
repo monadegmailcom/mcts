@@ -21,6 +21,10 @@ workerPoolSpecs:
         - snapshot_every=25
         - buffer_every=10
       env:
+        # Vertex mounts the NVIDIA driver (libcuda) at /usr/local/nvidia; the image only lists the
+        # CUDA toolkit, because RunPod's container runtime puts the driver on the default path.
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/cuda/lib64:/usr/local/nvidia/lib64
         - name: MCTS_CHECKPOINT_DIR
           value: /gcs/rosi-487402-mcts/checkpoints
         - name: OMP_NUM_THREADS
