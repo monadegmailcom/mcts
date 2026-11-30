@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# Job runner: keeps one machine working through a queue of commands that you edit from outside,
+# and reports back through files next to it. On Vertex AI the folder is in the bucket
+# (/gcs/rosi-487402-mcts/runner, written with `gcloud storage cp`, see vertex/runner and
+# docs/vertex-ai.md), so one job, one machine and one GPU wait serve several runs; on RunPod it is
+# a local folder (e.g. /workspace/runner) edited over SSH.
+#
+# Usage: mcts-runner [<folder>]   (default: $MCTS_RUNNER_DIR)
+#
+# Files in <folder>:
+#   queue   written by you. One entry per line, `<id>: <command> <args...>`, run in order; an
+#           entry runs once (its id is then in `done`), so append new entries with new ids.
+#           <command> is a program of the image (train_rubiks, bench_rubiks, rubiks-sweep, ...)
+#           with plain words as arguments (no quoting), or `exit` to end the runner there.
+#           Other lines: `cancel <id>` stops that entry (SIGTERM, SIGKILL after 60 s; for a
+#           graceful end of a training run use its control file, `stop=1`) or skips it if it has
+#           not started; `idle <minutes>` (`0`: never) and `poll <seconds>` override the settings
+#           below; `#` starts a comment.
+#   status  written by the runner at every poll: what it is doing, what waits, what finished.
+#   done    written by the runner: one line per finished entry (id, exit code, minutes, end time).
+#   logs/<id>.log  the entry's output so far, copied at every poll (also printed to stdout).
+#
+# Environment: RUNNER_POLL (seconds between reads of the queue, default 60), RUNNER_IDLE_MINUTES
+# (the runner exits after this long without work, so an idle GPU stops costing; default 30).
+#
+# Started again on the same folder (e.g. a new Vertex job after a lost machine), it skips the
+# entries in `done` and starts the first unfinished one again; a train_rubiks run then resumes
+# from its weights and records. One runner per folder: it refuses to start while another host's
+# status is fresh.
+set -uo pipefail
+
+dir="${1:-${MCTS_RUNNER_DIR:?usage: mcts-runner <folder> (or set MCTS_RUNNER_DIR)}}"
+poll="${RUNNER_POLL:-60}"
+idle_minutes="${RUNNER_IDLE_MINUTES:-30}"
+queue="$dir/queue" status="$dir/status" done_file="$dir/done"
+host="$(hostname)"
+mkdir -p "$dir/logs"
+work="$(mktemp -d)"
+
+now() { date -u +%s; }
+stamp() { date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+# Replaces `path` with stdin through a temporary file, so readers never see half a file.
+write_whole() {
+    local tmp="$1.tmp.$$"
+    cat > "$tmp" && mv -f "$tmp" "$1"
+}
+
+# Another runner's status updated within three polls means it is still alive.
+if [[ -f $status ]]; then
+    other_host="$(sed -n 's/^host: //p' "$status")"
+    other_epoch="$(sed -n 's/^epoch: //p' "$status")"
+    other_state="$(sed -n 's/^state: //p' "$status")"
+    if [[ -n $other_host && $other_host != "$host" && $other_state != exited* && -n $other_epoch ]] \
+        && (( $(now) - other_epoch < 3 * poll )); then
+        echo "❌ $dir is in use by the runner on $other_host (status updated $(( $(now) - other_epoch )) s ago)" >&2
+        exit 1
+    fi
+fi
+
+done_text=""
+[[ -f $done_file ]] && done_text="$(cat "$done_file")"
+is_done() { awk -v id="$1" '$1 == id { found = 1 } END { exit !found }' <<< "$done_text"; }
+mark_done() { # id result minutes
+    done_text+="${done_text:+$'\n'}$1 $2 $3min $(stamp)"
+    printf '%s\n' "$done_text" | write_whole "$done_file"
+}
+
+# Reads the queue into ids/cmds (entries in order), cancels (ids) and the settings it overrides.
+declare -a ids=() cmds=()
+declare -A cancels=()
+read_queue() {
+    ids=() cmds=() cancels=()
+    [[ -f $queue ]] || return 0
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        line="${line%%#*}"
+        line="$(sed -E 's/^[[:space:]]+|[[:space:]]+$//g' <<< "$line")"
+        [[ -z $line ]] && continue
+        if [[ $line =~ ^([A-Za-z0-9_.-]+):[[:space:]]*(.+)$ ]]; then
+            ids+=("${BASH_REMATCH[1]}")
+            cmds+=("${BASH_REMATCH[2]}")
+        elif [[ $line =~ ^cancel[[:space:]]+([A-Za-z0-9_.-]+)$ ]]; then
+            cancels["${BASH_REMATCH[1]}"]=1
+        elif [[ $line =~ ^idle[[:space:]]+([0-9]+)$ ]]; then
+            idle_minutes="${BASH_REMATCH[1]}"
+        elif [[ $line =~ ^poll[[:space:]]+([0-9]+)$ ]] && (( BASH_REMATCH[1] > 0 )); then
+            poll="${BASH_REMATCH[1]}"
+        else
+            echo "⚠️  queue: ignoring '$line'" >&2
+        fi
+    done < "$queue"
+}
+
+# The first entry not done yet (index into ids), or -1.
+next_entry() {
+    local i
+    for i in "${!ids[@]}"; do
+        is_done "${ids[$i]}" || { echo "$i"; return; }
+    done
+    echo -1
+}
+
+started_at="$(stamp)"
+state="" current="" current_since=0 idle_since="$(now)"
+write_status() {
+    local waiting=() i
+    for i in "${!ids[@]}"; do
+        is_done "${ids[$i]}" || [[ ${ids[$i]} == "$current" ]] || waiting+=("${ids[$i]}")
+    done
+    {
+        echo "updated: $(stamp)"
+        echo "epoch: $(now)"
+        echo "host: $host"
+        echo "runner started: $started_at"
+        echo "state: $state"
+        if [[ -n $current ]]; then
+            echo "running for: $(( ($(now) - current_since) / 60 )) min"
+            echo "log: logs/$current.log"
+        fi
+        echo "waiting: ${waiting[*]:-none}"
+        echo "settings: poll ${poll} s, exit after ${idle_minutes} min idle (0 = never)"
+        echo "finished (newest last):"
+        tail -n 10 <<< "$done_text" | sed 's/^/  /'
+    } | write_whole "$status"
+}
+
+child=0
+on_signal() {
+    echo "runner: signal received, stopping"
+    (( child > 0 )) && kill -TERM "$child" 2>/dev/null
+    state="exited: signal"
+    write_status
+    exit 143
+}
+trap on_signal TERM INT
+
+# Waits up to `poll` seconds, waking early when the child ends (traps run during `wait`).
+nap() {
+    local until=$(( $(now) + poll ))
+    while (( $(now) < until )); do
+        (( child > 0 )) && ! kill -0 "$child" 2>/dev/null && return
+        sleep 2 &
+        wait $! 2>/dev/null
+    done
+}
+
+read_queue
+echo "runner on $host: queue $queue, poll ${poll} s, exit after ${idle_minutes} min idle"
+while true; do
+    read_queue
+    i="$(next_entry)"
+    if (( i < 0 )); then
+        current=""
+        state="idle since $(date -u -d "@$idle_since" +%H:%M:%SZ)"
+        if (( idle_minutes > 0 && $(now) - idle_since >= idle_minutes * 60 )); then
+            state="exited: idle for ${idle_minutes} min"
+            write_status
+            echo "runner: $state"
+            exit 0
+        fi
+        write_status
+        nap
+        continue
+    fi
+
+    id="${ids[$i]}" cmd="${cmds[$i]}"
+    if [[ -n ${cancels[$id]:-} ]]; then
+        echo "runner: $id cancelled before it started"
+        mark_done "$id" cancelled 0
+        continue
+    fi
+    read -ra words <<< "$cmd"
+    if [[ ${words[0]} == exit ]]; then
+        mark_done "$id" exit 0
+        state="exited: queue entry $id"
+        write_status
+        echo "runner: $state"
+        exit 0
+    fi
+    if ! command -v "${words[0]}" > /dev/null; then
+        echo "runner: $id: unknown command '${words[0]}'"
+        mark_done "$id" "unknown-command" 0
+        continue
+    fi
+
+    echo "=== runner: $id: $cmd"
+    log="$work/$id.log"
+    current="$id" current_since="$(now)" state="running $id: $cmd"
+    "${words[@]}" > >(tee "$log") 2>&1 &
+    child=$!
+    cancelled=0 term_at=0
+    write_status
+    while kill -0 "$child" 2>/dev/null; do
+        nap
+        cp "$log" "$work/upload" && write_whole "$dir/logs/$id.log" < "$work/upload"
+        read_queue
+        if [[ -n ${cancels[$id]:-} ]] && (( cancelled == 0 )); then
+            echo "runner: cancelling $id"
+            kill -TERM "$child" 2>/dev/null
+            cancelled=1 term_at="$(now)"
+        elif (( cancelled && $(now) - term_at > 60 )); then
+            kill -KILL "$child" 2>/dev/null
+        fi
+        write_status
+    done
+    wait "$child"
+    code=$?
+    child=0
+    sleep 1 # let tee finish the log
+    write_whole "$dir/logs/$id.log" < "$log"
+    minutes=$(( ($(now) - current_since) / 60 ))
+    if (( cancelled )); then result=cancelled; else result="exit=$code"; fi
+    echo "=== runner: $id ended ($result) after $minutes min"
+    mark_done "$id" "$result" "$minutes"
+    current="" idle_since="$(now)"
+done

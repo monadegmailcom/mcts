@@ -89,6 +89,15 @@ Optional environment variables:
   nvidia-smi                        # GPU load
   ```
 
+- **Runs one after the other:** the job runner from the Vertex jobs works on the pod too, with a
+  local folder instead of the bucket (see [docs/vertex-ai.md](docs/vertex-ai.md#the-job-runner-several-runs-on-one-machine)):
+
+  ```bash
+  tmux new -d -s runner 'mcts-runner /workspace/runner'   # RUNNER_IDLE_MINUTES=0 keeps it waiting
+  echo "run4: train_rubiks backend=tch save=rubiks_pod_run4 minutes=600" >> /workspace/runner/queue
+  cat /workspace/runner/status
+  ```
+
 - **Checkpoints to and from the Mac:**
 
   ```bash

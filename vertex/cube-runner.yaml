@@ -1,0 +1,33 @@
+# Vertex AI custom job: the job runner (docker/mcts-runner, see docs/vertex-ai.md). One machine
+# works through gs://rosi-487402-mcts/runner/queue, so several runs share one job and one wait for
+# a GPU: add entries with vertex/runner (e.g. `vertex/runner add run4 train_rubiks backend=tch
+# save=... minutes=600`), read gs://rosi-487402-mcts/runner/status and logs/<id>.log. The runner
+# ends the job after RUNNER_IDLE_MINUTES without work, or at an `exit` entry.
+# Replace IMAGE_TAG with the short commit hash of the image build. Fill the queue before
+# starting the job, or within RUNNER_IDLE_MINUTES after it starts.
+workerPoolSpecs:
+  - replicaCount: 1
+    machineSpec:
+      machineType: g2-standard-8
+      acceleratorType: NVIDIA_L4
+      acceleratorCount: 1
+    containerSpec:
+      imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
+      command: [mcts-runner]
+      args: [/gcs/rosi-487402-mcts/runner]
+      env:
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/cuda/lib64:/usr/local/nvidia/lib64
+        - name: MCTS_CHECKPOINT_DIR
+          value: /gcs/rosi-487402-mcts/checkpoints
+        - name: OMP_NUM_THREADS
+          value: "1"
+        # Seconds between reads of the queue, and how long the GPU may sit idle before the job
+        # ends (the queue's `poll` and `idle` lines override both).
+        - name: RUNNER_POLL
+          value: "60"
+        - name: RUNNER_IDLE_MINUTES
+          value: "30"
+scheduling:
+  # A cap for a runner that is never told to stop; the idle exit normally ends it much earlier.
+  timeout: 259200s

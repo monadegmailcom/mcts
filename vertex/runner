@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Talks to the job runner (docker/mcts-runner) of a Vertex AI job through its folder in the bucket.
+#
+#   vertex/runner status              what the runner is doing, what waits, what finished
+#   vertex/runner queue               the queue as it stands
+#   vertex/runner add <id> <command>  appends `<id>: <command>` (e.g. add run3 train_rubiks save=...)
+#   vertex/runner cancel <id>         stops that entry (or skips it if it has not started)
+#   vertex/runner idle <minutes>      the runner exits after this long without work (0: never)
+#   vertex/runner exit                ends the runner after the entries before it
+#   vertex/runner log <id> [lines]    the entry's output so far (last 40 lines by default)
+#
+# The runner reads the queue every RUNNER_POLL seconds (60 by default), so a change takes effect
+# within about a minute. RUNNER_URL overrides the folder (default gs://rosi-487402-mcts/runner).
+set -euo pipefail
+
+url="${RUNNER_URL:-gs://rosi-487402-mcts/runner}"
+
+append() {
+    local tmp
+    tmp="$(mktemp)"
+    gcloud storage cat "$url/queue" > "$tmp" 2>/dev/null || true
+    [[ -s $tmp && $(tail -c 1 "$tmp") != "" ]] && echo >> "$tmp"
+    echo "$1" >> "$tmp"
+    gcloud storage cp --quiet "$tmp" "$url/queue"
+    rm -f "$tmp"
+    echo "queue now:"
+    gcloud storage cat "$url/queue"
+}
+
+case "${1:-status}" in
+    status) gcloud storage cat "$url/status" ;;
+    queue) gcloud storage cat "$url/queue" ;;
+    add)
+        [[ $# -ge 3 ]] || { echo "usage: runner add <id> <command> [args...]" >&2; exit 2; }
+        [[ $2 =~ ^[A-Za-z0-9_.-]+$ ]] || { echo "id: letters, digits, _ . - only" >&2; exit 2; }
+        if gcloud storage cat "$url/queue" 2>/dev/null | grep -q "^[[:space:]]*$2:"; then
+            echo "id $2 is already in the queue; entries run once, so pick a new id" >&2
+            exit 2
+        fi
+        id="$2"
+        shift 2
+        append "$id: $*"
+        ;;
+    cancel) append "cancel ${2:?usage: runner cancel <id>}" ;;
+    idle) append "idle ${2:?usage: runner idle <minutes>}" ;;
+    exit) append "exit$(date -u +%H%M%S): exit" ;;
+    log) gcloud storage cat "$url/logs/${2:?usage: runner log <id> [lines]}.log" | tail -n "${3:-40}" ;;
+    *) sed -n '2,/^set /p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 2 ;;
+esac

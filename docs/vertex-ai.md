@@ -12,7 +12,7 @@ keeps goes to a bucket.
 | Machine | `g2-standard-8` (8 vCPUs, 32 GB) + 1 L4 |
 | Bucket | `gs://rosi-487402-mcts`, mounted in the job at `/gcs/rosi-487402-mcts` |
 | Image | `europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:<commit>` |
-| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml), [cube-bench](../vertex/cube-bench.yaml), [cube-train-beam](../vertex/cube-train-beam.yaml) |
+| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml), [cube-bench](../vertex/cube-bench.yaml), [cube-train-beam](../vertex/cube-train-beam.yaml), [cube-runner](../vertex/cube-runner.yaml) |
 
 The plan has three stages:
 
@@ -197,6 +197,42 @@ the policy): their label 0 says "can't be solved" about cubes the beam solves, a
 in the buffer run2 (γ 0.98, `fail_values=1`) got worse at beam search instead of better.
 All beam options and `fail_values` can be changed with the control file. The evaluation in the run is still MCTS
 at 400 simulations; to measure the beam itself, run `bench_rubiks` on a snapshot.
+
+## The job runner: several runs on one machine
+
+A Vertex job is one machine for one program: when the program ends, the machine goes, and the
+next run waits for a GPU again (on Nov 30, 2026 that took two tries and up to an hour). The job
+runner ([docker/mcts-runner](../docker/mcts-runner)) keeps the machine instead. It works through
+a queue in the bucket, one entry after the other, and reports back next to it. Inside a run, the
+control file (`<save>.control`) still steers training as before.
+
+| File in `gs://rosi-487402-mcts/runner/` | Written by | Holds |
+|---|---|---|
+| `queue` | you | entries `<id>: <command> <args...>` (run once each, in order), `cancel <id>`, `idle <minutes>`, `poll <seconds>` |
+| `status` | the runner, every poll | what runs and for how long, what waits, the last finished entries |
+| `done` | the runner | one line per finished entry: id, exit code (or `cancelled`), minutes, end time |
+| `logs/<id>.log` | the runner, every poll | the entry's output so far |
+
+- **Start** [vertex/cube-runner.yaml](../vertex/cube-runner.yaml) like any job. The queue may be
+  filled before or after; the runner reads it every `RUNNER_POLL` seconds (60).
+- **From the Pi or the Mac**, [vertex/runner](../vertex/runner) does the bucket work:
+
+  ```bash
+  vertex/runner add run4 train_rubiks backend=tch init=rubiks_vertex_run1.safetensors save=rubiks_vertex_run4 minutes=600
+  vertex/runner status
+  vertex/runner log run4
+  vertex/runner cancel run4      # hard stop; for a clean end of a training run write stop=1 to its control file
+  vertex/runner exit             # end the job after the entries before this one
+  ```
+
+- **Arguments** are plain words (no quotes), as on the command line of the job configs.
+- **Cost guard:** the runner ends the job after `RUNNER_IDLE_MINUTES` (30) with nothing to do, so
+  an empty queue doesn't keep a GPU paid. `idle 0` in the queue keeps it waiting.
+- **Restarts:** a new runner job on the same folder skips the entries in `done` and starts the
+  first unfinished one again (a training run then resumes from its files). A runner refuses to
+  start while another machine's status is fresh (updated within three polls).
+- **On RunPod** the same runner works on a local folder, see [RUNPOD.md](../RUNPOD.md); there SSH
+  is the direct way to steer, the runner only queues runs.
 
 ## Cost (unverified)
 
