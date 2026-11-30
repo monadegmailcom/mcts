@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Builds train_alphazero (the Browser Lab) and train_rubiks (headless cube training, e.g. as a
-# Vertex AI job, see docs/vertex-ai.md) and installs them in /usr/local/bin. A running lab keeps its
-# binary; `mcts-lab` restarts it with the new one. Builds the source in /src (updated with rsync,
-# see RUNPOD.md) or the checkout given as argument, e.g. `mcts-build /workspace/mcts-src`. Either
-# way the build goes to /src/target, so it reuses the image's compiled dependencies and CUDA kernels.
+# Builds train_alphazero (the Browser Lab), train_rubiks (headless cube training, e.g. as a
+# Vertex AI job, see docs/vertex-ai.md) and bench_rubiks (the cube solver benchmark), and installs
+# them in /usr/local/bin. A running lab keeps its binary; `mcts-lab` restarts it with the new one.
+# Builds the source in /src (updated with rsync, see RUNPOD.md) or the checkout given as argument,
+# e.g. `mcts-build /workspace/mcts-src`. Either way the build goes to /src/target, so it reuses the
+# image's compiled dependencies and CUDA kernels.
 set -euo pipefail
 
 cd "${1:-/src}"
 export CARGO_TARGET_DIR=/src/target
-cargo build --release --locked --features cuda,tch --example train_alphazero --example train_rubiks
-install "$CARGO_TARGET_DIR/release/examples/train_alphazero" "$CARGO_TARGET_DIR/release/examples/train_rubiks" /usr/local/bin/
-echo "Installed train_alphazero and train_rubiks; run mcts-lab to restart the lab with the new train_alphazero."
+cargo build --release --locked --features cuda,tch --example train_alphazero --example train_rubiks --example bench_rubiks
+install "$CARGO_TARGET_DIR/release/examples/train_alphazero" "$CARGO_TARGET_DIR/release/examples/train_rubiks" \
+    "$CARGO_TARGET_DIR/release/examples/bench_rubiks" /usr/local/bin/
+echo "Installed train_alphazero, train_rubiks and bench_rubiks; run mcts-lab to restart the lab with the new train_alphazero."

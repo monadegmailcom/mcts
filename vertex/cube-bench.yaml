@@ -1,0 +1,32 @@
+# Vertex AI custom job: the cube solver benchmark (bench_rubiks, see docs/vertex-ai.md). Solves 128
+# cubes at every scramble depth 1-16 with the final run1 network: MCTS at 100-6400 simulations per
+# move and beam search over the network's value at widths 1-2048. Results go to
+# gs://rosi-487402-mcts/checkpoints/<out>.jsonl after every step.
+# Replace IMAGE_TAG with the short commit hash of the image build.
+workerPoolSpecs:
+  - replicaCount: 1
+    machineSpec:
+      machineType: g2-standard-8
+      acceleratorType: NVIDIA_L4
+      acceleratorCount: 1
+    containerSpec:
+      imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
+      command: [bench_rubiks]
+      args:
+        - backend=tch
+        - model=rubiks_vertex_run1.safetensors
+        - out=rubiks_vertex_run1_bench
+        - depths=16
+        - cubes=128
+        # Cheap steps first, so a cancelled job keeps the most; the 6400-sim MCTS is the longest.
+        - plan=mcts:100,mcts:400,mcts:1600,beam:1,beam:16,beam:256,beam:2048,mcts:6400
+      env:
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/cuda/lib64:/usr/local/nvidia/lib64
+        - name: MCTS_CHECKPOINT_DIR
+          value: /gcs/rosi-487402-mcts/checkpoints
+        - name: OMP_NUM_THREADS
+          value: "1"
+scheduling:
+  # Estimated 1-1.5 h plus the image pull; the cap ends a job that hangs.
+  timeout: 14400s

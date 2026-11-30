@@ -723,20 +723,23 @@ impl RoundStats {
     /// `Σₙ p₁⋯pₙ` for the solve rates `pₖ` at depth `k`, the expected number of rounds solved in a
     /// row. Its standard error comes from the delta method.
     pub fn benchmark(games: &[Vec<Episode<1>>], depths: usize) -> Self {
-        let mut stats = Self {
-            games: games.len() / depths.max(1),
-            reached: vec![0; depths],
-            solved: vec![0; depths],
-            solve_moves: vec![0; depths],
-            ..Self::default()
-        };
+        let (mut reached, mut solved_, mut solve_moves) = (vec![0; depths], vec![0; depths], vec![0; depths]);
         for (i, cube) in games.iter().enumerate().filter_map(|(i, game)| game.first().map(|cube| (i % depths, cube))) {
-            stats.reached[i] += 1;
+            reached[i] += 1;
             if solved(cube) {
-                stats.solved[i] += 1;
-                stats.solve_moves[i] += cube.moves;
+                solved_[i] += 1;
+                solve_moves[i] += cube.moves;
             }
         }
+        Self::from_counts(games.len() / depths.max(1), reached, solved_, solve_moves)
+    }
+
+    /// Benchmark statistics (score as in [`Self::benchmark`]) from per-depth counts, depth 1
+    /// first: cubes tried, cubes solved and the total moves of those solves. For solvers other
+    /// than the self-play search, e.g. `examples/bench_rubiks.rs`.
+    pub fn from_counts(games: usize, reached: Vec<usize>, solved: Vec<usize>, solve_moves: Vec<usize>) -> Self {
+        let depths = reached.len();
+        let mut stats = Self { games, reached, solved, solve_moves, ..Self::default() };
         let p = stats.solve_rates();
         // ∂score/∂pⱼ = p₁⋯pⱼ₋₁ × (1 + pⱼ₊₁ + pⱼ₊₁pⱼ₊₂ + …), from the tail backwards.
         let mut tail = vec![1.0; depths];

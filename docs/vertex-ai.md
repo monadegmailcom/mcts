@@ -12,7 +12,7 @@ keeps goes to a bucket.
 | Machine | `g2-standard-8` (8 vCPUs, 32 GB) + 1 L4 |
 | Bucket | `gs://rosi-487402-mcts`, mounted in the job at `/gcs/rosi-487402-mcts` |
 | Image | `europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:<commit>` |
-| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml) |
+| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml), [cube-bench](../vertex/cube-bench.yaml) |
 
 The plan has three stages:
 
@@ -155,6 +155,25 @@ checkpoint replace it.
 The lab's sweep (`experiments/engine_sweep.py`) needs the lab's HTTP API, which a Vertex job
 doesn't expose, and Python, which the image doesn't have. `train_during_self_play` exists only in
 the lab, so the cube sweep doesn't cover it.
+
+## The solver benchmark
+
+[vertex/cube-bench.yaml](../vertex/cube-bench.yaml) runs `bench_rubiks`
+([examples/bench_rubiks.rs](../examples/bench_rubiks.rs)) on a trained network: it solves the same
+number of cubes at every scramble depth with more search than training uses, to tell whether the
+search or the network limits the solver.
+
+- `mcts:<sims>` steps: the evaluation benchmark (MCTS, one move at a time) at that many
+  simulations per move.
+- `beam:<width>` steps: beam search over the network's value
+  ([src/games/rubiks_beam.rs](../src/games/rubiks_beam.rs)): it keeps the `width` best cubes per
+  move and can leave a wrong path, which the move-by-move MCTS can't.
+- Every step scores like the evaluation (`Σₙ p₁⋯pₙ`) within the same move budgets, and appends
+  its record to `gs://rosi-487402-mcts/checkpoints/<out>.jsonl` (per depth: cubes, solves, moves;
+  beam steps also count network evaluations).
+- **Reading it:** if the solve rates at depths 11–13 rise clearly with more simulations or a wider
+  beam, the search is the limit and a stronger solver pays off without new training. If they stay
+  flat, the network is the limit and training needs a better signal.
 
 ## Cost (unverified)
 
