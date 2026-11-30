@@ -192,7 +192,10 @@ self-play round gets. The run uses `γ = 0.98`, so long solutions keep a clear v
 
 Each iteration record has a `beam` field (per depth: cubes searched, solved, moves; positions,
 network evaluations, seconds), and the log prints a `beam w<width> depths …` line per iteration.
-All beam options can be changed with the control file. The evaluation in the run is still MCTS
+`fail_values=0` keeps failed MCTS rounds out of the value training (their positions still train
+the policy): their label 0 says "can't be solved" about cubes the beam solves, and with both labels
+in the buffer run2 (γ 0.98, `fail_values=1`) got worse at beam search instead of better.
+All beam options and `fail_values` can be changed with the control file. The evaluation in the run is still MCTS
 at 400 simulations; to measure the beam itself, run `bench_rubiks` on a snapshot.
 
 ## Cost (unverified)

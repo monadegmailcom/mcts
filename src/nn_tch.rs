@@ -523,7 +523,10 @@ impl TchTrainer {
     fn losses(net: &TchNet, x: &Tensor, pi: &Tensor, z: &Tensor, b: usize) -> [Tensor; 3] {
         let (logits, v) = net.forward(x);
         let policy_loss = -(pi * logits.log_softmax(1, Kind::Float)).sum(Kind::Float) / b as f64;
-        let value_loss = (&v - z).square().mean(Kind::Float);
+        // Over the known targets: a NaN target means "no value label" (see the candle trainer).
+        let known = z.isnan().logical_not();
+        let filled = z.where_self(&known, &v.detach());
+        let value_loss = (&v - filled).square().sum(Kind::Float) / known.sum(Kind::Float).clamp_min(1.0);
         [&policy_loss + &value_loss, policy_loss, value_loss]
     }
 

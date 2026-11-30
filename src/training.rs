@@ -371,8 +371,13 @@ impl<const G: usize, const P: usize, const N: usize> CandleTrainer<G, P, N> {
         // Policy cross-entropy loss: `- (1 / B) * sum(pi * log_softmax(logits))`
         let log_probs = log_softmax(&pred_logits, 1)?;
         let policy_loss = (target_policies * &log_probs)?.sum_all()?.affine(-1.0 / (b as f64), 0.0)?;
-        // Value MSE loss: `mean((v_pred - v_target)^2)`
-        let value_loss = (&pred_values - target_values)?.sqr()?.mean_all()?;
+        // Value MSE loss over the known targets: a NaN target means "no value label" (e.g. a
+        // failed cube round, see `examples/train_rubiks.rs`); the prediction stands in for it, so
+        // it adds neither loss nor gradient. Without NaN targets this is `mean((v_pred - v_target)^2)`.
+        let known = target_values.eq(target_values)?;
+        let filled = known.where_cond(target_values, &pred_values.detach())?;
+        let count = known.to_dtype(DType::F32)?.sum_all()?.maximum(1f32)?;
+        let value_loss = (&pred_values - filled)?.sqr()?.sum_all()?.div(&count)?;
         Ok(((&policy_loss + &value_loss)?, policy_loss, value_loss))
     }
 
@@ -979,6 +984,37 @@ mod tests {
         let policies = (0..b * 81).map(|i| if i % 81 == (i / 81 * 7) % 81 { 1.0 } else { 0.0 }).collect();
         let values = (0..b * 2).map(|i| if (i / 2) % 3 == 0 { 0.8 } else { -0.4 } * if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
         (states, policies, values)
+    }
+
+    /// A NaN value target means "no value label": the value loss averages over the known targets
+    /// only, and training on such a batch stays finite.
+    #[test]
+    fn nan_value_targets_are_left_out_of_the_value_loss() {
+        const G: usize = crate::games::ultimate_ttt::INPUT_SIZE;
+        let (st, pol, mut val) = uttt_batch(6);
+        for row in [0, 2, 4] {
+            val[row * 2..row * 2 + 2].fill(f32::NAN);
+        }
+        let pick = |data: &[f32], width: usize| -> Vec<f32> { [1, 3, 5].iter().flat_map(|&r| data[r * width..(r + 1) * width].to_vec()).collect() };
+        let (st_known, pol_known, val_known) = (pick(&st, G), pick(&pol, 81), pick(&val, 2));
+        for dev in cpu_devices() {
+            let mut trainer = AlphaZeroTrainer::<G, 81, 2>::new(crate::games::ultimate_ttt::net_block(), 1e-3, 1e-4, dev).unwrap();
+            let value_loss = |t: &AlphaZeroTrainer<G, 81, 2>, s: &[f32], p: &[f32], v: &[f32], b: usize| -> f32 {
+                match &t.imp {
+                    TrainerImpl::Candle(c) => c.eval_losses(s, p, v, b).unwrap()[0].2,
+                    #[cfg(feature = "tch")]
+                    TrainerImpl::Tch(c) => c.eval_losses(s, p, v, b).unwrap()[0].2,
+                }
+            };
+            let masked = value_loss(&trainer, &st, &pol, &val, 6);
+            let known = value_loss(&trainer, &st_known, &pol_known, &val_known, 3);
+            assert!(masked.is_finite() && (masked - known).abs() < 1e-5, "{dev:?}: masked {masked} vs known rows {known}");
+            for _ in 0..3 {
+                let m = trainer.train_step_flat(&st, &pol, &val, 6).unwrap();
+                assert!(m.total_loss.is_finite() && m.value_loss.is_finite(), "{dev:?}: {m:?}");
+            }
+            assert!(value_loss(&trainer, &st_known, &pol_known, &val_known, 3).is_finite(), "{dev:?}: weights stay finite");
+        }
     }
 
     /// Regression test: every parameter must receive a gradient (candle's fused LayerNorm has no

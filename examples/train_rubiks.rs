@@ -35,7 +35,8 @@
 //!   `budget_max` (`2`, `10`, `100`); `first_round=0`: self-play starts there (`0`: automatic,
 //!   from the last evaluation)
 //! - self-play: `games=512`, `sims=200`, `discount=0.9`, `alpha=0.5`, `eps=0.25`, `threads=0`,
-//!   `in_flight=0` (`0` = auto)
+//!   `in_flight=0` (`0` = auto), `fail_values=1` (`0`: the positions of failed rounds train the
+//!   policy only, without their value label 0, see [`forget_failed_values`])
 //! - training: `steps=500`, `batch=512`, `lr=0.001`, `wd=0.0001`, `buffer=500000`
 //! - evaluation: `eval_games=32` (cubes per depth), `eval_sims=400`
 //! - beam search ([`mcts::games::rubiks_beam`]), after self-play: `beam_secs=0` (time per
@@ -59,7 +60,9 @@ use mcts::alphazero::{AlphaZeroGame, SelfPlayPool};
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamTask, beam_solve_many, solution_positions};
-use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
+use mcts::games::rubiks_cube::{
+    INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings, forget_failed_values,
+};
 use mcts::hyperparams::AlphaZeroHyperparams;
 use mcts::inference::InferenceService;
 use mcts::training::{AlphaZeroTrainer, ReplayBuffer};
@@ -115,6 +118,8 @@ struct Settings {
     snapshot_every: usize,
     buffer_every: usize,
     stop: bool,
+    /// Whether failed rounds' positions keep their value label 0 (see `fail_values`).
+    fail_values: bool,
     beam: BeamSettings,
 }
 
@@ -294,6 +299,7 @@ impl Settings {
             snapshot_every: args.get("snapshot_every", 0)?,
             buffer_every: args.get("buffer_every", 0)?,
             stop: args.get::<u8>("stop", 0)? != 0,
+            fail_values: args.get::<u8>("fail_values", 1)? != 0,
             beam: BeamSettings::parse(args)?,
         })
     }
@@ -313,7 +319,11 @@ impl Settings {
             hp.eval_games,
             hp.eval_simulations(),
             self.minutes
-        ) + &format!(" · {}", self.beam.describe())
+        ) + &format!(
+            "{} · {}",
+            if self.fail_values { "" } else { " · failed rounds without value labels" },
+            self.beam.describe()
+        )
     }
 }
 
@@ -514,7 +524,10 @@ fn run() -> Result<(), String> {
         let t = Instant::now();
         service.reset_stats();
         let sp_settings = s.game.resolved(last_eval.as_ref());
-        let sp = sp_settings.self_play(&service, &s.hp, 1000 + iter as u64 * 131, &mut pool);
+        let mut sp = sp_settings.self_play(&service, &s.hp, 1000 + iter as u64 * 131, &mut pool);
+        if !s.fail_values {
+            forget_failed_values(&mut sp);
+        }
         let self_play_secs = t.elapsed().as_secs_f64();
         let batch_mean = service.batch_size_stats().mean();
         buffer.add_games(&sp);

@@ -875,6 +875,29 @@ fn solved(round: &Episode<1>) -> bool {
     round.payoffs[0] > 0.0
 }
 
+/// Removes the value targets of the positions of failed rounds in `result` (round games of
+/// [`RubiksSettings::self_play`]): they become NaN, which the trainers' value loss leaves out, so
+/// these positions only train the policy. Returns how many positions it changed.
+///
+/// A failed round labels its cubes `0`, "can't be solved", although they only lay beyond what the
+/// search could solve; solutions from a stronger search (e.g. [`crate::games::rubiks_beam`]) label
+/// the same kind of cube with a clearly positive value, and the two labels would fight.
+pub fn forget_failed_values(result: &mut SelfPlayResult<INPUT_SIZE, POLICY_SIZE, 1>) -> usize {
+    let (mut start, mut changed) = (0, 0);
+    for round in result.episodes.iter().flatten() {
+        let end = start + round.moves;
+        if !solved(round) {
+            for position in &mut result.positions[start..end] {
+                position.value = [f32::NAN];
+            }
+            changed += round.moves;
+        }
+        start = end;
+    }
+    debug_assert_eq!(start, result.positions.len(), "positions do not match the rounds' moves");
+    changed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -947,6 +970,30 @@ mod tests {
         assert_eq!(auto.resolved(Some(&stats)).rounds.first_round, 7);
         let fixed = RubiksSettings { rounds: RoundGame { first_round: 4, ..RoundGame::default() }, ..auto };
         assert_eq!(fixed.resolved(Some(&stats)), fixed);
+    }
+
+    #[test]
+    fn failed_rounds_lose_their_value_targets_and_keep_their_policies() {
+        let rules = RoundGame { max_rounds: 6, ..RoundGame::default() };
+        let config = SelfPlayConfig::new(24, 4, 3).with_workers(1).with_opening_moves(0).with_discount(0.9);
+        let service = crate::inference::InferenceService::new(
+            crate::inference::FnBatchEvaluator(|_s: &[[f32; INPUT_SIZE]], p: &mut [[f32; POLICY_SIZE]], v: &mut [[f32; 1]]| {
+                p.iter_mut().for_each(|p| p.fill(1.0 / POLICY_SIZE as f32));
+                v.iter_mut().for_each(|v| v[0] = 0.0);
+            }),
+            64,
+            1,
+        );
+        let mut result = crate::alphazero::run_chained_self_play(&service, &config, &|played: &[Episode<1>], rng: &mut SmallRng| {
+            rules.next_round(played, rng)
+        });
+        let failed: usize = result.episodes.iter().flatten().filter(|r| !solved(r)).map(|r| r.moves).sum();
+        assert!(failed > 0 && failed < result.positions.len(), "needs solved and failed rounds");
+        let policies: Vec<_> = result.positions.iter().map(|p| p.policy).collect();
+        assert_eq!(forget_failed_values(&mut result), failed);
+        assert_eq!(result.positions.iter().filter(|p| p.value[0].is_nan()).count(), failed);
+        assert!(result.positions.iter().filter(|p| !p.value[0].is_nan()).all(|p| p.value[0] > 0.0), "solved rounds keep γ^k");
+        assert!(result.positions.iter().map(|p| p.policy).eq(policies));
     }
 
     #[test]
