@@ -16,8 +16,9 @@
 //!   in order; `mcts:<sims>` or `beam:<width>`
 //! - `depths=16`, `cubes=128` (per depth), `seed=1`
 //! - compute: `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512` (MCTS), `beam_batch=8192`
-//!   (positions per network call), `beam_children=262144` (new positions per beam step: cubes are
-//!   searched in groups of about `beam_children / (11 × width)`)
+//!   (positions per network call), `beam_children=262144` (new positions per beam step over all threads:
+//!   each thread searches groups of about `beam_children / (11 × width × threads)` cubes),
+//!   `threads=<cores>` (beam search threads; they share the network)
 //!
 //! Run: `cargo run --release --features metal,tch --example bench_rubiks -- model=rubiks_vertex_run1.safetensors`
 
@@ -30,7 +31,7 @@ use serde::Serialize;
 use mcts::alphazero::AlphaZeroGame;
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
-use mcts::games::rubiks_beam::{BeamTask, beam_solve};
+use mcts::games::rubiks_beam::{BeamTask, beam_solve_many};
 use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
 use mcts::training::AlphaZeroTrainer;
 
@@ -109,6 +110,7 @@ fn run() -> Result<(), String> {
     let infer_batch: usize = args.get("infer_batch", 512)?;
     let beam_batch: usize = args.get("beam_batch", 8192)?;
     let beam_children: usize = args.get("beam_children", 1 << 18)?;
+    let threads: usize = args.get("threads", std::thread::available_parallelism().map_or(4, |n| n.get()))?;
     let default_backend = if Backend::Tch.is_available() { "tch" } else { "candle" };
     let backend = Backend::parse(&args.get("backend", default_backend.to_string())?)
         .filter(|b| b.is_available())
@@ -156,26 +158,11 @@ fn run() -> Result<(), String> {
                 (settings.evaluate(&service, &hp, seed * 1_000_003 + i as u64), None)
             }
             Step::Beam(width) => {
-                let group = (beam_children / (11 * width)).max(1);
-                let (mut solves, mut evaluations) = (Vec::with_capacity(tasks.len()), 0u64);
-                let mut reported = Instant::now();
-                for chunk in tasks.chunks(group) {
-                    let only: Vec<BeamTask> = chunk.iter().map(|(_, task)| *task).collect();
-                    let (moves, evals) = beam_solve(service.evaluator(), &only, width, beam_batch);
-                    solves.extend(moves);
-                    evaluations += evals;
-                    if reported.elapsed().as_secs() >= 60 {
-                        println!(
-                            "   {}/{} cubes (depth {}) · {:.0} s · {:.0}k evaluations/s",
-                            solves.len(),
-                            tasks.len(),
-                            chunk.last().map_or(0, |c| c.0),
-                            t.elapsed().as_secs_f64(),
-                            evaluations as f64 / t.elapsed().as_secs_f64() / 1000.0
-                        );
-                        reported = Instant::now();
-                    }
-                }
+                // About `beam_children` new cubes per step over all threads, so memory stays bounded.
+                let group = (beam_children / (11 * width * threads)).max(1);
+                let only: Vec<BeamTask> = tasks.iter().map(|(_, task)| *task).collect();
+                let (found, evaluations) = beam_solve_many(service.evaluator(), &only, width, beam_batch, group, threads, None);
+                let solves: Vec<Option<usize>> = found.into_iter().map(|(_, s)| s.map(|m| m.len())).collect();
                 let (mut reached, mut solved, mut solve_moves) = (vec![0; depths], vec![0; depths], vec![0; depths]);
                 for ((d, _), moves) in tasks.iter().zip(&solves) {
                     reached[d - 1] += 1;

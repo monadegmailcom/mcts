@@ -1,0 +1,49 @@
+# Vertex AI custom job: cube training with beam search solutions as training data (expert
+# iteration, see examples/train_rubiks.rs and docs/vertex-ai.md). Continues from the final run1
+# network. Every iteration: MCTS self-play, then 40 s of beam search on cubes just past what the
+# last evaluation solves; the beam's solutions go into the replay buffer as positions.
+# Replace IMAGE_TAG with the short commit hash of the image build.
+# Started again with the same save, the run continues where it stopped. Steer it between
+# iterations with gs://rosi-487402-mcts/checkpoints/rubiks_vertex_run2.control (e.g. lr=0.0001,
+# beam_secs=60, beam_width=1024, stop=1).
+workerPoolSpecs:
+  - replicaCount: 1
+    machineSpec:
+      machineType: g2-standard-8
+      acceleratorType: NVIDIA_L4
+      acceleratorCount: 1
+    containerSpec:
+      imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
+      command: [train_rubiks]
+      args:
+        - backend=tch
+        - init=rubiks_vertex_run1.safetensors
+        - save=rubiks_vertex_run2
+        - in_flight=2048
+        # Long solutions keep a clear value: 20 moves to go is worth 0.67 (0.12 at γ 0.9).
+        - discount=0.98
+        - lr=0.0003
+        # Half of run1's MCTS games, so the beam's positions are a larger share of the new data.
+        - games=256
+        # Beam search: 40 s per iteration at width 512 over 8 depths from the first depth the
+        # last evaluation solved less than 95% of; each solution position goes in twice.
+        - beam_secs=40
+        - beam_width=512
+        - beam_span=8
+        - beam_copies=2
+        # The run's total training time (self-play, beam and SGD); evaluations come on top.
+        - minutes=720
+        - eval_every=25
+        - eval_games=16
+        - snapshot_every=50
+        - buffer_every=50
+      env:
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/cuda/lib64:/usr/local/nvidia/lib64
+        - name: MCTS_CHECKPOINT_DIR
+          value: /gcs/rosi-487402-mcts/checkpoints
+        - name: OMP_NUM_THREADS
+          value: "1"
+scheduling:
+  # 12 h of training plus evaluations (about 15%) plus the image pull, with room to spare.
+  timeout: 86400s

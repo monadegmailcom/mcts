@@ -17,6 +17,10 @@
 //!   the next iteration on, e.g. `lr=0.0003 eval_every=10` or `stop=1`. Read before every
 //!   iteration; `#` starts a comment.
 //!
+//! The beam search solves cubes beyond what the MCTS of self-play solves, with the same network,
+//! and its solutions become training positions (policy: the solution's move; value: `γ^moves to
+//! go`): expert iteration, so the network learns from the cubes its own search fails.
+//!
 //! Started again with the same `save`, a run continues where it stopped: its weights, iteration
 //! count, training time and replay buffer (`init` is then ignored). `minutes` is the run's total.
 //!
@@ -34,6 +38,11 @@
 //!   `in_flight=0` (`0` = auto)
 //! - training: `steps=500`, `batch=512`, `lr=0.001`, `wd=0.0001`, `buffer=500000`
 //! - evaluation: `eval_games=32` (cubes per depth), `eval_sims=400`
+//! - beam search ([`mcts::games::rubiks_beam`]), after self-play: `beam_secs=0` (time per
+//!   iteration, `0` = off), `beam_width=512`, `beam_min=0` (shallowest scramble; `0`: automatic,
+//!   the first depth the last evaluation solved less than 95% of), `beam_span=8` (depths
+//!   `beam_min..beam_min + beam_span`, at most `rounds`), `beam_copies=1` (times each of its
+//!   positions goes into the buffer), `beam_threads=0` (`0` = all cores), `beam_batch=8192`
 //! - compute (command line only): `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512`,
 //!   `infer_workers=1`
 //!
@@ -47,10 +56,12 @@ use rand::prelude::{SeedableRng, SmallRng};
 use serde::{Deserialize, Serialize};
 
 use mcts::alphazero::{AlphaZeroGame, SelfPlayPool};
-use mcts::backend::{Backend, NnDevice};
+use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
+use mcts::games::rubiks_beam::{BeamTask, beam_solve_many, solution_positions};
 use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
 use mcts::hyperparams::AlphaZeroHyperparams;
+use mcts::inference::InferenceService;
 use mcts::training::{AlphaZeroTrainer, ReplayBuffer};
 
 /// `key=value` options: the control file's first, then the command line's (the first one wins).
@@ -104,6 +115,146 @@ struct Settings {
     snapshot_every: usize,
     buffer_every: usize,
     stop: bool,
+    beam: BeamSettings,
+}
+
+/// The beam search phase of an iteration (see the module docs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BeamSettings {
+    secs: f64,
+    width: usize,
+    min_depth: usize,
+    span: usize,
+    copies: usize,
+    threads: usize,
+    batch: usize,
+}
+
+impl BeamSettings {
+    fn parse(args: &Args) -> Result<Self, String> {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let threads: usize = args.get("beam_threads", 0)?;
+        Ok(Self {
+            secs: args.get("beam_secs", 0.0)?,
+            width: args.get::<usize>("beam_width", 512)?.max(1),
+            min_depth: args.get("beam_min", 0)?,
+            span: args.get::<usize>("beam_span", 8)?.max(1),
+            copies: args.get("beam_copies", 1)?,
+            threads: if threads == 0 { cores } else { threads },
+            batch: args.get::<usize>("beam_batch", 8192)?.max(1),
+        })
+    }
+
+    /// The scramble depths searched, from the last evaluation when `min_depth` is automatic.
+    fn depths(&self, rounds: &RoundGame, last_eval: Option<&RoundStats>) -> std::ops::RangeInclusive<usize> {
+        let max_rounds = rounds.max_rounds as usize;
+        let first = if self.min_depth > 0 { self.min_depth } else { last_eval.map_or(1, RoundStats::frontier) };
+        let first = first.clamp(1, max_rounds);
+        first..=(first + self.span - 1).min(max_rounds)
+    }
+
+    fn describe(&self) -> String {
+        if self.secs <= 0.0 {
+            return "beam off".into();
+        }
+        let from = if self.min_depth == 0 { "auto".to_string() } else { self.min_depth.to_string() };
+        format!(
+            "beam {} s × width {} from depth {from} over {} depths, {} cop{} · {} threads",
+            self.secs,
+            self.width,
+            self.span,
+            self.copies,
+            if self.copies == 1 { "y" } else { "ies" },
+            self.threads
+        )
+    }
+}
+
+/// How the beam search phase of an iteration went. Per depth from `first_depth` on: cubes
+/// searched, solved, and the total moves of the solutions.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct BeamRecord {
+    secs: f64,
+    width: usize,
+    first_depth: usize,
+    reached: Vec<usize>,
+    solved: Vec<usize>,
+    solve_moves: Vec<usize>,
+    /// Training positions from the solutions (before `beam_copies`).
+    positions: usize,
+    evaluations: u64,
+}
+
+impl BeamRecord {
+    fn line(&self) -> String {
+        let (cubes, solved): (usize, usize) = (self.reached.iter().sum(), self.solved.iter().sum());
+        let per_depth: Vec<String> = self
+            .reached
+            .iter()
+            .zip(&self.solved)
+            .map(|(&r, &s)| if r == 0 { "-".into() } else { format!("{:.0}", 100.0 * s as f64 / r as f64) })
+            .collect();
+        format!(
+            "beam w{} depths {}–{}: {solved}/{cubes} solved (% per depth {}) · {} positions · {:.0} s · {:.0}k evals/s",
+            self.width,
+            self.first_depth,
+            self.first_depth + self.reached.len().saturating_sub(1),
+            per_depth.join(" "),
+            self.positions,
+            self.secs,
+            self.evaluations as f64 / self.secs.max(1e-6) / 1000.0
+        )
+    }
+}
+
+/// The beam search phase: solves cubes at `beam.depths` until `beam.secs` are up and adds the
+/// positions of the solutions to `buffer`.
+fn beam_phase(
+    s: &Settings,
+    service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
+    last_eval: Option<&RoundStats>,
+    seed: u64,
+    buffer: &mut ReplayBuffer<INPUT_SIZE, POLICY_SIZE, 1>,
+) -> BeamRecord {
+    let t = Instant::now();
+    let (beam, rounds) = (s.beam, s.game.rounds);
+    let depths: Vec<usize> = beam.depths(&rounds, last_eval).collect();
+    // Far more cubes than the time allows, depths taken in turn, so every prefix is balanced.
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let tasks: Vec<(usize, BeamTask)> = (0..4096)
+        .map(|i| depths[i % depths.len()])
+        .map(|d| (d, BeamTask { stickers: rounds.round(d, &mut rng).state().stickers, budget: rounds.move_budget(d) as usize }))
+        .collect();
+    let only: Vec<BeamTask> = tasks.iter().map(|(_, task)| *task).collect();
+    // Enough cubes per group for full network batches.
+    let group = beam.batch.div_ceil(11 * beam.width).max(1);
+    let deadline = t + std::time::Duration::from_secs_f64(beam.secs);
+    let (found, evaluations) = beam_solve_many(service.evaluator(), &only, beam.width, beam.batch, group, beam.threads, Some(deadline));
+    let mut record = BeamRecord {
+        width: beam.width,
+        first_depth: depths[0],
+        reached: vec![0; depths.len()],
+        solved: vec![0; depths.len()],
+        solve_moves: vec![0; depths.len()],
+        evaluations,
+        ..BeamRecord::default()
+    };
+    for (i, solution) in found {
+        let (d, task) = tasks[i];
+        let k = d - depths[0];
+        record.reached[k] += 1;
+        if let Some(moves) = solution {
+            record.solved[k] += 1;
+            record.solve_moves[k] += moves.len();
+            let positions = solution_positions(task.stickers, &moves, s.game.discount);
+            record.positions += positions.len();
+            for _ in 0..beam.copies {
+                buffer.extend(&positions);
+            }
+        }
+    }
+    record.secs = t.elapsed().as_secs_f64();
+    record
 }
 
 impl Settings {
@@ -143,6 +294,7 @@ impl Settings {
             snapshot_every: args.get("snapshot_every", 0)?,
             buffer_every: args.get("buffer_every", 0)?,
             stop: args.get::<u8>("stop", 0)? != 0,
+            beam: BeamSettings::parse(args)?,
         })
     }
 
@@ -161,7 +313,7 @@ impl Settings {
             hp.eval_games,
             hp.eval_simulations(),
             self.minutes
-        )
+        ) + &format!(" · {}", self.beam.describe())
     }
 }
 
@@ -190,6 +342,9 @@ struct IterationRecord {
     /// The evaluation after this iteration, if there was one.
     #[serde(default)]
     eval: Option<RoundStats>,
+    /// The beam search phase, if there was one (its time counts in `train_secs`).
+    #[serde(default)]
+    beam: Option<BeamRecord>,
 }
 
 /// The files of run `save` in the checkpoint folder.
@@ -363,8 +518,11 @@ fn run() -> Result<(), String> {
         let self_play_secs = t.elapsed().as_secs_f64();
         let batch_mean = service.batch_size_stats().mean();
         buffer.add_games(&sp);
+        let beam = (s.beam.secs > 0.0).then(|| beam_phase(&s, &service, last_eval.as_ref(), 500_000 + iter as u64 * 7919, &mut buffer));
+        let beam_secs = beam.as_ref().map_or(0.0, |b| b.secs);
+        let t_sgd = Instant::now();
         let m = trainer.train_epoch(&buffer, &service, s.hp.batch_size, s.hp.train_steps, &mut rng).map_err(err)?;
-        let sgd_secs = t.elapsed().as_secs_f64() - self_play_secs;
+        let sgd_secs = t_sgd.elapsed().as_secs_f64();
         trainer.save_checkpoint(files.weights()).map_err(err)?;
         if s.snapshot_every > 0 && iter.is_multiple_of(s.snapshot_every) {
             trainer.save_checkpoint(files.snapshot(iter)).map_err(err)?;
@@ -374,7 +532,7 @@ fn run() -> Result<(), String> {
         let prev = records.last();
         let record = IterationRecord {
             iteration: iter,
-            train_secs: train_secs + self_play_secs + sgd_secs,
+            train_secs: train_secs + self_play_secs + beam_secs + sgd_secs,
             wall_secs: wall_before + wall_start.elapsed().as_secs_f64(),
             games: prev.map_or(0, |r| r.games) + sp.total_games,
             positions: prev.map_or(0, |r| r.positions) + sp.positions.len(),
@@ -387,6 +545,7 @@ fn run() -> Result<(), String> {
             value_loss: m.value_loss,
             buffer: buffer.len(),
             eval: None,
+            beam,
             self_play,
         };
         println!(
@@ -404,6 +563,9 @@ fn run() -> Result<(), String> {
             m.value_loss,
             record.buffer
         );
+        if let Some(b) = &record.beam {
+            println!("          {}", b.line());
+        }
         records.push(record);
         if s.eval_every > 0 && iter.is_multiple_of(s.eval_every) {
             let stats = evaluate(&s, iter);

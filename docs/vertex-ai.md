@@ -12,7 +12,7 @@ keeps goes to a bucket.
 | Machine | `g2-standard-8` (8 vCPUs, 32 GB) + 1 L4 |
 | Bucket | `gs://rosi-487402-mcts`, mounted in the job at `/gcs/rosi-487402-mcts` |
 | Image | `europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:<commit>` |
-| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml), [cube-bench](../vertex/cube-bench.yaml) |
+| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml), [cube-bench](../vertex/cube-bench.yaml), [cube-train-beam](../vertex/cube-train-beam.yaml) |
 
 The plan has three stages:
 
@@ -174,6 +174,26 @@ search or the network limits the solver.
 - **Reading it:** if the solve rates at depths 11–13 rise clearly with more simulations or a wider
   beam, the search is the limit and a stronger solver pays off without new training. If they stay
   flat, the network is the limit and training needs a better signal.
+
+## Training with beam search
+
+The solver benchmark showed that the run1 network guides a beam search much further than its own
+MCTS: at width 2048 the beam solved about 80% of the cubes at every depth from 15 to 26 (MCTS at
+25,600 simulations per move: 20–40%), with solutions of 30–40 moves. Self-play MCTS only learns
+from what it solves itself, so cubes past its edge only ever get the label 0.
+
+[vertex/cube-train-beam.yaml](../vertex/cube-train-beam.yaml) therefore adds a beam search phase
+to every iteration of `train_rubiks` (`beam_secs`, `beam_width`, `beam_min`, `beam_span`,
+`beam_copies`, `beam_threads`; see the options in
+[examples/train_rubiks.rs](../examples/train_rubiks.rs)). The beam solves cubes from the first
+depth the last evaluation solved less than 95% of, and every solution becomes training positions:
+the policy target is the solution's move, the value target `γ^(moves to go)`, the label a solved
+self-play round gets. The run uses `γ = 0.98`, so long solutions keep a clear value.
+
+Each iteration record has a `beam` field (per depth: cubes searched, solved, moves; positions,
+network evaluations, seconds), and the log prints a `beam w<width> depths …` line per iteration.
+All beam options can be changed with the control file. The evaluation in the run is still MCTS
+at 400 simulations; to measure the beam itself, run `bench_rubiks` on a snapshot.
 
 ## Cost (unverified)
 

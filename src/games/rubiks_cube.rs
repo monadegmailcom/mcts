@@ -768,9 +768,13 @@ impl RoundStats {
     /// come up on the way to solving deeper ones), while the imperfect rounds below the frontier
     /// stay in.
     pub fn auto_first_round(&self) -> usize {
+        self.frontier().saturating_sub(3).max(1)
+    }
+
+    /// The first round solved in fewer than 95% of the games (one past the last round if none).
+    pub fn frontier(&self) -> usize {
         let rates = self.solve_rates();
-        let frontier = rates.iter().position(|&p| p < 0.95).unwrap_or(rates.len()) + 1;
-        frontier.saturating_sub(3).max(1)
+        rates.iter().position(|&p| p < 0.95).unwrap_or(rates.len()) + 1
     }
 
     /// One line per round played: games that reached it, solve rate and average moves of the solves.
