@@ -9,6 +9,11 @@ ARG CUDA_VERSION=12.8.1
 ARG UBUNTU=ubuntu24.04
 FROM nvidia/cuda:${CUDA_VERSION}-devel-${UBUNTU}
 
+# Ubuntu packages come from Azure's mirror: archive.ubuntu.com and security.ubuntu.com were
+# unreachable for hours on Nov 30, 2026 and failed the build (the mirror carries -security too).
+ARG UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu
+RUN sed -i -E "s#https?://(archive|security)\.ubuntu\.com/ubuntu/?#${UBUNTU_MIRROR}/#g" \
+        /etc/apt/sources.list.d/ubuntu.sources
 # SSH host keys are generated when the container starts, not baked into the image.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends build-essential ca-certificates curl git htop \
