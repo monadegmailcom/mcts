@@ -59,7 +59,7 @@ use serde::{Deserialize, Serialize};
 use mcts::alphazero::{AlphaZeroGame, SelfPlayPool};
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
-use mcts::games::rubiks_beam::{BeamTask, beam_solve_many, solution_positions};
+use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many, solution_positions};
 use mcts::games::rubiks_cube::{
     INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings, forget_failed_values,
 };
@@ -234,7 +234,7 @@ fn beam_phase(
     // Enough cubes per group for full network batches.
     let group = beam.batch.div_ceil(11 * beam.width).max(1);
     let deadline = t + std::time::Duration::from_secs_f64(beam.secs);
-    let (found, evaluations) = beam_solve_many(service.evaluator(), &only, beam.width, beam.batch, group, beam.threads, Some(deadline));
+    let (found, evaluations) = beam_solve_many(service.evaluator(), &only, BeamSearch { width: beam.width, ranking: BeamRanking::Value, max_batch: beam.batch }, group, beam.threads, Some(deadline));
     let mut record = BeamRecord {
         width: beam.width,
         first_depth: depths[0],

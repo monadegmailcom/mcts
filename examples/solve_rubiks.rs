@@ -5,7 +5,8 @@
 //!
 //! Options (`key=value`):
 //! - `model=` (required): the network, a file in the checkpoint folder
-//! - `plan=beam:2048,mcts:1600`: the solvers, in order; `beam:<width>` or `mcts:<sims per move>`
+//! - `plan=beam:2048,mcts:1600`: the solvers, in order; `beam:<width>[:<ranking>]` (`value`, the
+//!   default, `policy`, `top<k>` or `mix<weight>`, see `BeamRanking`) or `mcts:<sims per move>`
 //! - `cubes=100`, `scramble=100`, `budget=100`, `seed=1`
 //! - compute: `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512`, `beam_batch=8192`,
 //!   `threads=<cores>`
@@ -18,7 +19,7 @@ use mcts::alphazero::{AlphaZeroGame, SelfPlayConfig, run_self_play_with_initiali
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::game::PlayerIndex;
-use mcts::games::rubiks_beam::{BeamTask, beam_solve_many};
+use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
 use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RubiksCube, RubiksGame, RubiksSettings, RubiksState};
 use mcts::training::AlphaZeroTrainer;
 
@@ -73,18 +74,21 @@ fn run() -> Result<(), String> {
 
     for step in plan.split(',') {
         let t = std::time::Instant::now();
-        // Solution length per cube, `None` if unsolved within the budget.
-        let lengths: Vec<Option<usize>> = match step.split_once(':') {
-            Some(("beam", width)) => {
+        // Solution length per cube (`None` if unsolved within the budget) and network evaluations
+        // (beam search only).
+        let (lengths, evaluations): (Vec<Option<usize>>, Option<u64>) = match step.split_once(':') {
+            Some(("beam", rest)) => {
+                let (width, ranking) = rest.split_once(':').unwrap_or((rest, "value"));
                 let width: usize = width.parse().map_err(|_| format!("bad step {step}"))?;
+                let ranking: BeamRanking = ranking.parse()?;
                 let tasks: Vec<BeamTask> = starts.iter().map(|s| BeamTask { stickers: s.stickers, budget: budget as usize }).collect();
                 let group = ((1 << 18) / (11 * width * threads)).max(1);
-                let (found, _) = beam_solve_many(service.evaluator(), &tasks, width, beam_batch, group, threads, None);
+                let (found, evaluations) = beam_solve_many(service.evaluator(), &tasks, BeamSearch { width, ranking, max_batch: beam_batch }, group, threads, None);
                 let mut lengths = vec![None; cubes];
                 for (i, solution) in found {
                     lengths[i] = solution.map(|m| m.len());
                 }
-                lengths
+                (lengths, Some(evaluations))
             }
             Some(("mcts", sims)) => {
                 let sims: usize = sims.parse().map_err(|_| format!("bad step {step}"))?;
@@ -97,21 +101,22 @@ fn run() -> Result<(), String> {
                     .with_dirichlet(0.3, 0.0)
                     .with_discount(RubiksSettings::default().discount);
                 let games = run_self_play_with_initializer(&service, &config, |i, _| RubiksGame::new(PlayerIndex::P0, starts[i]));
-                games.episodes.iter().map(|g| g.first().filter(|e| e.payoffs[0] > 0.0).map(|e| e.moves)).collect()
+                (games.episodes.iter().map(|g| g.first().filter(|e| e.payoffs[0] > 0.0).map(|e| e.moves)).collect(), None)
             }
-            _ => return Err(format!("plan step '{step}' is not beam:<width> or mcts:<sims>")),
+            _ => return Err(format!("plan step '{step}' is not beam:<width>[:<ranking>] or mcts:<sims>")),
         };
-        report(step, &lengths, t.elapsed().as_secs_f64());
+        report(step, &lengths, evaluations, t.elapsed().as_secs_f64());
     }
     Ok(())
 }
 
-/// Prints the solved share, the mean and median length, a histogram in bins of 2 moves, and the
+/// Prints the solved share, the network evaluations, the mean and median length, a histogram in bins of 2 moves, and the
 /// lengths as one JSON line.
-fn report(step: &str, lengths: &[Option<usize>], secs: f64) {
+fn report(step: &str, lengths: &[Option<usize>], evaluations: Option<u64>, secs: f64) {
     let mut solved: Vec<usize> = lengths.iter().flatten().copied().collect();
     solved.sort_unstable();
-    println!("\n=== {step}: solved {}/{} in {secs:.0} s", solved.len(), lengths.len());
+    let evaluated = evaluations.map_or(String::new(), |e| format!(" · {:.0}M evaluations", e as f64 / 1e6));
+    println!("\n=== {step}: solved {}/{} in {secs:.0} s{evaluated}", solved.len(), lengths.len());
     if let (Some(&min), Some(&max)) = (solved.first(), solved.last()) {
         let mean = solved.iter().sum::<usize>() as f64 / solved.len() as f64;
         println!("moves: min {min} · median {} · mean {mean:.1} · max {max}", solved[solved.len() / 2]);
@@ -120,5 +125,5 @@ fn report(step: &str, lengths: &[Option<usize>], secs: f64) {
             println!("{:>3}–{:<3} {:>3} {}", lo, lo + 1, n, "█".repeat(n));
         }
     }
-    println!("json {}", serde_json::json!({ "step": step, "secs": secs, "lengths": lengths }));
+    println!("json {}", serde_json::json!({ "step": step, "secs": secs, "evaluations": evaluations, "lengths": lengths }));
 }

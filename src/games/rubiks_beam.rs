@@ -13,6 +13,7 @@
 //! training positions (expert iteration): the network then learns from cubes its own search fails.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,12 +61,89 @@ impl Hasher for StickerHasher {
 
 type StickerSet = HashSet<[u8; NUM_STICKERS], BuildHasherDefault<StickerHasher>>;
 
+/// How beam search ranks the new cubes of a step, to keep the best `width` of them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BeamRanking {
+    /// By the network's value, like DeepCubeA ranks by its learned cost-to-go. The policy is not
+    /// used.
+    Value,
+    /// By the probability of the path to the cube under the network's policy, `Σ ln p(move)`, like
+    /// a language model's beam search. The new cubes are ranked before they are evaluated, so only
+    /// the kept ones are: about 11 times fewer evaluations per step than [`Self::Value`] at the
+    /// same width.
+    Policy,
+    /// By value, expanding only each cube's `k` most likely moves under the policy: `k`/11 of the
+    /// evaluations of [`Self::Value`] at the same width.
+    Top(usize),
+    /// By `ln value + weight × Σ ln p(move)`: the value, with paths the policy finds unlikely
+    /// pushed down.
+    Mix(f32),
+}
+
+impl BeamRanking {
+    fn uses_policy(self) -> bool {
+        self != Self::Value
+    }
+}
+
+impl std::str::FromStr for BeamRanking {
+    type Err = String;
+
+    /// `value`, `policy`, `top<k>` (e.g. `top4`) or `mix<weight>` (e.g. `mix0.5`).
+    fn from_str(s: &str) -> Result<Self, String> {
+        let bad = || format!("beam ranking '{s}' is not value, policy, top<k> or mix<weight>");
+        match s {
+            "value" => Ok(Self::Value),
+            "policy" => Ok(Self::Policy),
+            _ => {
+                if let Some(k) = s.strip_prefix("top") {
+                    k.parse().ok().filter(|k| (1..NUM_MOVES as usize).contains(k)).map(Self::Top).ok_or_else(bad)
+                } else if let Some(w) = s.strip_prefix("mix") {
+                    w.parse().ok().filter(|w: &f32| w.is_finite() && *w >= 0.0).map(Self::Mix).ok_or_else(bad)
+                } else {
+                    Err(bad())
+                }
+            }
+        }
+    }
+}
+
+impl fmt::Display for BeamRanking {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Value => write!(f, "value"),
+            Self::Policy => write!(f, "policy"),
+            Self::Top(k) => write!(f, "top{k}"),
+            Self::Mix(w) => write!(f, "mix{w}"),
+        }
+    }
+}
+
+/// How a beam search runs: `width` cubes per step, ranked by `ranking`, the network seeing
+/// batches of up to `max_batch` cubes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BeamSearch {
+    pub width: usize,
+    pub ranking: BeamRanking,
+    pub max_batch: usize,
+}
+
+/// A cube of a beam: its stickers, the move that led to it, the log-probability of the path to
+/// it, and the log-probabilities of its next moves (all 0 when the ranking doesn't use the
+/// policy).
+#[derive(Clone, Copy)]
+struct Node {
+    stickers: [u8; NUM_STICKERS],
+    last: RubiksMove,
+    log_p: f32,
+    priors: [f32; POLICY_SIZE],
+}
+
 /// One cube's search: its beam, the path back to the start of every cube of every step so far,
 /// the cubes it has seen, and how it ended.
 struct Beam {
-    /// The current step's cubes and the moves that led to them; `frontier[i]` is node `i` of the
-    /// last level of `levels`.
-    frontier: Vec<([u8; NUM_STICKERS], RubiksMove)>,
+    /// The current step's cubes; `frontier[i]` is node `i` of the last level of `levels`.
+    frontier: Vec<Node>,
     /// Per step, per kept cube: its parent's index in the step before, and the move from there.
     levels: Vec<Vec<(u32, RubiksMove)>>,
     seen: StickerSet,
@@ -88,27 +166,85 @@ impl Beam {
     }
 }
 
-/// Solves `tasks` by beam search with `width` cubes per step, ranked by `evaluator`'s value.
-/// Returns per task the solution found (`None`: none within the budget), and the number of
-/// network evaluations.
+/// A new cube of a step: its beam, stickers, the move from its parent, the parent's index in the
+/// beam's frontier, and the log-probability of its path.
+struct Child {
+    beam: usize,
+    stickers: [u8; NUM_STICKERS],
+    mv: RubiksMove,
+    parent: u32,
+    log_p: f32,
+}
+
+/// The network, evaluating cubes in batches of up to `max_batch` and counting the evaluations.
+struct Net<'a, E> {
+    evaluator: &'a E,
+    max_batch: usize,
+    evaluations: u64,
+    inputs: Vec<[f32; INPUT_SIZE]>,
+    policies: Vec<[f32; POLICY_SIZE]>,
+    outputs: Vec<[f32; 1]>,
+}
+
+impl<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1>> Net<'_, E> {
+    /// The value and the log-probabilities of the next moves of each cube (stickers and the move
+    /// that led to it), appended to `values` and `priors`.
+    fn evaluate(
+        &mut self,
+        cubes: impl ExactSizeIterator<Item = ([u8; NUM_STICKERS], RubiksMove)>,
+        values: &mut Vec<f32>,
+        priors: &mut Vec<[f32; POLICY_SIZE]>,
+    ) {
+        let cubes: Vec<_> = cubes.collect();
+        for chunk in cubes.chunks(self.max_batch) {
+            let n = chunk.len();
+            self.inputs.resize(n, [0.0; INPUT_SIZE]);
+            self.policies.resize(n, [0.0; POLICY_SIZE]);
+            self.outputs.resize(n, [0.0; 1]);
+            for (input, &(stickers, last_move)) in self.inputs.iter_mut().zip(chunk) {
+                encode_one_hot(&RubiksState { stickers, remaining_steps: 1, last_move }, input);
+            }
+            self.evaluator.evaluate_batch(0, &self.inputs[..n], &mut self.policies[..n], &mut self.outputs[..n]);
+            values.extend(self.outputs[..n].iter().map(|v| v[0]));
+            priors.extend(self.policies[..n].iter().map(log_softmax));
+            self.evaluations += n as u64;
+        }
+    }
+}
+
+fn log_softmax(logits: &[f32; POLICY_SIZE]) -> [f32; POLICY_SIZE] {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_sum = logits.iter().map(|&l| (l - max).exp()).sum::<f32>().ln() + max;
+    logits.map(|l| l - log_sum)
+}
+
+/// Solves `tasks` by beam search as `search` says. Returns per task the solution found (`None`:
+/// none within the budget), and the number of network evaluations.
 ///
-/// Every step expands each live beam by all moves except undoing the last one. A beam ends with a
-/// solve as soon as one of its new cubes is solved; cubes its search has seen before are dropped
-/// (so it never walks in circles); the rest are evaluated in batches of up to `max_batch`, and
-/// the `width` with the highest value form the next beam. A beam also ends when its budget is
-/// used up or nothing new is left.
-pub fn beam_solve<E>(evaluator: &E, tasks: &[BeamTask], width: usize, max_batch: usize) -> (Vec<Option<Solution>>, u64)
+/// Every step expands each live beam by all moves except undoing the last one ([`BeamRanking::Top`]:
+/// its most likely ones). A beam ends with a solve as soon as one of its new cubes is solved;
+/// cubes its search has seen before are dropped (so it never walks in circles); of the rest, the
+/// `width` ranked highest form the next beam. A beam also ends when its budget is used up or
+/// nothing new is left.
+pub fn beam_solve<E>(evaluator: &E, tasks: &[BeamTask], search: BeamSearch) -> (Vec<Option<Solution>>, u64)
 where
     E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1>,
 {
+    let BeamSearch { width, ranking, max_batch } = search;
     let width = width.max(1);
-    let max_batch = max_batch.max(1);
+    let mut net = Net { evaluator, max_batch: max_batch.max(1), evaluations: 0, inputs: Vec::new(), policies: Vec::new(), outputs: Vec::new() };
+    let (mut values, mut priors) = (Vec::new(), Vec::new());
+    if ranking.uses_policy() {
+        net.evaluate(tasks.iter().map(|t| (t.stickers, NO_MOVE)), &mut values, &mut priors);
+    }
     let mut beams: Vec<Beam> = tasks
         .iter()
-        .map(|t| {
+        .enumerate()
+        .map(|(i, t)| {
             let solved = t.stickers == SOLVED_STICKERS;
+            let priors = priors.get(i).copied().unwrap_or([0.0; POLICY_SIZE]);
             Beam {
-                frontier: vec![(t.stickers, NO_MOVE)],
+                frontier: vec![Node { stickers: t.stickers, last: NO_MOVE, log_p: 0.0, priors }],
                 levels: vec![vec![(u32::MAX, NO_MOVE)]],
                 seen: StickerSet::from_iter([t.stickers]),
                 budget: t.budget,
@@ -118,14 +254,9 @@ where
         })
         .collect();
 
-    let mut evaluations = 0u64;
-    // (beam, cube, move, parent index in the beam's frontier)
-    let mut children: Vec<(usize, [u8; NUM_STICKERS], RubiksMove, u32)> = Vec::new();
-    let mut values: Vec<f32> = Vec::new();
-    let mut inputs: Vec<[f32; INPUT_SIZE]> = Vec::new();
-    let mut policies: Vec<[f32; POLICY_SIZE]> = Vec::new();
-    let mut outputs: Vec<[f32; 1]> = Vec::new();
-
+    let mut children: Vec<Child> = Vec::new();
+    let mut scores: Vec<f32> = Vec::new();
+    let mut moves: Vec<RubiksMove> = Vec::with_capacity(NUM_MOVES as usize);
     for step in 1.. {
         // Expand every live beam; children are grouped by beam, in beam order.
         children.clear();
@@ -137,55 +268,78 @@ where
                 beam.alive = false;
                 continue;
             }
-            'expand: for (parent, &(stickers, last)) in beam.frontier.iter().enumerate() {
-                for mv in 0..NUM_MOVES {
-                    if last != NO_MOVE && mv == inverse_move(last) {
-                        continue;
-                    }
-                    let child = apply_move_stickers(&stickers, mv);
-                    if child == SOLVED_STICKERS {
+            'expand: for (parent, node) in beam.frontier.iter().enumerate() {
+                moves.clear();
+                moves.extend((0..NUM_MOVES).filter(|&mv| node.last == NO_MOVE || mv != inverse_move(node.last)));
+                if let BeamRanking::Top(k) = ranking {
+                    moves.sort_unstable_by(|&x, &y| node.priors[y as usize].total_cmp(&node.priors[x as usize]));
+                    moves.truncate(k);
+                }
+                for &mv in &moves {
+                    let stickers = apply_move_stickers(&node.stickers, mv);
+                    if stickers == SOLVED_STICKERS {
                         beam.solved = Some(beam.path(parent, mv));
                         beam.alive = false;
                         break 'expand;
                     }
-                    if beam.seen.insert(child) {
-                        children.push((b, child, mv, parent as u32));
+                    if beam.seen.insert(stickers) {
+                        let log_p = node.log_p + node.priors[mv as usize];
+                        children.push(Child { beam: b, stickers, mv, parent: parent as u32, log_p });
                     }
                 }
             }
         }
-        children.retain(|&(b, ..)| beams[b].alive);
+        children.retain(|c| beams[c.beam].alive);
 
-        // Evaluate the new cubes.
+        // Rank the new cubes; the policy ranks them before any evaluation, the others after it.
         values.clear();
-        for chunk in children.chunks(max_batch) {
-            inputs.resize(chunk.len(), [0.0; INPUT_SIZE]);
-            policies.resize(chunk.len(), [0.0; POLICY_SIZE]);
-            outputs.resize(chunk.len(), [0.0; 1]);
-            for (input, &(_, stickers, mv, _)) in inputs.iter_mut().zip(chunk) {
-                encode_one_hot(&RubiksState { stickers, remaining_steps: 1, last_move: mv }, input);
-            }
-            evaluator.evaluate_batch(0, &inputs[..chunk.len()], &mut policies[..chunk.len()], &mut outputs[..chunk.len()]);
-            values.extend(outputs[..chunk.len()].iter().map(|v| v[0]));
-            evaluations += chunk.len() as u64;
+        priors.clear();
+        if ranking == BeamRanking::Policy {
+            scores.clear();
+            scores.extend(children.iter().map(|c| c.log_p));
+        } else {
+            net.evaluate(children.iter().map(|c| (c.stickers, c.mv)), &mut values, &mut priors);
+            scores.clear();
+            scores.extend(children.iter().zip(&values).map(|(c, &v)| match ranking {
+                BeamRanking::Mix(weight) => v.max(1e-6).ln() + weight * c.log_p,
+                _ => v,
+            }));
         }
 
         // Each beam keeps its `width` best children; a live beam without any has nothing new left.
+        let mut kept: Vec<usize> = Vec::new();
         let mut got_children = vec![false; beams.len()];
         let mut start = 0;
         while start < children.len() {
-            let b = children[start].0;
+            let b = children[start].beam;
             got_children[b] = true;
-            let end = start + children[start..].iter().take_while(|c| c.0 == b).count();
+            let end = start + children[start..].iter().take_while(|c| c.beam == b).count();
             let mut order: Vec<usize> = (start..end).collect();
             if order.len() > width {
-                order.select_nth_unstable_by(width - 1, |&x, &y| values[y].total_cmp(&values[x]));
+                order.select_nth_unstable_by(width - 1, |&x, &y| scores[y].total_cmp(&scores[x]));
                 order.truncate(width);
             }
-            let beam = &mut beams[b];
-            beam.frontier = order.iter().map(|&i| (children[i].1, children[i].2)).collect();
-            beam.levels.push(order.iter().map(|&i| (children[i].3, children[i].2)).collect());
+            kept.extend(order);
             start = end;
+        }
+        // The policy ranking evaluates only the cubes it keeps: their policies rank the next step.
+        let kept_priors: Vec<[f32; POLICY_SIZE]> = if ranking == BeamRanking::Policy {
+            net.evaluate(kept.iter().map(|&i| (children[i].stickers, children[i].mv)), &mut values, &mut priors);
+            std::mem::take(&mut priors)
+        } else if ranking.uses_policy() {
+            kept.iter().map(|&i| priors[i]).collect()
+        } else {
+            vec![[0.0; POLICY_SIZE]; kept.len()]
+        };
+        for beam in beams.iter_mut().filter(|b| b.alive) {
+            beam.frontier.clear();
+            beam.levels.push(Vec::new());
+        }
+        for (&i, &node_priors) in kept.iter().zip(&kept_priors) {
+            let c = &children[i];
+            let beam = &mut beams[c.beam];
+            beam.frontier.push(Node { stickers: c.stickers, last: c.mv, log_p: c.log_p, priors: node_priors });
+            beam.levels.last_mut().expect("a level per step").push((c.parent, c.mv));
         }
         for (beam, &got) in beams.iter_mut().zip(&got_children) {
             beam.alive &= got;
@@ -194,7 +348,7 @@ where
             break;
         }
     }
-    (beams.into_iter().map(|b| b.solved).collect(), evaluations)
+    (beams.into_iter().map(|b| b.solved).collect(), net.evaluations)
 }
 
 /// [`beam_solve`] on `threads` threads, each solving groups of `group` tasks in lockstep. With a
@@ -207,8 +361,7 @@ where
 pub fn beam_solve_many<E>(
     evaluator: &E,
     tasks: &[BeamTask],
-    width: usize,
-    max_batch: usize,
+    search: BeamSearch,
     group: usize,
     threads: usize,
     deadline: Option<Instant>,
@@ -231,7 +384,7 @@ where
                         break;
                     }
                     let end = (start + group).min(tasks.len());
-                    let (solutions, evaluations) = beam_solve(evaluator, &tasks[start..end], width, max_batch);
+                    let (solutions, evaluations) = beam_solve(evaluator, &tasks[start..end], search);
                     let mut r = results.lock().expect("beam results poisoned");
                     r.0.extend(solutions.into_iter().enumerate().map(|(i, s)| (start + i, s)));
                     r.1 += evaluations;
@@ -273,6 +426,10 @@ mod tests {
     use crate::inference::FnBatchEvaluator;
     use rand::prelude::{SeedableRng, SmallRng};
 
+    fn by_value(width: usize, max_batch: usize) -> BeamSearch {
+        BeamSearch { width, ranking: BeamRanking::Value, max_batch }
+    }
+
     /// A value that counts stickers on their solved face: enough to guide short scrambles.
     fn sticker_value() -> impl BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> {
         let mut solved = [0.0f32; INPUT_SIZE];
@@ -280,6 +437,26 @@ mod tests {
         FnBatchEvaluator(move |states: &[[f32; INPUT_SIZE]], _p: &mut [[f32; POLICY_SIZE]], v: &mut [[f32; 1]]| {
             for (s, out) in states.iter().zip(v.iter_mut()) {
                 out[0] = s.iter().zip(&solved).map(|(a, b)| a * b).sum::<f32>() / 54.0;
+            }
+        })
+    }
+
+    /// Stickers on their solved face, as a share of all 54.
+    fn solved_share(stickers: &[u8; NUM_STICKERS]) -> f32 {
+        stickers.iter().zip(&SOLVED_STICKERS).filter(|(a, b)| a == b).count() as f32 / 54.0
+    }
+
+    /// [`sticker_value`] with a policy that looks one move ahead: each move's logit is the solved
+    /// share after it, sharpened.
+    fn lookahead() -> impl BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> {
+        FnBatchEvaluator(|states: &[[f32; INPUT_SIZE]], p: &mut [[f32; POLICY_SIZE]], v: &mut [[f32; 1]]| {
+            for ((s, policy), out) in states.iter().zip(p.iter_mut()).zip(v.iter_mut()) {
+                let stickers: [u8; NUM_STICKERS] =
+                    std::array::from_fn(|i| s[i * 6..i * 6 + 6].iter().position(|&x| x == 1.0).expect("one-hot") as u8);
+                out[0] = solved_share(&stickers);
+                for mv in 0..NUM_MOVES {
+                    policy[mv as usize] = 20.0 * solved_share(&apply_move_stickers(&stickers, mv));
+                }
             }
         })
     }
@@ -294,7 +471,7 @@ mod tests {
         let tasks: Vec<BeamTask> = (1..=4)
             .map(|d| BeamTask { stickers: RubiksState::scrambled(d, 0, &mut rng).stickers, budget: 2 * d as usize + 2 })
             .collect();
-        let (solved, evaluations) = beam_solve(&sticker_value(), &tasks, 4096, 1000);
+        let (solved, evaluations) = beam_solve(&sticker_value(), &tasks, by_value(4096, 1000));
         assert!(evaluations > 0);
         for (task, moves) in tasks.iter().zip(&solved) {
             let moves = moves.as_ref().expect("a wide beam solves a short scramble");
@@ -303,14 +480,42 @@ mod tests {
         }
         // Without any budget nothing is solved, and an already solved cube needs no moves.
         let none = [BeamTask { stickers: tasks[3].stickers, budget: 0 }, BeamTask { stickers: SOLVED_STICKERS, budget: 5 }];
-        assert_eq!(beam_solve(&sticker_value(), &none, 8, 8).0, vec![None, Some(Vec::new())]);
+        assert_eq!(beam_solve(&sticker_value(), &none, by_value(8, 8)).0, vec![None, Some(Vec::new())]);
+    }
+
+    #[test]
+    fn every_ranking_returns_valid_solutions_and_the_policy_needs_fewer_evaluations() {
+        let mut rng = SmallRng::seed_from_u64(7);
+        let tasks: Vec<BeamTask> =
+            (0..8).map(|i| BeamTask { stickers: RubiksState::scrambled(2 + i % 3, 0, &mut rng).stickers, budget: 10 }).collect();
+        let mut evaluations = Vec::new();
+        for ranking in [BeamRanking::Value, BeamRanking::Policy, BeamRanking::Top(4), BeamRanking::Mix(0.5)] {
+            let (solved, n) = beam_solve(&lookahead(), &tasks, BeamSearch { width: 64, ranking, max_batch: 1000 });
+            for (task, moves) in tasks.iter().zip(&solved) {
+                let moves = moves.as_ref().unwrap_or_else(|| panic!("{ranking} solves a short scramble"));
+                assert_eq!(replay(task.stickers, moves), SOLVED_STICKERS, "{ranking}: the path solves the cube");
+            }
+            evaluations.push(n);
+        }
+        // The policy ranking evaluates only the cubes it keeps, `top4` 4 of 11 moves per cube.
+        assert!(evaluations[1] < evaluations[0] / 2 && evaluations[2] < evaluations[0] / 2, "{evaluations:?}");
+    }
+
+    #[test]
+    fn rankings_parse_and_print() {
+        for s in ["value", "policy", "top4", "mix0.5"] {
+            assert_eq!(s.parse::<BeamRanking>().map(|r| r.to_string()), Ok(s.to_string()));
+        }
+        for s in ["", "top0", "top12", "mix-1", "values"] {
+            assert!(s.parse::<BeamRanking>().is_err(), "{s}");
+        }
     }
 
     #[test]
     fn one_move_scrambles_are_solved_in_one_move_with_a_beam_of_one() {
         let tasks: Vec<BeamTask> =
             (0..NUM_MOVES).map(|mv| BeamTask { stickers: apply_move_stickers(&SOLVED_STICKERS, mv), budget: 3 }).collect();
-        let (solved, _) = beam_solve(&sticker_value(), &tasks, 1, 7);
+        let (solved, _) = beam_solve(&sticker_value(), &tasks, by_value(1, 7));
         for (mv, moves) in (0..NUM_MOVES).zip(&solved) {
             assert_eq!(moves.as_deref(), Some(&[inverse_move(mv)][..]));
         }
@@ -321,11 +526,11 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(5);
         let tasks: Vec<BeamTask> =
             (0..12).map(|i| BeamTask { stickers: RubiksState::scrambled(1 + i % 4, 0, &mut rng).stickers, budget: 12 }).collect();
-        let (alone, _) = beam_solve(&sticker_value(), &tasks, 256, 500);
-        let (many, _) = beam_solve_many(&sticker_value(), &tasks, 256, 500, 5, 3, None);
+        let (alone, _) = beam_solve(&sticker_value(), &tasks, by_value(256, 500));
+        let (many, _) = beam_solve_many(&sticker_value(), &tasks, by_value(256, 500), 5, 3, None);
         assert_eq!(many.iter().map(|(i, _)| *i).collect::<Vec<_>>(), (0..12).collect::<Vec<_>>());
         assert_eq!(many.into_iter().map(|(_, s)| s).collect::<Vec<_>>(), alone);
-        let (none, evaluations) = beam_solve_many(&sticker_value(), &tasks, 256, 500, 5, 3, Some(Instant::now()));
+        let (none, evaluations) = beam_solve_many(&sticker_value(), &tasks, by_value(256, 500), 5, 3, Some(Instant::now()));
         assert!(none.is_empty() && evaluations == 0);
     }
 

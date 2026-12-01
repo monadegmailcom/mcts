@@ -13,7 +13,8 @@
 //! - `model=` (required): the network, a file in the checkpoint folder
 //! - `out=<model>_bench`: name of the results file
 //! - `plan=mcts:100,mcts:400,mcts:1600,beam:1,beam:16,beam:256,beam:2048,mcts:6400`: the steps,
-//!   in order; `mcts:<sims>` or `beam:<width>`
+//!   in order; `mcts:<sims>` or `beam:<width>[:<ranking>]`, ranked by `value` (the default),
+//!   `policy`, `top<k>` or `mix<weight>` (see [`mcts::games::rubiks_beam::BeamRanking`])
 //! - `depths=16`, `cubes=128` (per depth), `seed=1`
 //! - compute: `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512` (MCTS), `beam_batch=8192`
 //!   (positions per network call), `beam_children=262144` (new positions per beam step over all threads:
@@ -31,7 +32,7 @@ use serde::Serialize;
 use mcts::alphazero::AlphaZeroGame;
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
-use mcts::games::rubiks_beam::{BeamTask, beam_solve_many};
+use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
 use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
 use mcts::training::AlphaZeroTrainer;
 
@@ -53,17 +54,18 @@ impl Args {
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Mcts(usize),
-    Beam(usize),
+    Beam(usize, BeamRanking),
 }
 
 impl Step {
     fn parse(word: &str) -> Result<Self, String> {
-        let bad = || format!("plan step '{word}' is not mcts:<sims> or beam:<width>");
-        let (kind, n) = word.split_once(':').ok_or_else(bad)?;
+        let bad = || format!("plan step '{word}' is not mcts:<sims> or beam:<width>[:<ranking>]");
+        let mut parts = word.split(':');
+        let (kind, n, ranking) = (parts.next(), parts.next().ok_or_else(bad)?, parts.next());
         let n: usize = n.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?;
-        match kind {
-            "mcts" => Ok(Self::Mcts(n)),
-            "beam" => Ok(Self::Beam(n)),
+        match (kind, ranking, parts.next()) {
+            (Some("mcts"), None, None) => Ok(Self::Mcts(n)),
+            (Some("beam"), ranking, None) => Ok(Self::Beam(n, ranking.map_or(Ok(BeamRanking::Value), str::parse)?)),
             _ => Err(bad()),
         }
     }
@@ -71,7 +73,8 @@ impl Step {
     fn name(self) -> String {
         match self {
             Self::Mcts(sims) => format!("mcts:{sims}"),
-            Self::Beam(width) => format!("beam:{width}"),
+            Self::Beam(width, BeamRanking::Value) => format!("beam:{width}"),
+            Self::Beam(width, ranking) => format!("beam:{width}:{ranking}"),
         }
     }
 }
@@ -157,11 +160,11 @@ fn run() -> Result<(), String> {
                 hp.eval_sims = sims;
                 (settings.evaluate(&service, &hp, seed * 1_000_003 + i as u64), None)
             }
-            Step::Beam(width) => {
+            Step::Beam(width, ranking) => {
                 // About `beam_children` new cubes per step over all threads, so memory stays bounded.
                 let group = (beam_children / (11 * width * threads)).max(1);
                 let only: Vec<BeamTask> = tasks.iter().map(|(_, task)| *task).collect();
-                let (found, evaluations) = beam_solve_many(service.evaluator(), &only, width, beam_batch, group, threads, None);
+                let (found, evaluations) = beam_solve_many(service.evaluator(), &only, BeamSearch { width, ranking, max_batch: beam_batch }, group, threads, None);
                 let solves: Vec<Option<usize>> = found.into_iter().map(|(_, s)| s.map(|m| m.len())).collect();
                 let (mut reached, mut solved, mut solve_moves) = (vec![0; depths], vec![0; depths], vec![0; depths]);
                 for ((d, _), moves) in tasks.iter().zip(&solves) {
