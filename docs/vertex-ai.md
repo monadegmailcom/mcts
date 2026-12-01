@@ -183,15 +183,22 @@ MCTS: at width 2048 the beam solved about 80% of the cubes at every depth from 1
 from what it solves itself, so cubes past its edge only ever get the label 0.
 
 [vertex/cube-train-beam.yaml](../vertex/cube-train-beam.yaml) therefore adds a beam search phase
-to every iteration of `train_rubiks` (`beam_secs`, `beam_width`, `beam_min`, `beam_span`,
-`beam_copies`, `beam_threads`; see the options in
+to every iteration of `train_rubiks` (`beam_secs`, `beam_width`, `beam_ranking`, `beam_min`,
+`beam_span`, `beam_copies`, `beam_threads`; see the options in
 [examples/train_rubiks.rs](../examples/train_rubiks.rs)). The beam solves cubes from the first
 depth the last evaluation solved less than 95% of, and every solution becomes training positions:
 the policy target is the solution's move, the value target `γ^(moves to go)`, the label a solved
 self-play round gets. The run uses `γ = 0.98`, so long solutions keep a clear value.
 
+`beam_ranking` decides which cubes the beam keeps per step: `value` (the default), `policy` (the
+path's probability), `top<k>` (by value, expanding only the `k` most likely moves) or
+`mix<weight>` (`ln value + weight × Σ ln p`). On 100 random cubes with the run5 network
+(iteration 1650), every ranking that uses the policy solved all of them, the value 96: `mix0.2`
+at width 2048 gave the shortest solutions (median 34, longest 52, against 36 and 86) with fewer
+evaluations, `top4` at width 4096 matched it at half the value's cost.
+
 Each iteration record has a `beam` field (per depth: cubes searched, solved, moves; positions,
-network evaluations, seconds), and the log prints a `beam w<width> depths …` line per iteration.
+network evaluations, seconds), and the log prints a `beam w<width> <ranking> depths …` line per iteration.
 `fail_values=0` keeps failed MCTS rounds out of the value training (their positions still train
 the policy): their label 0 says "can't be solved" about cubes the beam solves, and with both labels
 in the buffer run2 (γ 0.98, `fail_values=1`) got worse at beam search instead of better.

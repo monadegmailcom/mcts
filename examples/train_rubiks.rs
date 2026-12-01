@@ -43,7 +43,8 @@
 //!   iteration, `0` = off), `beam_width=512`, `beam_min=0` (shallowest scramble; `0`: automatic,
 //!   the first depth the last evaluation solved less than 95% of), `beam_span=8` (depths
 //!   `beam_min..beam_min + beam_span`, at most `rounds`), `beam_copies=1` (times each of its
-//!   positions goes into the buffer), `beam_threads=0` (`0` = all cores), `beam_batch=8192`
+//!   positions goes into the buffer), `beam_ranking=value` (`policy`, `top<k>` or `mix<weight>`,
+//!   see [`BeamRanking`]), `beam_threads=0` (`0` = all cores), `beam_batch=8192`
 //! - compute (command line only): `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512`,
 //!   `infer_workers=1`
 //!
@@ -128,6 +129,7 @@ struct Settings {
 struct BeamSettings {
     secs: f64,
     width: usize,
+    ranking: BeamRanking,
     min_depth: usize,
     span: usize,
     copies: usize,
@@ -142,6 +144,7 @@ impl BeamSettings {
         Ok(Self {
             secs: args.get("beam_secs", 0.0)?,
             width: args.get::<usize>("beam_width", 512)?.max(1),
+            ranking: args.get("beam_ranking", BeamRanking::Value)?,
             min_depth: args.get("beam_min", 0)?,
             span: args.get::<usize>("beam_span", 8)?.max(1),
             copies: args.get("beam_copies", 1)?,
@@ -164,9 +167,10 @@ impl BeamSettings {
         }
         let from = if self.min_depth == 0 { "auto".to_string() } else { self.min_depth.to_string() };
         format!(
-            "beam {} s × width {} from depth {from} over {} depths, {} cop{} · {} threads",
+            "beam {} s × width {} by {} from depth {from} over {} depths, {} cop{} · {} threads",
             self.secs,
             self.width,
+            self.ranking,
             self.span,
             self.copies,
             if self.copies == 1 { "y" } else { "ies" },
@@ -181,6 +185,9 @@ impl BeamSettings {
 struct BeamRecord {
     secs: f64,
     width: usize,
+    /// How the beam ranked its cubes (see [`BeamRanking`]); empty in records from before the option.
+    #[serde(default)]
+    ranking: String,
     first_depth: usize,
     reached: Vec<usize>,
     solved: Vec<usize>,
@@ -200,8 +207,9 @@ impl BeamRecord {
             .map(|(&r, &s)| if r == 0 { "-".into() } else { format!("{:.0}", 100.0 * s as f64 / r as f64) })
             .collect();
         format!(
-            "beam w{} depths {}–{}: {solved}/{cubes} solved (% per depth {}) · {} positions · {:.0} s · {:.0}k evals/s",
+            "beam w{} {} depths {}–{}: {solved}/{cubes} solved (% per depth {}) · {} positions · {:.0} s · {:.0}k evals/s",
             self.width,
+            self.ranking,
             self.first_depth,
             self.first_depth + self.reached.len().saturating_sub(1),
             per_depth.join(" "),
@@ -231,12 +239,19 @@ fn beam_phase(
         .map(|d| (d, BeamTask { stickers: rounds.round(d, &mut rng).state().stickers, budget: rounds.move_budget(d) as usize }))
         .collect();
     let only: Vec<BeamTask> = tasks.iter().map(|(_, task)| *task).collect();
-    // Enough cubes per group for full network batches.
-    let group = beam.batch.div_ceil(11 * beam.width).max(1);
+    // Enough cubes per group for full network batches: each cube evaluates `width` times the moves
+    // its ranking evaluates per step.
+    let evaluated_moves = match beam.ranking {
+        BeamRanking::Policy => 1,
+        BeamRanking::Top(k) => k,
+        BeamRanking::Value | BeamRanking::Mix(_) => 11,
+    };
+    let group = beam.batch.div_ceil(evaluated_moves * beam.width).max(1);
     let deadline = t + std::time::Duration::from_secs_f64(beam.secs);
-    let (found, evaluations) = beam_solve_many(service.evaluator(), &only, BeamSearch { width: beam.width, ranking: BeamRanking::Value, max_batch: beam.batch }, group, beam.threads, Some(deadline));
+    let (found, evaluations) = beam_solve_many(service.evaluator(), &only, BeamSearch { width: beam.width, ranking: beam.ranking, max_batch: beam.batch }, group, beam.threads, Some(deadline));
     let mut record = BeamRecord {
         width: beam.width,
+        ranking: beam.ranking.to_string(),
         first_depth: depths[0],
         reached: vec![0; depths.len()],
         solved: vec![0; depths.len()],
