@@ -1,0 +1,1170 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MCTS AlphaZero Engine</title>
+<style>
+:root {
+  --bg: #fbfbf9; --fg: #1d1f23; --muted: #5d636e; --line: #d9dbe0; --surface: #ffffff;
+  --code-bg: #f1f2f4; --accent: #0a63c2; --accent-soft: #e3effc; --warn: #a15c00; --warn-soft: #fdf1df;
+  --ok: #1d7a46; --ok-soft: #e2f4ea;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171a; --fg: #e4e6ea; --muted: #a0a6b0; --line: #353a42; --surface: #1d2025;
+    --code-bg: #24282e; --accent: #6cb1ff; --accent-soft: #1b3150; --warn: #f0b45c; --warn-soft: #3a2c16;
+    --ok: #6fd49b; --ok-soft: #173326;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171a; --fg: #e4e6ea; --muted: #a0a6b0; --line: #353a42; --surface: #1d2025;
+  --code-bg: #24282e; --accent: #6cb1ff; --accent-soft: #1b3150; --warn: #f0b45c; --warn-soft: #3a2c16;
+  --ok: #6fd49b; --ok-soft: #173326;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+}
+main { max-width: 940px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.01em; }
+h2 { font-size: 1.45rem; margin: 56px 0 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+h3 { font-size: 1.1rem; margin: 32px 0 8px; }
+h4 { font-size: 1rem; margin: 22px 0 6px; }
+p, ul, ol { margin: 0 0 14px; }
+li { margin: 3px 0; }
+a { color: var(--accent); }
+code { font: 0.86em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code-bg); padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; line-height: 1.45; margin: 0 0 16px; }
+pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+.lede { font-size: 1.08rem; color: var(--muted); margin-bottom: 20px; }
+.meta { font-size: 0.85rem; color: var(--muted); }
+.box { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 14px 18px; margin: 18px 0; }
+.box > :last-child { margin-bottom: 0; }
+.note { border-left: 4px solid var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 10px 14px; margin: 16px 0; }
+.note > :last-child { margin-bottom: 0; }
+.caveat { border-left: 4px solid var(--warn); background: var(--warn-soft); border-radius: 6px; padding: 10px 14px; margin: 16px 0; }
+.caveat > :last-child { margin-bottom: 0; }
+.table-wrap { overflow-x: auto; margin: 0 0 18px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+th { font-weight: 600; background: var(--code-bg); }
+td.num, th.num { text-align: right; white-space: nowrap; }
+nav.toc { columns: 2; column-gap: 32px; font-size: 0.93rem; }
+nav.toc ol { margin: 0; padding-left: 22px; }
+nav.toc li { break-inside: avoid; }
+@media (max-width: 640px) { nav.toc { columns: 1; } h1 { font-size: 1.6rem; } }
+figure { margin: 22px 0 26px; }
+figure svg { display: block; width: 100%; height: auto; max-width: 100%; color: var(--fg); }
+figcaption { font-size: 0.87rem; color: var(--muted); margin-top: 8px; }
+.file { font-size: 0.85rem; color: var(--muted); margin: -4px 0 10px; }
+/* Diagram styling: page CSS applies to inline SVG. */
+svg.d text { fill: currentColor; font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+svg.d text.m { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+svg.d text.s { font-size: 10.5px; fill: var(--muted); }
+svg.d text.h { font-weight: 600; font-size: 12.5px; }
+svg.d .bx { fill: var(--surface); stroke: currentColor; stroke-width: 1.2; }
+svg.d .bx2 { fill: var(--code-bg); stroke: var(--line); stroke-width: 1; }
+svg.d .ac { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+svg.d .wn { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1.3; }
+svg.d .okb { fill: var(--ok-soft); stroke: var(--ok); stroke-width: 1.3; }
+svg.d .ln { stroke: currentColor; stroke-width: 1.3; fill: none; }
+svg.d .lna { stroke: var(--accent); stroke-width: 1.8; fill: none; }
+svg.d .lnd { stroke: var(--muted); stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+svg.d .grid { stroke: var(--line); stroke-width: 1; fill: none; }
+svg.d text.at { fill: var(--accent); }
+svg.d text.wt { fill: var(--warn); }
+.defs { position: absolute; width: 0; height: 0; overflow: hidden; color: var(--fg); }
+.defs .mk { fill: currentColor; }
+.defs .mka { fill: var(--accent); }
+.defs .mkm { fill: var(--muted); }
+.pill { display: inline-block; font-size: 0.75rem; padding: 1px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-weight: 600; vertical-align: 1px; }
+</style>
+</head>
+<body>
+<svg class="defs" aria-hidden="true" focusable="false">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mka" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arrm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkm" d="M0,0 L10,5 L0,10 z"/></marker>
+  </defs>
+</svg>
+<main>
+
+<header>
+  <h1>MCTS AlphaZero Engine</h1>
+  <p class="lede">How the generic Rust engine in <code>mcts</code> represents games, searches trees, batches network calls across hundreds of games, and trains its network. The focus is parallelism, synchronization and memory.</p>
+  <p class="meta">Describes <code>main</code> at commit <code>28d728f</code> (December 2, 2026). The game-specific modules (Tic-Tac-Toe, Ultimate TTT, Rubik's cube) and the Browser Lab are out of scope; <a href="#not-covered">§19</a> lists them.</p>
+</header>
+
+<div class="box">
+  <p><strong>The design in five sentences.</strong></p>
+  <ol>
+    <li><strong>Every search tree is single-threaded.</strong> There are no locks or atomics in a node and no virtual loss, so every selection sees exact statistics.</li>
+    <li><strong>Parallelism comes from many trees, not many threads per tree.</strong> Self-play runs hundreds of games at once, each a small state machine that pauses while its one network request is in flight.</li>
+    <li><strong>A batching service connects those games to a few GPU workers.</strong> Requests go through a lock-free queue, identical positions are evaluated once per batch, and threads sleep and wake through <code>park</code>/<code>unpark</code>.</li>
+    <li><strong>Memory is allocated up front and reused.</strong> Tree nodes are 20 bytes in a two-generation arena, positions are stack arrays of a compile-time size, and buffers are reused across games and batches.</li>
+    <li><strong>Two network backends are interchangeable.</strong> candle (pure Rust) and libtorch run the same architectures with the same parameter names. With libtorch the trainer has weights of its own, so SGD can run while self-play uses the published copy.</li>
+  </ol>
+</div>
+
+<nav class="toc" aria-label="Contents">
+<ol>
+  <li><a href="#overview">The pipeline at a glance</a></li>
+  <li><a href="#games">Games, players and values</a></li>
+  <li><a href="#tree">The search tree and its memory</a></li>
+  <li><a href="#mcts">The MCTS engine</a></li>
+  <li><a href="#alphazero">AlphaZero on top of MCTS</a></li>
+  <li><a href="#parallel">The parallelism model</a></li>
+  <li><a href="#inference">The batched inference service</a></li>
+  <li><a href="#multiplexer">Game multiplexing and self-play</a></li>
+  <li><a href="#pool">Continuous self-play</a></li>
+  <li><a href="#rootpar">Root parallelism</a></li>
+  <li><a href="#networks">Networks and backends</a></li>
+  <li><a href="#weights">Who owns the weights</a></li>
+  <li><a href="#training">Replay buffer and training</a></li>
+  <li><a href="#iteration">One training iteration</a></li>
+  <li><a href="#sync">Synchronization inventory</a></li>
+  <li><a href="#memory">Memory management summary</a></li>
+  <li><a href="#other">Other engines and utilities</a></li>
+  <li><a href="#build">Build, backends and deployment</a></li>
+  <li><a href="#not-covered">Not covered here</a></li>
+</ol>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="overview">1. The pipeline at a glance</h2>
+
+<p>AlphaZero alternates between two activities. <strong>Self-play</strong> plays games in which every move is chosen by a tree search guided by the network. <strong>Training</strong> fits the network to what those searches found. Everything else in the crate serves those two loops.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 300" role="img" aria-label="The AlphaZero loop: self-play games send positions to the inference service, which evaluates them on network replicas; finished games go to the replay buffer; the trainer samples from it and publishes new weights to the replicas.">
+  <!-- self-play -->
+  <rect class="bx" x="20" y="40" width="220" height="110" rx="8"/>
+  <text class="h" x="130" y="62" text-anchor="middle">Self-play</text>
+  <text x="130" y="82" text-anchor="middle">T worker threads ×</text>
+  <text x="130" y="98" text-anchor="middle">S game slots each</text>
+  <text class="s" x="130" y="118" text-anchor="middle">one MctsSearch per game</text>
+  <text class="s" x="130" y="134" text-anchor="middle">alphazero.rs · matchup.rs</text>
+  <!-- inference -->
+  <rect class="ac" x="340" y="40" width="220" height="110" rx="8"/>
+  <text class="h" x="450" y="62" text-anchor="middle">InferenceService</text>
+  <text x="450" y="82" text-anchor="middle">request queue → W workers</text>
+  <text x="450" y="98" text-anchor="middle">one model replica each</text>
+  <text class="s" x="450" y="118" text-anchor="middle">batch ≤ infer_batch, dedup</text>
+  <text class="s" x="450" y="134" text-anchor="middle">inference.rs · backend.rs</text>
+  <!-- replay -->
+  <rect class="bx" x="20" y="200" width="220" height="80" rx="8"/>
+  <text class="h" x="130" y="224" text-anchor="middle">ReplayBuffer</text>
+  <text x="130" y="244" text-anchor="middle">ring of (state, π, z)</text>
+  <text class="s" x="130" y="262" text-anchor="middle">training.rs</text>
+  <!-- trainer -->
+  <rect class="bx" x="340" y="200" width="220" height="80" rx="8"/>
+  <text class="h" x="450" y="224" text-anchor="middle">AlphaZeroTrainer</text>
+  <text x="450" y="244" text-anchor="middle">master weights + AdamW + EWA</text>
+  <text class="s" x="450" y="262" text-anchor="middle">training.rs · nn.rs · nn_tch.rs</text>
+  <!-- evaluation -->
+  <rect class="bx2" x="660" y="40" width="220" height="110" rx="8"/>
+  <text class="h" x="770" y="62" text-anchor="middle">Evaluation / play</text>
+  <text x="770" y="82" text-anchor="middle">AlphaZeroPlayer vs</text>
+  <text x="770" y="98" text-anchor="middle">MCTS, Minimax, nets</text>
+  <text class="s" x="770" y="118" text-anchor="middle">root_parallel.rs · matchup.rs</text>
+  <!-- arrows -->
+  <line class="lna" x1="240" y1="78" x2="338" y2="78" marker-end="url(#arra)"/>
+  <text class="s" x="289" y="70" text-anchor="middle">encoded leaf</text>
+  <line class="lna" x1="338" y1="112" x2="242" y2="112" marker-end="url(#arra)"/>
+  <text class="s" x="289" y="128" text-anchor="middle">logits + value</text>
+  <line class="ln" x1="130" y1="150" x2="130" y2="198" marker-end="url(#arr)"/>
+  <text class="s" x="138" y="180">finished games</text>
+  <line class="ln" x1="240" y1="240" x2="338" y2="240" marker-end="url(#arr)"/>
+  <text class="s" x="289" y="232" text-anchor="middle">sample batch</text>
+  <line class="ln" x1="450" y1="200" x2="450" y2="152" marker-end="url(#arr)"/>
+  <text class="s" x="458" y="180">publish (sync_workers)</text>
+  <line class="lnd" x1="658" y1="95" x2="562" y2="95" marker-end="url(#arrm)"/>
+  <text class="s" x="610" y="88" text-anchor="middle">same service</text>
+</svg>
+<figcaption>Figure 1. The training loop. Self-play and evaluation never call the network directly. They submit positions to the inference service, which evaluates them in batches on model replicas. The trainer owns the master weights and copies them into the replicas when it publishes.</figcaption>
+</figure>
+
+<div class="table-wrap"><table>
+<tr><th>Layer</th><th>Module</th><th>Role</th></tr>
+<tr><td>Rules</td><td><code>game.rs</code>, <code>player.rs</code></td><td>Generic <code>N</code>-player game trait, game state value type, agent interface</td></tr>
+<tr><td>Tree storage</td><td><code>tree.rs</code></td><td>20-byte nodes in a two-generation arena</td></tr>
+<tr><td>Search</td><td><code>mcts.rs</code></td><td>One engine for classical UCT and AlphaZero PUCT, as a pollable state machine</td></tr>
+<tr><td>AlphaZero</td><td><code>alphazero.rs</code></td><td>Network leaf evaluator, self-play slots, training targets, continuous self-play pool</td></tr>
+<tr><td>Concurrency</td><td><code>inference.rs</code>, <code>matchup.rs</code>, <code>root_parallel.rs</code></td><td>Batched inference service, game multiplexer, root-parallel player</td></tr>
+<tr><td>Networks</td><td><code>nn.rs</code>, <code>nn_tch.rs</code>, <code>backend.rs</code></td><td>Three architectures on two backends, devices, replicas</td></tr>
+<tr><td>Learning</td><td><code>training.rs</code>, <code>hyperparams.rs</code></td><td>Replay buffer, loss, AdamW, weight average, publish</td></tr>
+<tr><td>Driver</td><td><code>examples/train_alphazero.rs</code></td><td>The iteration loop: self-play, SGD (optionally overlapped), evaluation, checkpoints</td></tr>
+<tr><td>Classical engines</td><td><code>minimax.rs</code>, <code>matchup.rs</code></td><td>Alpha-beta / Max<sup>n</sup> and tournament runners</td></tr>
+<tr><td>Support</td><td><code>statistics.rs</code>, <code>checkpoints.rs</code></td><td>Online statistics; safetensors checkpoints with the architecture in their metadata</td></tr>
+</table></div>
+
+<p>Three compile-time constants run through the whole crate: <code>G</code> (length of the encoded state), <code>P</code> (number of policy logits) and <code>N</code> (number of players). Because they are const generics, an encoded position is a <code>[f32; G]</code> on the stack, a value vector is a <code>[f32; N]</code>, and the compiler emits one specialized copy of the engine per game. Nothing on the search path is dynamically dispatched or sized at runtime.</p>
+
+<!-- ============================================================ -->
+<h2 id="games">2. Games, players and values</h2>
+<p class="file"><code>src/game.rs</code>, <code>src/player.rs</code>, the <code>AlphaZeroGame</code> trait in <code>src/alphazero.rs</code></p>
+
+<h3>The rules trait</h3>
+<p>A game is a zero-sized marker type implementing <code>GameRules&lt;N&gt;</code>. The trait is purely functional:</p>
+<ul>
+  <li><code>type Move: Copy + Eq + Send + Sync</code>: a small value, usually one or two bytes.</li>
+  <li><code>type State: Clone + Send + Sync</code>: the board.</li>
+  <li><code>valid_moves(state, player)</code> returns a lazy iterator (a generic associated type <code>MoveIter&lt;'a&gt;</code>, so no allocation). <code>write_valid_moves</code> appends into a caller-owned <code>Vec</code> and can be overridden with a faster bulk scan.</li>
+  <li><code>apply(state, player, mv) -&gt; State</code> is a pure transition. Nothing is mutated in place, and that is what lets the search rebuild positions on the fly instead of storing them (see <a href="#mcts">§4</a>).</li>
+  <li><code>next_player</code> defaults to round-robin. A game with extra turns or eliminated players overrides it.</li>
+  <li><code>status(state, player)</code> is <code>Ongoing</code> or <code>Terminal([f32; N])</code>, an explicit payoff for each player.</li>
+</ul>
+<p><code>Game&lt;R, N&gt;</code> pairs the state with the player to move, and <code>Game::apply</code> returns a new <code>Game</code>. <code>PlayerIndex&lt;N&gt;</code> is a <code>u8</code> whose bound is checked when it is built (at compile time in <code>const</code> contexts). <code>GameStatus</code> offers <code>draw</code>, <code>single_winner</code> and <code>zero_sum_winner</code> as payoff conventions.</p>
+
+<h3>One value convention for 1, 2 and N players</h3>
+<p>No part of the engine assumes two players with a sign flip:</p>
+<ul>
+  <li><strong>Payoffs are absolute.</strong> <code>payoffs[p]</code> belongs to player <code>p</code>.</li>
+  <li><strong>Network values are relative to the player to move.</strong> <code>value[0]</code> is the mover's, <code>value[1]</code> the next player's, and so on. <code>relative_to_absolute_values</code> and <code>absolute_to_relative_values</code> rotate between the two orders.</li>
+  <li><strong>The tree stores each node's value from the view of the player who chose the move into it.</strong> Backpropagation adds <code>payoffs[acting_player]</code>, so <code>N = 1</code> puzzles, two-player zero-sum games and multi-player games all use the same code.</li>
+</ul>
+
+<h3>The agent interface</h3>
+<p><code>Player&lt;R, N&gt;</code> is what matches and tournaments drive:</p>
+<ul>
+  <li><code>choose_move</code> picks a move <em>and</em> advances the agent's own state by it.</li>
+  <li><code>apply_external_move</code> reports another player's move. In an <code>N</code>-player game there can be anywhere from 0 to <code>N − 1</code> of them between two of your own turns.</li>
+  <li><code>poll_choose_move</code> is the non-blocking variant. It returns <code>Poll::Pending</code> while a network request is outstanding.</li>
+  <li><code>notify_pending</code> wakes the inference service before the calling thread goes to sleep.</li>
+</ul>
+<p>The two non-blocking methods are what let one OS thread play many games at once (<a href="#multiplexer">§8</a>).</p>
+
+<h3>What a game adds for AlphaZero</h3>
+<p><code>AlphaZeroGame&lt;G, P, N&gt;</code> has three required items:</p>
+<ul>
+  <li><code>SENTINEL_MOVE</code>, stored on the root before any move is played;</li>
+  <li><code>move_to_policy_index</code>, a move's slot in the <code>P</code> logits;</li>
+  <li><code>encode_state</code>, the position from the mover's view, written into a <code>[f32; G]</code>.</li>
+</ul>
+<p>Four items have generic defaults:</p>
+<ul>
+  <li><code>net_config</code>: residual MLP;</li>
+  <li><code>symmetries</code>: none;</li>
+  <li><code>hyperparams</code>: <code>AlphaZeroHyperparams::GENERIC</code>;</li>
+  <li><code>net_presets</code>.</li>
+</ul>
+<p>Everything else in this document is independent of the game.</p>
+
+<!-- ============================================================ -->
+<h2 id="tree">3. The search tree and its memory</h2>
+<p class="file"><code>src/tree.rs</code></p>
+
+<p>A search tree stores no positions, no parent pointers and no locks. Each node keeps only:</p>
+<ul>
+  <li>its statistics;</li>
+  <li>the move that led to it;</li>
+  <li>where its children start, and how many there are.</li>
+</ul>
+<p>All children of a node sit next to each other in one <code>Vec</code>, so scoring them is a scan over contiguous memory.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 190" role="img" aria-label="Layout of a 20-byte node: visits, value_sum and prior make the 12-byte payload, followed by first_child (4 bytes), child_count (2 bytes) and the move (1 to 2 bytes). Three nodes fit in a 64-byte cache line.">
+  <text class="h" x="20" y="22">Node&lt;M, MctsPayload&gt;: 20 bytes for a 1–2 byte move</text>
+  <!-- 34 px per byte, origin x=20 -->
+  <rect class="ac" x="20" y="40" width="136" height="44"/>
+  <rect class="ac" x="156" y="40" width="136" height="44"/>
+  <rect class="ac" x="292" y="40" width="136" height="44"/>
+  <rect class="bx" x="428" y="40" width="136" height="44"/>
+  <rect class="bx" x="564" y="40" width="68" height="44"/>
+  <rect class="bx" x="632" y="40" width="68" height="44"/>
+  <text class="m" x="88" y="60" text-anchor="middle">visits</text><text class="s" x="88" y="76" text-anchor="middle">u32</text>
+  <text class="m" x="224" y="60" text-anchor="middle">value_sum</text><text class="s" x="224" y="76" text-anchor="middle">f32</text>
+  <text class="m" x="360" y="60" text-anchor="middle">prior</text><text class="s" x="360" y="76" text-anchor="middle">f32</text>
+  <text class="m" x="496" y="60" text-anchor="middle">first_child</text><text class="s" x="496" y="76" text-anchor="middle">NodeId (u32)</text>
+  <text class="m" x="598" y="60" text-anchor="middle">count</text><text class="s" x="598" y="76" text-anchor="middle">u16</text>
+  <text class="m" x="666" y="60" text-anchor="middle">mv</text><text class="s" x="666" y="76" text-anchor="middle">M + pad</text>
+  <line class="ln" x1="20" y1="96" x2="428" y2="96"/>
+  <line class="ln" x1="20" y1="92" x2="20" y2="100"/><line class="ln" x1="428" y1="92" x2="428" y2="100"/>
+  <text x="224" y="114" text-anchor="middle">MctsPayload: 12 bytes</text>
+  <line class="ln" x1="428" y1="96" x2="700" y2="96"/>
+  <line class="ln" x1="700" y1="92" x2="700" y2="100"/>
+  <text x="564" y="114" text-anchor="middle">structure: 8 bytes</text>
+  <!-- cache line -->
+  <text class="s" x="20" y="146">64-byte cache line</text>
+  <rect class="ac" x="20" y="154" width="200" height="22"/>
+  <rect class="ac" x="220" y="154" width="200" height="22"/>
+  <rect class="ac" x="420" y="154" width="200" height="22"/>
+  <rect class="bx2" x="620" y="154" width="40" height="22"/>
+  <text x="120" y="169" text-anchor="middle">node</text><text x="320" y="169" text-anchor="middle">node</text><text x="520" y="169" text-anchor="middle">node</text>
+  <text class="s" x="760" y="169" text-anchor="middle">3.2 nodes / line</text>
+</svg>
+<figcaption>Figure 2. Node layout. Rust may reorder the fields; the size is what counts. The C++ predecessor needed roughly 144–288 bytes per node. A larger <code>Move</code> type grows the node by its excess size.</figcaption>
+</figure>
+
+<h3>The arena</h3>
+<ul>
+  <li><strong>Handles.</strong> <code>TreeArena&lt;M, P&gt;</code> is a <code>Vec&lt;Node&gt;</code>. <code>NodeId</code> is a <code>u32</code> index, <code>NodeId::ROOT</code> is 0 and <code>NodeId::NONE</code> is <code>u32::MAX</code>.</li>
+  <li><strong>Expansion appends.</strong> <code>expand_from_iter</code> pushes a leaf's children in one go and records the start index and count on the parent. The count is a <code>u16</code>, asserted to be at most 65,535.</li>
+  <li><strong>Access.</strong> <code>children(id)</code> and <code>children_mut(id)</code> return plain slices. An evaluator writes priors straight into them, and Minimax sorts them in place.</li>
+  <li><strong>No <code>unsafe</code>.</strong> The engine has no raw pointers and no <code>unsafe</code> code. The only <code>unsafe</code> block in the crate is a <code>getrusage</code> call in the lab's utilization monitor.</li>
+</ul>
+
+<h3>Two generations: reusing the subtree across moves</h3>
+<p><code>GenerationalTree</code> holds two arenas, <code>active</code> and <code>standby</code>. After a move is played, the subtree under that move holds useful statistics, and the rest is garbage.</p>
+<p><code>advance_to(child)</code> keeps the useful part:</p>
+<ol>
+  <li>It clears <code>standby</code>.</li>
+  <li>It copies the chosen child's subtree into <code>standby</code>, depth first, keeping every sibling group contiguous.</li>
+  <li>It swaps the two arenas.</li>
+</ol>
+<p>The cost is proportional to the surviving subtree. The discarded siblings cost nothing: their arena is just cleared next time (<code>len = 0</code>, capacity kept), without freeing anything.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 250" role="img" aria-label="advance_to(b): the subtree under child b (b, b1, b2, b3, b1a, b1b) is copied from the active arena into the standby arena with sibling groups kept contiguous; then the arenas swap and the old one is cleared without freeing memory.">
+  <text class="h" x="20" y="24">active (before the move)</text>
+  <text class="s" x="190" y="24">each leaf's children were appended as one contiguous group</text>
+  <g>
+    <rect class="bx" x="20" y="36" width="60" height="34"/><text class="m" x="50" y="58" text-anchor="middle">R</text>
+    <rect class="bx2" x="80" y="36" width="60" height="34"/><text class="m" x="110" y="58" text-anchor="middle">a</text>
+    <rect class="ac" x="140" y="36" width="60" height="34"/><text class="m" x="170" y="58" text-anchor="middle">b</text>
+    <rect class="bx2" x="200" y="36" width="60" height="34"/><text class="m" x="230" y="58" text-anchor="middle">c</text>
+    <rect class="bx2" x="260" y="36" width="60" height="34"/><text class="m" x="290" y="58" text-anchor="middle">a1</text>
+    <rect class="bx2" x="320" y="36" width="60" height="34"/><text class="m" x="350" y="58" text-anchor="middle">a2</text>
+    <rect class="ac" x="380" y="36" width="60" height="34"/><text class="m" x="410" y="58" text-anchor="middle">b1</text>
+    <rect class="ac" x="440" y="36" width="60" height="34"/><text class="m" x="470" y="58" text-anchor="middle">b2</text>
+    <rect class="ac" x="500" y="36" width="60" height="34"/><text class="m" x="530" y="58" text-anchor="middle">b3</text>
+    <rect class="bx2" x="560" y="36" width="60" height="34"/><text class="m" x="590" y="58" text-anchor="middle">c1</text>
+    <rect class="ac" x="620" y="36" width="60" height="34"/><text class="m" x="650" y="58" text-anchor="middle">b1a</text>
+    <rect class="ac" x="680" y="36" width="60" height="34"/><text class="m" x="710" y="58" text-anchor="middle">b1b</text>
+    <rect class="bx2" x="740" y="36" width="60" height="34"/><text class="m" x="770" y="58" text-anchor="middle">a1x</text>
+  </g>
+
+  <text class="h" x="20" y="134">standby after copying b's subtree</text>
+  <g>
+    <rect class="ac" x="20" y="146" width="60" height="34"/><text class="m" x="50" y="168" text-anchor="middle">b</text>
+    <rect class="ac" x="80" y="146" width="60" height="34"/><text class="m" x="110" y="168" text-anchor="middle">b1</text>
+    <rect class="ac" x="140" y="146" width="60" height="34"/><text class="m" x="170" y="168" text-anchor="middle">b2</text>
+    <rect class="ac" x="200" y="146" width="60" height="34"/><text class="m" x="230" y="168" text-anchor="middle">b3</text>
+    <rect class="ac" x="260" y="146" width="60" height="34"/><text class="m" x="290" y="168" text-anchor="middle">b1a</text>
+    <rect class="ac" x="320" y="146" width="60" height="34"/><text class="m" x="350" y="168" text-anchor="middle">b1b</text>
+  </g>
+  <line class="lna" x1="170" y1="70" x2="56" y2="144" marker-end="url(#arra)"/>
+  <line class="lna" x1="470" y1="70" x2="176" y2="144" marker-end="url(#arra)"/>
+  <line class="lna" x1="680" y1="70" x2="322" y2="144" marker-end="url(#arra)"/>
+  <text class="s" x="20" y="198">b is the new root (index 0); sibling groups stay contiguous</text>
+  <rect class="okb" x="430" y="146" width="450" height="56" rx="6"/>
+  <text x="446" y="170">then std::mem::swap(active, standby)</text>
+  <text class="s" x="446" y="190">the old active (a, c and their subtrees) is cleared next time, in O(1)</text>
+  <text class="s" x="20" y="232">no free(), no malloc(): both Vecs keep their capacity for the next move</text>
+</svg>
+<figcaption>Figure 3. <code>GenerationalTree::advance_to</code>. The surviving subtree is compacted into the standby arena and the arenas swap. <code>advance_or_reset</code> falls back to an O(1) <code>reset_root</code> when the move was never expanded, for example an opponent's move the search did not consider.</figcaption>
+</figure>
+
+<h3>Capacity</h3>
+<p>Each tree reserves <code>simulations_per_move × 16</code> nodes per arena, at least 256. <code>MctsConfig</code> and <code>RootParallelConfig</code> have their own defaults.</p>
+<p>The reservation is a starting point, not a limit: a wide game can outgrow it, and the <code>Vec</code> grows. Grown capacity is kept as long as the search lives:</p>
+<ul>
+  <li><code>MctsSearch::reset</code> keeps both arenas;</li>
+  <li>a self-play slot reuses its search for every game it plays within one self-play call. The next call (the next iteration) builds new slots.</li>
+</ul>
+<p>So within a call, simulations stop allocating once the arenas have grown to fit. The remaining per-move allocations are small: the Dirichlet noise vector and the recorded turn. The same arena also backs <code>TreeMinimaxPlayer</code>, whose nodes are 12 bytes (a <code>u8</code> move and a 4-byte evaluation). It sorts each evaluated child slice in place to order moves for the next deepening pass.</p>
+
+<!-- ============================================================ -->
+<h2 id="mcts">4. The MCTS engine</h2>
+<p class="file"><code>src/mcts.rs</code></p>
+
+<p>One engine serves both classical MCTS and AlphaZero. <code>MctsSearch&lt;R, N, S&gt;</code> is generic over a <code>SelectionPolicy</code> <code>S</code>. Each search method takes a <code>LeafEvaluator</code> <code>E</code> as a parameter. Both are resolved at compile time.</p>
+<div class="table-wrap"><table>
+<tr><th>Selection policy</th><th>Leaf evaluator</th><th>Result</th></tr>
+<tr><td><code>Uct</code></td><td><code>PlayoutEvaluator</code> (random rollouts)</td><td>Classical MCTS</td></tr>
+<tr><td><code>Puct</code></td><td><code>NnEvaluator</code> (network over the inference service)</td><td>AlphaZero</td></tr>
+<tr><td>any</td><td><code>FnEvaluator</code> (closure)</td><td>Custom heuristics, tests</td></tr>
+</table></div>
+
+<h3>State of one search</h3>
+<p><code>MctsSearch</code> owns:</p>
+<ul>
+  <li><code>root_game</code> and the <code>GenerationalTree</code>;</li>
+  <li>the policy;</li>
+  <li>a <code>SmallRng</code>;</li>
+  <li>two reusable buffers: <code>path_buf</code>, the (node, acting player) pairs from root to leaf, and <code>move_buf</code>, the legal moves;</li>
+  <li>a discount <code>γ</code>;</li>
+  <li>the state of an interrupted simulation: <code>pending_leaf</code>, <code>sims_done</code> and <code>root_prepared</code>.</li>
+</ul>
+
+<h3>One simulation, rebuilt from the root</h3>
+<p><code>select_to_leaf</code> clones <code>root_game</code> and walks down the tree, applying each chosen move: <code>curr_game = curr_game.apply(mv)</code>. Positions therefore never live in the tree. A walk of 5–40 moves costs a few cheap state copies, and that is what pays for the 20-byte node. At each node it does one of three things:</p>
+<ul>
+  <li><strong>Unvisited node</strong> (<code>visits == 0</code>):
+    <ul>
+      <li>If the position is terminal, return <code>LeafStep::Terminal(payoffs)</code>.</li>
+      <li>Otherwise list the legal moves into <code>move_buf</code> and <strong>shuffle</strong> them once, so ties are not decided by board index.</li>
+      <li>Expand all children with a uniform prior, and return <code>LeafStep::NeedsEvaluation { leaf_id, leaf_game }</code>.</li>
+    </ul>
+    The children exist before the evaluator runs, so the network's priors are written straight into the child slice.</li>
+  <li><strong>Visited node with no children</strong>: always terminal. Return its payoffs.</li>
+  <li><strong>Interior node</strong>:
+    <ul>
+      <li><code>SelectionPolicy::parent</code> computes the per-parent terms once: <code>ln N</code> for UCT; the exploration factor and the first-play-urgency value for PUCT.</li>
+      <li><code>score</code> rates each child, and the argmax is taken.</li>
+      <li>The child and the acting player are pushed onto <code>path_buf</code>.</li>
+    </ul></li>
+</ul>
+<p><code>backpropagate(payoffs)</code> then:</p>
+<ol>
+  <li>increments the root's visits;</li>
+  <li>walks <code>path_buf</code> from the leaf up, adding <code>factor × payoffs[acting player]</code> to each node and multiplying <code>factor</code> by <code>γ</code> per level.</li>
+</ol>
+<p>With <code>γ &lt; 1</code> a payoff <code>k</code> moves below a node counts <code>γ<sup>k</sup></code>. The search then prefers short wins, and for a puzzle the value becomes <code>γ<sup>moves to solved</sup></code>.</p>
+
+<h3>Selection formulas</h3>
+<ul>
+  <li><strong>UCT</strong>: <code>Q + c·√(ln N<sub>parent</sub> / n)</code>, with <code>+∞</code> for unvisited children so every move is tried once. The default is <code>c = √2</code> for payoffs in [−1, 1].</li>
+  <li><strong>PUCT</strong>: <code>Q + P · (ln((N<sub>p</sub> + c<sub>base</sub> + 1)/c<sub>base</sub>) + c<sub>init</sub>) · √N<sub>p</sub> / (1 + n)</code>, with <code>c_base = 19 652</code> and <code>c_init = 1.25</code>. The <code>Q</code> of an unvisited child comes from <code>Fpu</code>:
+    <ul>
+      <li><code>Absolute(v)</code>: a fixed value. AlphaZero's choice is 0.</li>
+      <li><code>Relative(r)</code>: the parent's visit-weighted Q minus <code>r·√(sum of the visited children's priors)</code>, as in Leela and KataGo.</li>
+    </ul></li>
+</ul>
+
+<h3>The pollable simulation loop</h3>
+<p>The engine is not written as "evaluate and wait". <code>poll_simulations(target, evaluator)</code> returns <code>Poll::Pending</code> as soon as a leaf is waiting for a network answer, and resumes at that same leaf on the next call. That turns every search into a cooperative task that one OS thread can interleave with hundreds of others.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 330" role="img" aria-label="State machine of poll_simulations: while sims_done is below the target, either resume a pending leaf or select a new one; terminal leaves are backpropagated at once; leaves that need evaluation call poll_evaluate, which either returns Pending (the call returns Poll::Pending and keeps the leaf) or Ready (backpropagate and count the simulation).">
+  <rect class="bx" x="30" y="30" width="190" height="52" rx="26"/>
+  <text class="h" x="125" y="52" text-anchor="middle">poll_simulations</text>
+  <text class="s" x="125" y="68" text-anchor="middle">sims_done &lt; target?</text>
+
+  <rect class="bx" x="300" y="30" width="200" height="52" rx="6"/>
+  <text class="h" x="400" y="52" text-anchor="middle">pending_leaf?</text>
+  <text class="s" x="400" y="68" text-anchor="middle">prepare_root once root expanded</text>
+
+  <rect class="bx" x="300" y="140" width="200" height="52" rx="6"/>
+  <text class="h" x="400" y="162" text-anchor="middle">select_to_leaf</text>
+  <text class="s" x="400" y="178" text-anchor="middle">walk, expand, shuffle moves</text>
+
+  <rect class="ac" x="600" y="30" width="250" height="52" rx="6"/>
+  <text class="h" x="725" y="52" text-anchor="middle">evaluator.poll_evaluate</text>
+  <text class="s" x="725" y="68" text-anchor="middle">writes priors into the child slice</text>
+
+  <rect class="wn" x="600" y="140" width="250" height="52" rx="6"/>
+  <text class="h" x="725" y="162" text-anchor="middle">return Poll::Pending</text>
+  <text class="s" x="725" y="178" text-anchor="middle">leaf kept; tree untouched</text>
+
+  <rect class="okb" x="300" y="250" width="200" height="52" rx="6"/>
+  <text class="h" x="400" y="272" text-anchor="middle">backpropagate</text>
+  <text class="s" x="400" y="288" text-anchor="middle">sims_done += 1</text>
+
+  <rect class="bx" x="30" y="140" width="190" height="52" rx="26"/>
+  <text class="h" x="125" y="162" text-anchor="middle">Poll::Ready(())</text>
+  <text class="s" x="125" y="178" text-anchor="middle">sims_done reset to 0</text>
+
+  <line class="ln" x1="220" y1="56" x2="298" y2="56" marker-end="url(#arr)"/><text class="s" x="259" y="48" text-anchor="middle">yes</text>
+  <line class="ln" x1="125" y1="82" x2="125" y2="138" marker-end="url(#arr)"/><text class="s" x="132" y="114">no</text>
+  <line class="ln" x1="500" y1="56" x2="598" y2="56" marker-end="url(#arr)"/><text class="s" x="549" y="48" text-anchor="middle">yes</text>
+  <line class="ln" x1="400" y1="82" x2="400" y2="138" marker-end="url(#arr)"/><text class="s" x="407" y="114">no</text>
+  <polyline class="ln" points="500,160 560,160 560,72 598,72" marker-end="url(#arr)"/><text class="s" x="566" y="122">NeedsEvaluation</text>
+  <line class="ln" x1="400" y1="192" x2="400" y2="248" marker-end="url(#arr)"/><text class="s" x="407" y="226">Terminal</text>
+  <line class="lna" x1="725" y1="82" x2="725" y2="138" marker-end="url(#arra)"/><text class="s" x="732" y="114">Pending</text>
+  <polyline class="ln" points="820,82 820,110 870,110 870,276 502,276" marker-end="url(#arr)"/><text class="s" x="876" y="200" text-anchor="end">Ready</text>
+  <polyline class="ln" points="300,276 125,276 125,84" marker-end="url(#arr)"/><text class="s" x="210" y="268" text-anchor="middle">loop</text>
+</svg>
+<figcaption>Figure 4. <code>MctsSearch::poll_simulations</code>. A synchronous evaluator is always <code>Ready</code>, so the whole budget runs in one call. An asynchronous one (<code>IS_ASYNC</code>) suspends at the orange box and resumes there on the next call.</figcaption>
+</figure>
+
+<ul>
+  <li><strong><code>prepare_root</code></strong> (Dirichlet noise for AlphaZero) runs once per turn, after the root's priors exist. That happens either right after the root's own evaluation on the first move, or at the start of a turn whose root was carried over from the previous move.</li>
+  <li><strong><code>run_simulations</code></strong> is the blocking wrapper: poll, <code>notify_pending</code>, <code>std::thread::park()</code>, repeat.</li>
+  <li><strong><code>simulate_once</code></strong> is the synchronous single step used by time-budgeted root-parallel search.</li>
+</ul>
+
+<h3>Choosing and playing a move</h3>
+<ul>
+  <li><code>best_root_child</code>: the most visits, ties broken by <code>Q</code>.</li>
+  <li><code>sample_root_child_by_visits</code>: proportional to visits, used for the opening moves.</li>
+  <li><code>advance(mv)</code> and <code>advance_to_child(id, mv)</code> move the root and keep the subtree.</li>
+  <li><code>reset(game, dummy)</code> starts a new game in O(1) and keeps every allocation.</li>
+  <li><code>root_visit_entropy</code> and <code>root_value_estimate</code> feed diagnostics and training targets.</li>
+</ul>
+<p><code>assign_masked_softmax_priors</code> turns the logits of the <em>legal</em> moves into priors. It subtracts the maximum first, so <code>exp</code> cannot overflow. <code>MctsPlayer</code> wraps one search and one evaluator as a <code>Player</code>.</p>
+
+<!-- ============================================================ -->
+<h2 id="alphazero">5. AlphaZero on top of MCTS</h2>
+<p class="file"><code>src/alphazero.rs</code></p>
+
+<p>AlphaZero is not a second engine. It is <code>MctsSearch&lt;R, N, Puct&gt;</code> driven by <code>NnEvaluator</code>, so search, backpropagation and subtree reuse are the code of <a href="#mcts">§4</a>.</p>
+
+<h3>NnEvaluator: one request in flight</h3>
+<p>Each <code>NnEvaluator</code> holds an <code>InferenceClient</code> whose reply queue has capacity 1, because one search has at most one leaf waiting. Its <code>poll_evaluate</code> works like this:</p>
+<ol>
+  <li><strong>First call for a leaf.</strong> Encode the position into a stack <code>[f32; G]</code> and <code>submit</code> it. Set <code>waiting</code>, and set <code>unnotified</code> so the service is woken later, not now.</li>
+  <li><strong>Every call.</strong> <code>try_pop</code> the reply queue.
+    <ul>
+      <li>If an answer is there: mask the logits and softmax them into the children's priors, rotate the relative value vector to absolute order, and return <code>Ready</code>.</li>
+      <li>Otherwise: <code>Pending</code>.</li>
+    </ul></li>
+  <li><strong><code>notify</code></strong> wakes the service only if this evaluator submitted something since its last wake-up. A thread with 200 games submits 200 requests and then wakes the inference workers once each, not 200 times.</li>
+</ol>
+<p><strong>Dirichlet noise.</strong> <code>prepare_root</code> blends <code>(1 − ε)·P + ε·Dir(α)</code> into the root's children. The noise is a normalized vector of Gamma(α) samples. It is applied after the network's priors exist; the C++ predecessor overwrote its noise on the first simulation. Noise is drawn anew each turn, because advancing the root resets <code>root_prepared</code>.</p>
+
+<h3>Self-play: what a game records</h3>
+<p>A <code>SelfPlaySlot</code> plays one game at a time with its own <code>MctsSearch</code>, <code>NnEvaluator</code> and RNG. After each search, <code>record_turn_and_advance</code>:</p>
+<ol>
+  <li>records the root's visit entropy;</li>
+  <li>builds the policy target <code>π</code>, the visit distribution over the <code>P</code> slots;</li>
+  <li>encodes the root position;</li>
+  <li>stores a <code>PendingTurn { actor, state, policy, root_q }</code>;</li>
+  <li>picks the move: sampled by visits during <code>opening_moves</code>, the most visited afterwards;</li>
+  <li>advances into that child's subtree.</li>
+</ol>
+<p>When the episode ends, <code>finish_episode(payoffs)</code> labels its turns:</p>
+<ul>
+  <li>A position <code>k</code> moves before the end gets the outcome in its actor's relative order, times <code>γ<sup>k</sup></code>.</li>
+  <li>With <code>value_q_weight = w &gt; 0</code> (two players or fewer), the target becomes <code>(1 − w)·z + w·q</code>. Here <code>q = γ · root_q</code>, and the opponent's entry is <code>−q</code>. <code>ValueQSchedule</code> keeps <code>w</code> constant or lowers it linearly to 0 at the last move.</li>
+  <li>A target of <code>NaN</code> means "no value label". The loss masks it out (<a href="#training">§13</a>).</li>
+</ul>
+<p>A game can be a chain of <strong>episodes</strong>: <code>NextEpisode</code> decides after each one whether and where the game continues. Each episode is searched and labelled on its own. <code>SelfPlayResult</code> returns:</p>
+<ul>
+  <li>the positions, in game order;</li>
+  <li>the <code>Episode</code> outcomes of each game;</li>
+  <li>wins and draws;</li>
+  <li>the game-length and entropy statistics;</li>
+  <li><code>searched_moves</code>, for throughput.</li>
+</ul>
+
+<h3>AlphaZeroPlayer</h3>
+<p>For matches and interactive play, <code>AlphaZeroPlayer</code> is a <code>RootParallelPlayer&lt;R, N, Puct, NnEvaluator&gt;</code> with <code>num_trees</code> trees. <code>0</code> means one per batch slot of the service. It is covered in <a href="#rootpar">§10</a>.</p>
+
+<!-- ============================================================ -->
+<h2 id="parallel">6. The parallelism model</h2>
+
+<p>The engine runs several kinds of parallelism at once. Only one of them uses locks on a hot path, and that is the network replicas.</p>
+<div class="table-wrap"><table>
+<tr><th>Level</th><th>Unit</th><th>Mechanism</th><th>Used by</th></tr>
+<tr><td>Game parallelism</td><td>Many independent games</td><td><code>run_parallel_games</code>: OS threads × cooperative game slots per thread</td><td>Self-play, arena matches</td></tr>
+<tr><td>Root parallelism</td><td>Many trees for one position</td><td><code>RootParallelPlayer</code>: K trees, root statistics summed by move</td><td>Matches and interactive play with one game</td></tr>
+<tr><td>Inference workers</td><td>Network replicas</td><td><code>InferenceService</code>: W threads, each draining a shared queue onto its replica</td><td>Everything that calls the network</td></tr>
+<tr><td>Training beside self-play</td><td>SGD and self-play</td><td><code>std::thread::scope</code>: self-play on a spawned thread, SGD on the caller's</td><td>The <code>train_during_self_play</code> knob, libtorch only</td></tr>
+</table></div>
+
+<h3>Why no virtual loss</h3>
+<p>The usual way to put many threads on one tree is virtual loss: a thread descending a path pretends it lost there, so other threads go elsewhere. That costs atomics on every node, and selections that see fake statistics.</p>
+<p>This engine never shares a tree. Each tree is single-threaded and has <strong>exactly one</strong> leaf in flight, so every selection uses true statistics. The GPU is still kept busy, because hundreds of games each contribute one leaf to the same batch.</p>
+<p>The cost: one game alone can use only one leaf per network round trip. Root parallelism (K trees) is the answer when only one game is being played.</p>
+
+<h3>A closed loop</h3>
+<p>A game's next request exists only after its last answer has come back. So:</p>
+<ul>
+  <li>the request queue never holds more than the games in flight;</li>
+  <li>throughput ≈ <em>games in flight ÷ round-trip time of one request</em>.</li>
+</ul>
+<p>This is why the number of games in flight is sized from the inference pipeline (<a href="#multiplexer">§8</a>).</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 430" role="img" aria-label="Thread topology. T self-play threads each run S game slots; every slot submits one request carrying its encoded state, a reply queue handle and its thread handle into one bounded lock-free request queue. W inference workers pop batches, evaluate them on their own model replica, push answers into each game's reply queue and unpark the game's thread. The trainer on the main thread owns the master weights and copies them into the replicas.">
+  <!-- self-play threads -->
+  <text class="h" x="20" y="22">self-play threads (T)</text>
+  <g>
+    <rect class="bx" x="20" y="34" width="250" height="96" rx="8"/>
+    <text class="h" x="32" y="52">thread 0</text>
+    <rect class="bx2" x="32" y="62" width="46" height="26" rx="4"/><text class="s" x="55" y="79" text-anchor="middle">game</text>
+    <rect class="bx2" x="84" y="62" width="46" height="26" rx="4"/><text class="s" x="107" y="79" text-anchor="middle">game</text>
+    <rect class="bx2" x="136" y="62" width="46" height="26" rx="4"/><text class="s" x="159" y="79" text-anchor="middle">game</text>
+    <text x="196" y="80">… S</text>
+    <text class="s" x="32" y="112">each: MctsSearch + NnEvaluator</text>
+    <text class="s" x="32" y="124">reply queue (cap 1)</text>
+  </g>
+  <g>
+    <rect class="bx" x="20" y="146" width="250" height="96" rx="8"/>
+    <text class="h" x="32" y="164">thread 1</text>
+    <rect class="bx2" x="32" y="174" width="46" height="26" rx="4"/><text class="s" x="55" y="191" text-anchor="middle">game</text>
+    <rect class="bx2" x="84" y="174" width="46" height="26" rx="4"/><text class="s" x="107" y="191" text-anchor="middle">game</text>
+    <rect class="bx2" x="136" y="174" width="46" height="26" rx="4"/><text class="s" x="159" y="191" text-anchor="middle">game</text>
+    <text x="196" y="192">… S</text>
+  </g>
+  <text x="145" y="268" text-anchor="middle">⋮  (T threads)</text>
+
+  <!-- request queue -->
+  <rect class="ac" x="340" y="96" width="190" height="96" rx="8"/>
+  <text class="h" x="435" y="118" text-anchor="middle">request queue</text>
+  <text x="435" y="138" text-anchor="middle">ArrayQueue (MPMC)</text>
+  <text class="s" x="435" y="156" text-anchor="middle">capacity max(4·B·W, 64)</text>
+  <text class="s" x="435" y="172" text-anchor="middle">lock-free, bounded</text>
+
+  <!-- inference workers -->
+  <text class="h" x="600" y="22">inference workers (W)</text>
+  <rect class="bx" x="600" y="34" width="280" height="80" rx="8"/>
+  <text class="h" x="612" y="54">worker 0 → replica 0</text>
+  <text class="s" x="612" y="72">pop ≤ B unique states, dedup</text>
+  <text class="s" x="612" y="86">evaluate_batch on its device</text>
+  <text class="s" x="612" y="100">push replies, unpark callers</text>
+  <rect class="bx" x="600" y="126" width="280" height="80" rx="8"/>
+  <text class="h" x="612" y="146">worker 1 → replica 1</text>
+  <text class="s" x="612" y="164">e.g. a 2nd worker on the same GPU</text>
+  <text class="s" x="612" y="178">overlaps its host work with</text>
+  <text class="s" x="612" y="192">worker 0's kernels</text>
+  <text x="740" y="230" text-anchor="middle">⋮</text>
+
+  <!-- trainer -->
+  <rect class="wn" x="600" y="300" width="280" height="96" rx="8"/>
+  <text class="h" x="612" y="322">trainer (main thread)</text>
+  <text class="s" x="612" y="340">master weights, AdamW, EWA</text>
+  <text class="s" x="612" y="356">train_steps, then publish():</text>
+  <text class="s" x="612" y="372">sync_workers copies master → replicas</text>
+
+  <!-- arrows -->
+  <line class="lna" x1="270" y1="100" x2="338" y2="128" marker-end="url(#arra)"/>
+  <line class="lna" x1="270" y1="196" x2="338" y2="160" marker-end="url(#arra)"/>
+  <text class="s at" x="300" y="88" text-anchor="middle">submit</text>
+  <line class="lna" x1="530" y1="128" x2="598" y2="80" marker-end="url(#arra)"/>
+  <line class="lna" x1="530" y1="160" x2="598" y2="166" marker-end="url(#arra)"/>
+  <text class="s at" x="566" y="104" text-anchor="middle">pop</text>
+  <path class="ln" d="M600,108 C 450,250 330,250 272,226" marker-end="url(#arr)"/>
+  <text class="s" x="440" y="258" text-anchor="middle">reply push + unpark(thread)</text>
+  <line class="lnd" x1="740" y1="300" x2="740" y2="244" marker-end="url(#arrm)"/>
+  <text class="s" x="748" y="276">vs.copy / Var::set</text>
+
+  <text class="s" x="20" y="320">request = { tag, state: [f32; G] by value,</text>
+  <text class="s" x="20" y="334">            reply_queue: Arc&lt;ArrayQueue&gt;, caller: Thread }</text>
+  <text class="s" x="20" y="356">T = self_play_threads (default: all cores but two)</text>
+  <text class="s" x="20" y="370">S = ⌈games_in_flight / T⌉ slots per thread</text>
+  <text class="s" x="20" y="384">B = infer_batch, W = infer_workers (default 2 per CUDA GPU)</text>
+</svg>
+<figcaption>Figure 5. Threads during self-play. Game threads and inference threads meet only at the two kinds of lock-free queue. The hand-off of weights from the trainer to the replicas is the one place where locks matter: the per-replica mutexes with libtorch (<a href="#weights">§12</a>).</figcaption>
+</figure>
+
+<!-- ============================================================ -->
+<h2 id="inference">7. The batched inference service</h2>
+<p class="file"><code>src/inference.rs</code></p>
+
+<p><code>InferenceService&lt;E, G, P, N&gt;</code> takes single-position requests from any number of threads and turns them into batched calls of a <code>BatchEvaluator</code>. That trait is the only interface between search and network:</p>
+<pre><code>fn evaluate_batch(&amp;self, worker_id: usize, states: &amp;[[f32; G]],
+                  out_policies: &amp;mut [[f32; P]], out_values: &amp;mut [[f32; N]]);</code></pre>
+<p>It is <code>Send + Sync</code>, and the <code>worker_id</code> selects the model replica. <code>NetEvaluator</code> implements it for both backends; <code>FnBatchEvaluator</code> wraps a closure for tests.</p>
+
+<h3>Shared state</h3>
+<p><code>ServiceShared</code>, shared by <code>Arc</code> between the service handle and its W worker threads, holds:</p>
+<ul>
+  <li>the evaluator and <code>max_batch_size</code>;</li>
+  <li><code>request_queue: ArrayQueue&lt;InferenceRequest&gt;</code> with capacity <code>max(4 × max_batch_size × W, 64)</code>;</li>
+  <li><code>stop</code> and <code>paused</code> flags;</li>
+  <li>one <code>worker_parked: AtomicBool</code> per worker;</li>
+  <li>one <code>Mutex&lt;WorkerStats&gt;</code> per worker. Only its own worker writes it; a reader of the statistics is the only other party.</li>
+</ul>
+<p>The workers are plain <code>std::thread::spawn</code>ed threads. <code>Drop</code> sets <code>stop</code>, wakes them all and joins them.</p>
+
+<h3>The client side</h3>
+<ul>
+  <li><code>client(max_in_flight)</code> creates a handle with its own <code>Arc&lt;ArrayQueue&lt;InferenceResponse&gt;&gt;</code> for replies.</li>
+  <li><code>submit(tag, state)</code> moves an <code>InferenceRequest</code> into the shared queue. The request holds the tag, the state by value, a clone of the reply-queue <code>Arc</code>, and <code>thread::current()</code> so the worker can wake the caller. If the queue is full, the client wakes the workers and retries with a crossbeam <code>Backoff</code>. The closed loop of <a href="#parallel">§6</a> makes this rare.</li>
+  <li><code>notify_service</code> wakes parked workers; <code>try_pop</code> fetches an answer; <code>wait_for_response</code> parks until one arrives.</li>
+</ul>
+
+<h3>The worker loop</h3>
+<p>Each worker allocates its buffers once:</p>
+<ul>
+  <li>request and index vectors of capacity <code>4 × max_batch_size</code>;</li>
+  <li>state, hash, policy and value buffers of capacity <code>max_batch_size</code>;</li>
+  <li>a "callers to wake" list.</li>
+</ul>
+<p>Then it loops:</p>
+<ol>
+  <li><strong>Pause.</strong> While <code>paused</code> is set, <code>park()</code>.</li>
+  <li><strong>Drain and deduplicate.</strong> Pop requests until it has <code>max_batch_size</code> distinct states or <code>4 × max_batch_size</code> requests. Each state is hashed (FNV-1a over the bit patterns, with <code>−0.0</code> treated as <code>0.0</code>) and compared with the batch's earlier hashes, then exactly. A duplicate only records which unique row answers it. Transpositions across games, such as many games in the same opening, cost one network row.</li>
+  <li><strong>Sleep if idle.</strong> If nothing was popped, run the sleep handshake below.</li>
+  <li><strong>Evaluate</strong> the <code>u</code> unique states in one <code>evaluate_batch</code> call, into the preallocated output buffers.</li>
+  <li><strong>Record statistics</strong> under the worker's own mutex: logical batch size, unique batch size, microseconds per request, request and evaluation counts.</li>
+  <li><strong>Deliver all answers first.</strong> Push every request's response into its reply queue, collecting each distinct caller thread once.</li>
+  <li><strong>Then wake</strong> each collected caller with one <code>unpark</code>. A thread running 100 games is woken once per batch, not 100 times, and it finds all its answers already there.</li>
+  <li><strong>Full reply queue.</strong> A response whose reply queue is full is kept aside and retried with <code>Backoff</code>, its caller being woken each time.</li>
+</ol>
+
+<h3>Sleeping without lost wake-ups</h3>
+<p>Workers and game threads sleep with <code>std::thread::park</code>. Its permit token makes an <code>unpark</code> that arrives <em>before</em> the <code>park</code> count: <code>park</code> then returns at once. That removes the classic lost wake-up of a condition variable, which forced the C++ predecessor into a 1 s timeout.</p>
+<p>The remaining race, a request pushed while the worker is deciding to sleep, is closed by an announce-then-recheck handshake on <code>SeqCst</code> atomics:</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 330" role="img" aria-label="Sleep handshake: the inference worker stores parked=true, re-checks that the queue is empty, then parks. A producer pushes a request, then swaps parked to false and unparks the worker if it was true. Either the worker sees the request in its re-check, or the producer sees parked=true and unparks; the park permit makes an early unpark harmless.">
+  <text class="h" x="130" y="24" text-anchor="middle">game thread (producer)</text>
+  <text class="h" x="450" y="24" text-anchor="middle">shared</text>
+  <text class="h" x="770" y="24" text-anchor="middle">inference worker</text>
+  <line class="grid" x1="130" y1="34" x2="130" y2="320"/>
+  <line class="grid" x1="450" y1="34" x2="450" y2="320"/>
+  <line class="grid" x1="770" y1="34" x2="770" y2="320"/>
+
+  <rect class="bx" x="660" y="50" width="220" height="30" rx="5"/><text class="m" x="770" y="70" text-anchor="middle">pop() → None</text>
+  <rect class="ac" x="660" y="92" width="220" height="30" rx="5"/><text class="m" x="770" y="112" text-anchor="middle">parked[i].store(true, SeqCst)</text>
+  <rect class="ac" x="660" y="134" width="220" height="30" rx="5"/><text class="m" x="770" y="154" text-anchor="middle">queue.is_empty()?</text>
+  <rect class="bx" x="660" y="176" width="220" height="30" rx="5"/><text class="m" x="770" y="196" text-anchor="middle">thread::park()</text>
+  <rect class="bx" x="660" y="270" width="220" height="30" rx="5"/><text class="m" x="770" y="290" text-anchor="middle">loop: drain the batch</text>
+
+  <rect class="bx" x="20" y="92" width="220" height="30" rx="5"/><text class="m" x="130" y="112" text-anchor="middle">queue.push(request)</text>
+  <rect class="ac" x="20" y="176" width="220" height="30" rx="5"/><text class="m" x="130" y="196" text-anchor="middle">parked[i].swap(false)</text>
+  <rect class="bx" x="20" y="218" width="220" height="30" rx="5"/><text class="m" x="130" y="238" text-anchor="middle">if it was true: unpark()</text>
+
+  <rect class="bx2" x="380" y="134" width="140" height="30" rx="5"/><text class="m" x="450" y="154" text-anchor="middle">request queue</text>
+  <line class="ln" x1="240" y1="107" x2="380" y2="140" marker-end="url(#arr)"/>
+  <line class="lnd" x1="660" y1="149" x2="522" y2="149" marker-end="url(#arrm)"/>
+  <text class="s" x="590" y="142" text-anchor="middle">re-check</text>
+  <path class="lna" d="M240,233 C 420,233 560,260 658,284" marker-end="url(#arra)"/>
+  <text class="s at" x="450" y="282" text-anchor="middle">unpark (permit kept if early)</text>
+  <line class="ln" x1="770" y1="206" x2="770" y2="268" marker-end="url(#arr)"/>
+  <text class="s" x="778" y="244">woken</text>
+</svg>
+<figcaption>Figure 6. Two sequentially consistent operations on each side: the worker writes <code>parked</code> and then reads the queue; the producer writes the queue and then reads <code>parked</code>. At least one side sees the other's write. Either the worker finds the request and does not sleep, or the producer finds the flag set and unparks it.</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Waking only as many workers as needed.</strong> <code>wake_one_worker</code> computes <code>needed = ⌈queue_len / max_batch_size⌉</code> and unparks at most that many parked workers. A flag is claimed by <code>swap(false)</code>, so two producers never wake the same worker twice. When every worker is busy the call costs a few atomic loads and no system call.</li>
+  <li><strong>Pause and resume.</strong> <code>pause_inference</code> sets a flag the workers read at the top of their loop. A batch already running finishes first, so the flag is <em>not</em> a barrier. The guarantee that no forward pass runs during a weight update comes from the call order (<a href="#iteration">§14</a>), and with libtorch also from the replica mutex. <code>resume_inference</code> clears the flag and unparks every worker.</li>
+  <li><strong>Statistics.</strong> <code>batch_size_stats</code>, <code>unique_batch_size_stats</code>, <code>dedup_savings_ratio</code>, <code>inference_time_stats</code> and <code>reset_stats</code> merge the per-worker records. <code>Statistics</code> keeps mean, standard deviation, minimum and maximum in O(1) memory with <code>f64</code> accumulators.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="multiplexer">8. Game multiplexing and self-play</h2>
+<p class="file"><code>run_parallel_games</code> in <code>src/matchup.rs</code>; <code>run_self_play_games</code> in <code>src/alphazero.rs</code></p>
+
+<p>Self-play and arena matches share one scheduler. A game is a <code>PollableSlot</code>:</p>
+<ul>
+  <li><code>poll_step</code> advances the game until it is waiting for the network (<code>Pending</code>) or finished (<code>Ready(output)</code>);</li>
+  <li><code>notify_pending</code> flushes its deferred wake-ups.</li>
+</ul>
+
+<h3>run_parallel_games</h3>
+<p>It receives the game count, an optional <code>stop</code> flag, the thread count, a slot cap per thread, and four closures: <code>init_worker</code>, <code>make_slot</code>, <code>reset_slot</code> and <code>record_output</code>. Each worker thread runs:</p>
+<ol>
+  <li><strong>Poll the active slots.</strong> A slot that finished a game records its output, then claims the next game index and resets itself in place. If none is left, it is removed (<code>swap_remove</code>).</li>
+  <li><strong>Fill up.</strong> While there are fewer slots than the cap and games remain, claim a game, make a slot and step it. This scales up only as far as is useful: a synchronous agent finishes its game in one <code>poll_step</code>, so a thread of CPU-only players never holds more than one slot.</li>
+  <li><strong>Sleep.</strong> When every slot is <code>Pending</code>, call each slot's <code>notify_pending</code> (one wake-up per batch's worth of requests), then <code>std::thread::park()</code>. The next batch's <code>unpark</code> brings the thread back to step 1, where slots whose answers have not arrived return <code>Pending</code> after one <code>try_pop</code>.</li>
+</ol>
+<p><strong>What the threads share.</strong> Game indices come from an <code>AtomicUsize</code> with <code>fetch_add(Relaxed)</code>. Once <code>stop</code> is set no new game is claimed. Workers run in <code>std::thread::scope</code>, so they borrow the caller's stack (the service, the config, the closures) without <code>Arc</code> or <code>'static</code> bounds. Each worker owns its state and returns it by value from <code>join</code>; the join is also what makes the <code>Relaxed</code> counters safe to read afterwards. With one worker, no thread is spawned at all.</p>
+
+<h3>Sizing self-play</h3>
+<p><code>run_self_play_games</code> sizes the pipeline from the service:</p>
+<ul>
+  <li><strong>Games in flight</strong>: the <code>games_in_flight</code> knob or, at 0, <code>min(2 × max_batch_size × W, total_games)</code>. Two batches per worker is enough for every worker to have one batch on the GPU and the next one queued. Outside continuous mode it is also capped by the games still needed. Always, it is capped by the request queue's capacity.</li>
+  <li><strong>Threads</strong>: <code>min(threads, in_flight)</code>. <code>AlphaZeroHyperparams::self_play_config</code> resolves a thread setting of 0 with <code>resolve_threads</code>: all cores but two, one for the inference worker and one for everything else. A <code>SelfPlayConfig</code> built by hand with 0 workers uses all cores.</li>
+  <li><strong>Slots per thread</strong>: <code>⌈in_flight / threads⌉</code>.</li>
+</ul>
+<p>Seeds are deterministic: the worker seed is <code>seed + worker × 0x9E37…</code>, and each slot mixes in <code>worker × 4096 + slot</code>.</p>
+<p>The game's outputs are <code>SlotOutput</code>s. A <code>Finished</code> game is recorded with its claim index, and the results are sorted back into game order at the end.</p>
+
+<h3>Arena matches use the same scheduler</h3>
+<p><code>run_multi_match</code> and <code>run_multi_match_with_openings</code> build a <code>MatchSlot</code> per round, with boxed players created from factories. They cap slots at 64 per thread and rotate seats (<code>seat = (participant + round) mod N</code>). Seeds come from a SplitMix64 mix of (base seed, round, participant), so a tournament's totals are identical for any number of threads. <code>MultiMatchSummary</code> counts per-seat wins, draws and partial ties, payoff sums and per-move latencies.</p>
+
+<!-- ============================================================ -->
+<h2 id="pool">9. Continuous self-play</h2>
+<p class="file"><code>SelfPlayPool</code> in <code>src/alphazero.rs</code></p>
+
+<p>If every game of an iteration starts together, the batches shrink at the end of the phase while the last, longest games finish, and the GPU idles. <code>SelfPlayPool</code> lets games run across iterations instead:</p>
+<ul>
+  <li><strong>A call returns exactly <code>total_games</code> finished games.</strong> When the needed number has finished (an <code>AtomicUsize</code> counted by the workers), the last of them sets the <code>stop</code> flag.</li>
+  <li><strong>Running games pause after their current move.</strong> Every slot reads <code>stop</code> after each move. A game that is still running returns <code>SlotExit::Paused(UnfinishedGame)</code>, which carries its <code>GameRecord</code>: finished episodes and the labelled-to-be turns of the current one. Its tree is <em>dropped</em>.</li>
+  <li><strong>The next call resumes them first.</strong> Claims <code>0..num_resumed</code> pop paused games from a <code>Mutex&lt;Vec&gt;</code>, taken once per resumed game. A resumed game searches with a fresh tree, so after a weight update its moves come from the new network only. Its earlier positions keep the targets they were searched with.</li>
+  <li><strong>Games that finish beyond the count wait in <code>pool.finished</code></strong> for the next call. <code>games_started</code> continues the rotation of the starting player.</li>
+  <li><strong><code>clear()</code> drops all games in progress</strong>, used when the network is replaced.</li>
+</ul>
+
+<figure>
+<svg class="d" viewBox="0 0 900 300" role="img" aria-label="Continuous self-play across two calls. In call n, games finish one after another; when the needed count has finished, the stop flag is set and the remaining games pause after their current move. Between the calls the trainer runs SGD and publishes. In call n+1 the paused games resume first with fresh trees, and new games start as slots free up.">
+  <rect class="bx2" x="60" y="34" width="360" height="236" rx="6"/>
+  <rect class="wn" x="430" y="34" width="60" height="236" rx="6"/>
+  <rect class="bx2" x="500" y="34" width="380" height="236" rx="6"/>
+  <text class="h" x="240" y="26" text-anchor="middle">pool.play(…) for iteration n</text>
+  <text class="h" x="460" y="26" text-anchor="middle">SGD</text>
+  <text class="h" x="690" y="26" text-anchor="middle">pool.play(…) for iteration n + 1</text>
+  <text class="s" x="460" y="160" text-anchor="middle" transform="rotate(-90 460 160)">train + publish</text>
+  <text class="s" x="20" y="64">slot 1</text><text class="s" x="20" y="104">slot 2</text><text class="s" x="20" y="144">slot 3</text><text class="s" x="20" y="184">slot 4</text><text class="s" x="20" y="224">slot 5</text>
+  <!-- call n -->
+  <rect class="okb" x="70" y="52" width="130" height="18" rx="3"/><text class="s" x="135" y="65" text-anchor="middle">A ✓</text>
+  <rect class="okb" x="204" y="52" width="150" height="18" rx="3"/><text class="s" x="279" y="65" text-anchor="middle">F ✓ (4th)</text>
+  <rect class="okb" x="70" y="92" width="210" height="18" rx="3"/><text class="s" x="175" y="105" text-anchor="middle">B ✓</text>
+  <rect class="ac" x="284" y="92" width="126" height="18" rx="3"/><text class="s" x="384" y="105" text-anchor="middle">G ‖</text>
+  <rect class="okb" x="70" y="132" width="250" height="18" rx="3"/><text class="s" x="195" y="145" text-anchor="middle">C ✓</text>
+  <rect class="ac" x="70" y="172" width="340" height="18" rx="3"/><text class="s" x="240" y="185" text-anchor="middle">D ‖ paused</text>
+  <rect class="ac" x="70" y="212" width="340" height="18" rx="3"/><text class="s" x="240" y="225" text-anchor="middle">E ‖ paused</text>
+  <line class="lna" x1="354" y1="40" x2="354" y2="262"/>
+  <text class="s at" x="350" y="258" text-anchor="end">stop set: 4 of 4 finished</text>
+  <!-- call n+1 -->
+  <rect class="ac" x="510" y="92" width="110" height="18" rx="3"/><text class="s" x="565" y="105" text-anchor="middle">G ✓</text>
+  <rect class="ac" x="510" y="172" width="190" height="18" rx="3"/><text class="s" x="605" y="185" text-anchor="middle">D ✓</text>
+  <rect class="ac" x="510" y="212" width="250" height="18" rx="3"/><text class="s" x="635" y="225" text-anchor="middle">E ✓</text>
+  <rect class="bx" x="510" y="52" width="340" height="18" rx="3"/><text class="s" x="680" y="65" text-anchor="middle">H (new) …</text>
+  <rect class="bx" x="510" y="132" width="230" height="18" rx="3"/><text class="s" x="625" y="145" text-anchor="middle">I (new) ✓</text>
+  <rect class="bx" x="624" y="92" width="226" height="18" rx="3"/><text class="s" x="737" y="105" text-anchor="middle">J (new) …</text>
+  <text class="s" x="510" y="258">resumed games (blue) start with a fresh tree on the new weights</text>
+</svg>
+<figcaption>Figure 7. Continuous self-play with <code>total_games = 4</code> and <code>games_in_flight = 5</code> (the automatic setting never exceeds <code>total_games</code>). In the first call A, B, C and F finish; D, E and G pause after their current move. While the trainer runs, nothing is played. The next call resumes D, E and G first, then fills the freed slots with new games. The network batches stay full until the stop flag; only the paused games' last move runs with shrinking batches.</figcaption>
+</figure>
+
+<div class="caveat">
+  <p><strong>Learning effects not measured yet.</strong> With <code>games_in_flight &gt; total_games</code> a game spans several iterations, so several weight updates. The playbook advises staying at or below twice <code>total_games</code> until that is measured. The throughput gain is measured: on a Mac M4 with libtorch on MPS, 8% more games per training minute at the automatic games in flight, and 18% with 2048 in flight at batch 1024.</p>
+</div>
+
+<!-- ============================================================ -->
+<h2 id="rootpar">10. Root parallelism</h2>
+<p class="file"><code>src/root_parallel.rs</code></p>
+
+<p>One game being played (an interactive move, a match) gives game parallelism nothing to work with. <code>RootParallelPlayer&lt;R, N, S, E&gt;</code> instead searches the same position with K independent trees and sums their root statistics. No locks or atomics are involved: each tree has its own seed, so its own move shuffle and its own Dirichlet noise.</p>
+<p><strong>Budgets</strong> (<code>RootParallelBudget</code>):</p>
+<ul>
+  <li><code>TotalSimulations(n)</code>: <code>n</code> split over the trees.</li>
+  <li><code>SimulationsPerThread(n)</code>: <code>n</code> on each tree.</li>
+  <li><code>MaxDuration(d)</code>: until the deadline. The clock is checked every 16 simulations, and every tree runs at least one.</li>
+</ul>
+<p><strong>Execution</strong> depends on the evaluator:</p>
+<ul>
+  <li><strong>Synchronous evaluator with K &gt; 1, or any <code>MaxDuration</code> budget</strong> (playouts, heuristics): one OS thread per tree inside <code>std::thread::scope</code>, each calling <code>run_simulations</code> or <code>simulate_once</code>.</li>
+  <li><strong>Asynchronous evaluator</strong> (<code>NnEvaluator</code>): no extra threads. The calling thread polls all K trees in turn, and each tree submits its pending leaf. One round therefore fills a network batch with up to K positions. Then the thread notifies the service and parks, the same pattern as <a href="#multiplexer">§8</a>.</li>
+</ul>
+<p><strong>Aggregation.</strong> Each tree shuffles its root moves, so child <code>i</code> is <em>not</em> the same move in every tree. <code>aggregated_root_children</code> matches children by move and sums visits and value sums (in <code>u64</code> and <code>f64</code>). The move is the most visited, ties broken by Q, or sampled by visits during the opening moves.</p>
+<p><strong>Advancing.</strong> Every tree then <code>advance</code>s by the chosen move, so each keeps its own subtree. <code>evaluate_root</code> runs the budget without playing, for the analysis view.</p>
+
+<!-- ============================================================ -->
+<h2 id="networks">11. Networks and backends</h2>
+<p class="file"><code>src/nn.rs</code> (candle), <code>src/nn_tch.rs</code> (libtorch), <code>src/backend.rs</code></p>
+
+<h3>Three architectures, two implementations</h3>
+<p><code>AlphaZeroNetConfig</code> is a serde enum. Its JSON is stored in each checkpoint's metadata (<code>checkpoints.rs</code>), so loading a file needs no architecture choice. Every network maps <code>[B, G]</code> to logits <code>[B, P]</code> and values <code>[B, N]</code> (tanh).</p>
+<div class="table-wrap"><table>
+<tr><th>Variant</th><th>Structure</th><th>For</th></tr>
+<tr><td><code>ResNet2d</code></td><td>3×3 conv stem, residual conv blocks with <code>GroupNorm(1, C)</code>, 1×1 conv policy and value heads with two fully connected layers each</td><td>Spatial boards where <code>G = C·H·W</code></td></tr>
+<tr><td><code>ResMlp</code></td><td>Linear stem with LayerNorm, residual MLP blocks, MLP heads</td><td>Any flat encoding (the generic default: 256 wide, 3 blocks)</td></tr>
+<tr><td><code>BlockNet</code></td><td>Cuts the board into identical rectangular blocks. One shared encoder embeds each block, a global residual MLP mixes the embeddings, and a shared per-block head emits each block's logits from its embedding plus a projected global context (one shared or one per block, <code>per_block_context</code>)</td><td>Boards made of identical sub-boards. Built from matrix multiplications only, so it runs at MLP speed on every backend</td></tr>
+</table></div>
+<p>Choices shared by all three:</p>
+<ul>
+  <li><strong>Zero-initialized final layers</strong> (<code>linear_zero</code>). An untrained network outputs uniform priors and value 0, a clean pure-search start. It also avoids saturated tanh values whose vanishing gradients would stall value learning.</li>
+  <li><strong>Per-sample normalization</strong> (GroupNorm and LayerNorm, never BatchNorm). A position gets the same output in a batch of 1 or of 1024, there is no train/eval mode, and every tensor is a learnable parameter in the checkpoint.</li>
+  <li><strong>Identical parameter names and shapes in both backends.</strong> A <code>.safetensors</code> file trained by one loads into the other.</li>
+  <li><strong><code>with_size(blocks, width)</code></strong> resizes the residual tower of a fresh network, from the knobs <code>net_blocks</code> and <code>net_width</code>.</li>
+</ul>
+
+<h3>Backend workarounds</h3>
+<ul>
+  <li><strong>candle LayerNorm.</strong> candle's fused LayerNorm kernel has no backward pass: gradients silently stopped at every norm. <code>nn.rs</code> defines a differentiable <code>LayerNorm</code> from primitive ops, with the same parameter names.</li>
+  <li><strong>libtorch GroupNorm on MPS.</strong> libtorch's fused group norm has no backward on Apple MPS. <code>GroupNorm1</code> computes <code>layer_norm</code> over (C, H, W) plus a per-channel affine, which is the same math.</li>
+  <li><strong>candle device identity.</strong> Every <code>Device::new_metal(0)</code> or <code>new_cuda(i)</code> call gets a new internal id, and tensors from different ids refuse to mix. All devices therefore come from one process-wide <code>OnceLock</code> cache (<code>CACHED_DEVICES</code>).</li>
+  <li><strong>candle on Metal</strong> crashes if two threads allocate and run kernels on one device at once. All candle Metal work holds a process-wide <code>METAL_LOCK</code>. It is re-entrant per thread through a <code>thread_local</code> flag, so nested helpers do not deadlock.</li>
+  <li><strong>libtorch on MPS</strong> likewise serializes every call behind <code>MPS_LOCK</code>.</li>
+</ul>
+
+<h3>Choosing backend and devices at runtime</h3>
+<ul>
+  <li><strong><code>Backend</code></strong> (<code>Candle</code> or <code>Tch</code>) and <strong><code>NnDevice { backend, gpu }</code></strong> are plain values. The backend is picked at runtime, and libtorch is compiled in only with the <code>tch</code> feature.</li>
+  <li><strong><code>NnDevice::replicas(workers)</code></strong> lays out the inference replicas:
+    <ul>
+      <li>CUDA: round-robin over the GPUs, several replicas per GPU allowed;</li>
+      <li>Apple GPU: one replica, since there is one device and its submissions are serialized;</li>
+      <li>CPU: one replica per worker.</li>
+    </ul></li>
+  <li><strong><code>NetEvaluator</code></strong> is an enum over <code>CandleEvaluator</code> and <code>TchEvaluator</code>. Dispatch is a <code>match</code>, not a trait object. Clones share weights.</li>
+</ul>
+
+<h3>One network call</h3>
+<ul>
+  <li><strong>libtorch</strong> (<code>evaluate_flat</code>):
+    <ol>
+      <li>Build the host tensor from the flat slice, outside any lock.</li>
+      <li>Lock the replica (and the MPS lock), copy the batch to the device, run the forward pass under <code>no_grad</code>, copy both outputs back.</li>
+      <li>Release the locks, then copy into the output arrays.</li>
+    </ol>
+    The device tensors are dropped inside the guards. A replica is blocked only while its device works.</li>
+  <li><strong>candle</strong>: the same steps on the replica's device, under the Metal guard where applicable.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="weights">12. Who owns the weights</h2>
+
+<p>The two backends differ in one respect that shapes the training schedule: whether the inference service evaluates on the trainer's own tensors.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 330" role="img" aria-label="Weight ownership. candle: inference replica 0 shares the trainer's VarMap storage, so SGD must not run while replica 0 serves; extra GPUs get copies. libtorch: the trainer's master model is separate from every inference replica, so SGD can update the master while the replicas serve, and publish copies master into each replica under its mutex.">
+  <!-- candle panel -->
+  <text class="h" x="20" y="22">candle</text>
+  <rect class="wn" x="20" y="36" width="190" height="92" rx="8"/>
+  <text class="h" x="32" y="56">trainer</text>
+  <text class="s" x="32" y="74">VarMap (master), AdamW</text>
+  <text class="s" x="32" y="88">EWA VarMap</text>
+  <rect class="bx" x="240" y="36" width="190" height="92" rx="8"/>
+  <text class="h" x="252" y="56">replica 0 (worker 0)</text>
+  <text class="s" x="252" y="74">the same Var storage</text>
+  <text class="s" x="252" y="88">device of the master</text>
+  <line class="ln" x1="210" y1="76" x2="240" y2="76"/><line class="ln" x1="210" y1="82" x2="240" y2="82"/>
+  <text class="s" x="225" y="104" text-anchor="middle">shared</text>
+  <rect class="bx2" x="240" y="168" width="190" height="62" rx="8"/>
+  <text class="h" x="252" y="188">replica 1.. (more workers)</text>
+  <text class="s" x="252" y="206">own VarMap per device</text>
+  <line class="lnd" x1="300" y1="128" x2="300" y2="166" marker-end="url(#arrm)"/>
+  <text class="s" x="308" y="152">to_device + Var::set (parallel)</text>
+  <rect class="bx2" x="20" y="252" width="410" height="66" rx="8"/>
+  <text x="32" y="274">SGD writes the tensors replica 0 reads:</text>
+  <text x="32" y="292">it must not overlap inference →</text>
+  <text class="m" x="32" y="309">pause → train_steps → publish → resume</text>
+
+  <!-- tch panel -->
+  <text class="h" x="470" y="22">libtorch (tch)</text>
+  <rect class="wn" x="470" y="36" width="190" height="104" rx="8"/>
+  <text class="h" x="482" y="56">trainer</text>
+  <text class="s" x="482" y="74">master: Arc&lt;Mutex&lt;TchModel&gt;&gt;</text>
+  <text class="s" x="482" y="88">AdamW (moments on device)</text>
+  <text class="s" x="482" y="102">EWA model (Box)</text>
+  <rect class="ac" x="700" y="36" width="180" height="48" rx="8"/>
+  <text class="h" x="712" y="56">replica 0</text>
+  <text class="s" x="712" y="72">its own copy, own mutex</text>
+  <rect class="ac" x="700" y="96" width="180" height="48" rx="8"/>
+  <text class="h" x="712" y="116">replica 1 …</text>
+  <text class="s" x="712" y="132">a copy, any GPU</text>
+  <line class="lna" x1="660" y1="70" x2="698" y2="60" marker-end="url(#arra)"/>
+  <line class="lna" x1="660" y1="100" x2="698" y2="118" marker-end="url(#arra)"/>
+  <text class="s at" x="680" y="160" text-anchor="middle">publish</text>
+  <rect class="bx2" x="470" y="182" width="410" height="136" rx="8"/>
+  <text x="482" y="204">sync_workers(): lock master, then for each replica:</text>
+  <text class="m" x="482" y="222">  lock replica → MPS lock → vs.copy(&amp;master.vs)</text>
+  <text x="482" y="244">A replica is locked only while it is copied;</text>
+  <text x="482" y="262">the others keep serving.</text>
+  <text x="482" y="284">SGD locks only the master, so it can run</text>
+  <text x="482" y="302">while every replica serves self-play.</text>
+</svg>
+<figcaption>Figure 8. With libtorch, <code>TchEvaluator::new</code> gives every replica its own copy, and <code>Backend::trains_beside_inference()</code> is true. A <em>standalone</em> evaluator (an opponent checkpoint, a play-tab network) has no trainer and evaluates on its master directly (<code>replicas[0]</code> is the master's <code>Arc</code>). <code>sync_workers</code> then skips it by pointer comparison.</figcaption>
+</figure>
+
+<p><strong>Lock order</strong> everywhere: master, then replica, then the MPS lock. <code>evaluate_flat</code> takes replica then MPS, and never the master while holding a replica, so no cycle exists. <code>save_safetensors</code>, <code>load_safetensors</code> and <code>reset_random_weights</code> act on the master and then <code>sync_workers</code>.</p>
+
+<!-- ============================================================ -->
+<h2 id="training">13. Replay buffer and training</h2>
+<p class="file"><code>src/training.rs</code>, <code>src/hyperparams.rs</code></p>
+
+<h3>ReplayBuffer</h3>
+<ul>
+  <li><strong>Storage.</strong> A ring of <code>TrainingPosition { state: [f32; G], policy: [f32; P], value: [f32; N] }</code> in one <code>Vec</code>. A position has no pointers and no allocation of its own. <code>push</code> appends until the capacity is reached, then overwrites the oldest at <code>write_pos</code>. The <code>Vec</code> pre-reserves up to 65,536 positions and grows to the capacity as it fills.</li>
+  <li><strong>Resizing.</strong> <code>set_capacity</code> straightens the ring (<code>rotate_left(write_pos)</code>) and drops the oldest positions when shrinking. That lets the capacity be a live knob.</li>
+  <li><strong>Held-out games.</strong> <code>add_games</code> holds out every 50th <em>game</em> as a whole, because positions of one game share its outcome. Their positions go to a <code>VecDeque</code> of at most 8,192 that is never trained on; it measures the loss on unseen positions.</li>
+  <li><strong>Symmetries at sampling time.</strong> A <code>Symmetry</code> is a pair of index permutations, one for the state and one for the policy. <code>sample_flat_batch</code> draws positions uniformly and applies a random member of the game's symmetry group while copying. The buffer never stores transformed copies; the 8 dihedral symmetries of a square board multiply the data at no memory cost. <code>dihedral_grid</code> and <code>from_cell_permutation</code> build common groups.</li>
+  <li><strong>Batches</strong> are written into three flat, reused <code>Vec&lt;f32&gt;</code>s: <code>B·G</code>, <code>B·P</code> and <code>B·N</code> floats.</li>
+  <li><strong>Persistence.</strong> <code>save</code> and <code>load</code> use a little-endian binary format: magic <code>MCTSRB01</code>, a header of <code>G, P, N</code>, capacity and counts, then raw <code>f32</code>s oldest first. <code>save</code> writes through an 8 MB buffer to a temporary file, calls <code>sync_all</code> and renames it over the target, so a crash never leaves half a file.</li>
+</ul>
+
+<h3>Loss and optimizer</h3>
+<ul>
+  <li><strong>Policy loss</strong>: cross-entropy <code>−Σ π · log_softmax(logits) / B</code>. The reported <code>policy_kl</code> subtracts the search policy's entropy, so its floor is 0.</li>
+  <li><strong>Value loss</strong>: squared error over the <em>known</em> targets. A <code>NaN</code> target is replaced by the detached prediction, so it adds neither loss nor gradient, and the sum is divided by the number of known targets.</li>
+  <li><strong>Optimizer</strong>: AdamW (β 0.9 / 0.999) with learning rate and weight decay set every iteration from the knobs. Changing the weight decay keeps the moment estimates.</li>
+  <li><strong>Exponentially weighted average (EWA)</strong> of the weights, kept in a second network and updated after every step with decay <code>1 − 1/ewa_window</code>. libtorch does it in place with <code>lerp_</code> under <code>no_grad</code>; candle with an affine update. <code>held_out_losses</code> evaluates the current and the averaged weights on the held-out positions, in chunks of 1,024. The gap estimates what a lower learning rate would gain right away.</li>
+</ul>
+
+<h3>The trainer API</h3>
+<p><code>AlphaZeroTrainer&lt;G, P, N&gt;</code> holds a backend-specific <code>TrainerImpl</code> (<code>CandleTrainer</code> or <code>TchTrainer</code>) plus three scratch vectors:</p>
+<div class="table-wrap"><table>
+<tr><th>Method</th><th>What it does</th></tr>
+<tr><td><code>build_inference_service(batch, devices)</code></td><td>A service whose replicas hold the trainer's weights, with one worker per replica (<a href="#weights">§12</a>)</td></tr>
+<tr><td><code>train_steps(buffer, batch, steps, rng)</code></td><td>Pure SGD: sample, forward, backward, AdamW step, EWA update. Returns the mean losses. The scratch vectors are moved out with <code>mem::take</code> and back afterwards, so no batch allocates</td></tr>
+<tr><td><code>publish(service)</code></td><td><code>service.evaluator().sync_workers()</code>: the new weights reach the replicas</td></tr>
+<tr><td><code>train_epoch(…)</code></td><td><code>pause_inference</code>, then <code>train_steps</code>, then <code>publish</code>, then <code>resume_inference</code>. It resumes even when training fails</td></tr>
+<tr><td><code>trains_beside_inference()</code></td><td>True for libtorch</td></tr>
+<tr><td><code>reset(service, lr, wd)</code></td><td>Fresh random weights, a new optimizer, the EWA restarted, the replicas synced, all under a pause</td></tr>
+<tr><td><code>save_checkpoint</code> / <code>load_checkpoint</code></td><td>safetensors plus the architecture in the metadata; loading restarts the EWA</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2 id="iteration">14. One training iteration</h2>
+<p class="file"><code>run_iteration</code> and <code>self_play_and_train</code> in <code>examples/train_alphazero.rs</code></p>
+
+<p>The driver repeats the same iteration:</p>
+<ol>
+  <li><strong>Settings.</strong> Read the knobs. Apply learning rate, weight decay, EWA window and buffer capacity to the trainer and buffer. Reset the service's statistics.</li>
+  <li><strong>Self-play and SGD</strong>, one after the other or overlapped (below). Self-play plays <code>games_per_iteration</code> finished games through the <code>SelfPlayPool</code>. The games enter the buffer with <code>add_games</code>, and the new weights are published.</li>
+  <li><strong>Held-out losses</strong> of the current and the EWA weights.</li>
+  <li><strong>Evaluation</strong> every <code>eval_every</code> iterations: argmax AlphaZero without noise, against configured opponents. It goes through the same inference service.</li>
+  <li><strong>Telemetry and checkpoint.</strong> Record losses, batch statistics, deduplication, inference latency, simulations per second and phase times. Save the live checkpoint, plus a numbered snapshot at the configured auto-save interval.</li>
+</ol>
+
+<h3>Sequential or overlapped</h3>
+<p>Overlap is used only when three conditions hold (<code>overlaps</code>):</p>
+<ul>
+  <li>the <code>train_during_self_play</code> knob is on;</li>
+  <li>the backend trains beside inference, which means libtorch;</li>
+  <li>the buffer already holds positions.</li>
+</ul>
+
+<figure>
+<svg class="d" viewBox="0 0 900 280" role="img" aria-label="Iteration timeline. Sequential: self-play with weights W, then SGD on a buffer that includes these games, then publish, then the next self-play with the new weights. Overlapped: self-play runs on a spawned thread with weights W while SGD runs on the main thread on the buffer without this iteration's games; after both finish, the games are added and the new weights published. The iteration is shorter by the SGD time, and the games use weights one iteration older.">
+  <text class="h" x="20" y="26">sequential (train_epoch)</text>
+  <text class="s" x="20" y="58">main thread</text>
+  <rect class="ac" x="110" y="42" width="400" height="26" rx="4"/><text x="310" y="60" text-anchor="middle">self-play n on W</text>
+  <rect class="bx2" x="512" y="42" width="16" height="26"/>
+  <rect class="wn" x="530" y="42" width="130" height="26" rx="4"/><text x="595" y="60" text-anchor="middle">SGD → W′</text>
+  <line class="lna" x1="664" y1="36" x2="664" y2="74"/><text class="s at" x="668" y="34">publish</text>
+  <rect class="ac" x="670" y="42" width="210" height="26" rx="4"/><text x="775" y="60" text-anchor="middle">self-play n+1 on W′ …</text>
+  <text class="s" x="524" y="88" text-anchor="end">add games</text>
+  <text class="s" x="595" y="88" text-anchor="middle">inference paused</text>
+
+  <text class="h" x="20" y="132">overlapped (train_during_self_play)</text>
+  <text class="s" x="20" y="164">spawned</text>
+  <rect class="ac" x="110" y="148" width="400" height="26" rx="4"/><text x="310" y="166" text-anchor="middle">self-play n on W</text>
+  <rect class="ac" x="532" y="148" width="348" height="26" rx="4"/><text x="706" y="166" text-anchor="middle">self-play n+1 on W′ …</text>
+  <text class="s" x="20" y="204">main thread</text>
+  <rect class="wn" x="110" y="188" width="130" height="26" rx="4"/><text x="175" y="206" text-anchor="middle">SGD → W′</text>
+  <line class="lnd" x1="244" y1="201" x2="508" y2="201"/><text class="s" x="376" y="196" text-anchor="middle">join (waits for self-play)</text>
+  <rect class="bx2" x="512" y="188" width="16" height="26"/>
+  <line class="lna" x1="530" y1="142" x2="530" y2="220"/><text class="s at" x="534" y="234">publish W′</text>
+  <rect class="wn" x="532" y="188" width="130" height="26" rx="4"/><text x="597" y="206" text-anchor="middle">SGD → W″</text>
+  <text class="s" x="110" y="234">trains on the buffer without games n</text>
+  <text class="s" x="520" y="254" text-anchor="middle">add games n</text>
+  <line class="ln" x1="664" y1="252" x2="880" y2="252" marker-end="url(#arr)"/>
+  <text class="s" x="772" y="270" text-anchor="middle">iteration n+1 starts ≈ one SGD phase earlier</text>
+</svg>
+<figcaption>Figure 9. The two schedules of <code>self_play_and_train</code>. In sequence, <code>train_epoch</code> pauses inference around the SGD. Overlapped, self-play runs on a <code>thread::scope</code>-spawned thread and the SGD stays on the caller's thread. The new weights are published after the join, when no request is in flight. A game of iteration <code>n</code> therefore plays with weights one iteration older than in sequence, as in the original AlphaZero, where self-play and training run independently.</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Panics.</strong> If the self-play thread panics, the join re-raises the panic (<code>resume_unwind</code>) on the main thread.</li>
+  <li><strong>Phase times.</strong> <code>train_ms</code> is wall time minus self-play time, so overlapped it shows only the SGD time not hidden behind self-play. The iteration-time chart and the engine sweep's SGD column keep their sums right.</li>
+  <li><strong>One GPU stream.</strong> Both threads launch kernels on the same GPU's default stream; tch 0.22 has no stream API. The kernels queue behind each other instead of running side by side, but the SGD fills the gaps self-play leaves. An inference call's copy back to the host waits for SGD kernels queued before it, so self-play gets somewhat slower. What counts is games per training minute.</li>
+</ul>
+<div class="caveat">
+  <p><strong>Not measured yet.</strong> The overlap's speed gain is to be measured on CUDA. On Apple GPUs it cannot show, because all MPS work is serialized behind one lock. Its effect on learning, through the one-iteration weight lag, is also unmeasured.</p>
+</div>
+
+<h3>Measured throughput</h3>
+<p>From <code>docs/playbooks/engine-tuning.md</code>. These numbers are what the defaults rest on. They were measured on Ultimate TTT with the block networks; other games and networks shift the absolute values.</p>
+<div class="table-wrap"><table>
+<tr><th>Finding</th><th>Measurement</th></tr>
+<tr><td>A network call has a large fixed cost, so batches should be large</td><td>Mac M4, libtorch on MPS: 1.16 ms for 16 positions, 1.56 ms for 512, 2.39 ms for 1,024</td></tr>
+<tr><td>Two inference workers per CUDA GPU overlap host and device work</td><td>RTX A4000: 152k sims/s with 1 worker, 217k with 2, 162k with 4, 82k with 8</td></tr>
+<tr><td>Fewer, larger SGD steps are faster at the same samples</td><td>A4000, about 205k samples per iteration: 800 × 256 took 15.6 s, 200 × 1024 took 4.2 s</td></tr>
+<tr><td>Tuning the engine shortened an iteration about 3×</td><td>A4000: 57 s → 19 s (self-play 17–27 s → 12 s, SGD 15.6 s → 4.3 s, evaluation every 10th iteration)</td></tr>
+<tr><td>More games per iteration keep batches full</td><td>A40, 200 sims: 321k sims/s at 1,024 games; 469k with 2,048 games, SGD 400 × 1024 and 7 threads</td></tr>
+<tr><td>30–40% GPU and about 25% CPU utilization are normal for this design</td><td>Run 4 on the A4000: self-play 80% of wall time at 27% CPU and 39% GPU</td></tr>
+</table></div>
+<p>libtorch's OpenMP pool must be limited to one thread (<code>OMP_NUM_THREADS=1</code>, set by the container's launcher). Otherwise every inference call spins one thread per host core and self-play runs 6–7× slower.</p>
+
+<!-- ============================================================ -->
+<h2 id="sync">15. Synchronization inventory</h2>
+
+<p>Every synchronization primitive in the engine modules. The search trees themselves have none. The table is ordered from the hot path outwards.</p>
+<div class="table-wrap"><table>
+<tr><th>Primitive</th><th>Where</th><th>Purpose</th><th>Contention</th></tr>
+<tr><td><code>ArrayQueue&lt;InferenceRequest&gt;</code></td><td><code>inference.rs</code></td><td>Shared request queue: many producers, W consumers; bounded, lock-free</td><td>Hot path; atomic operations only</td></tr>
+<tr><td><code>Arc&lt;ArrayQueue&lt;InferenceResponse&gt;&gt;</code></td><td><code>inference.rs</code></td><td>Reply queue per client: one consumer, W producers</td><td>Hot path; capacity 1 per search</td></tr>
+<tr><td><code>thread::park</code> / <code>Thread::unpark</code></td><td><code>inference.rs</code>, <code>matchup.rs</code>, <code>mcts.rs</code>, <code>root_parallel.rs</code></td><td>Sleeping and waking game and worker threads; the permit token makes an early <code>unpark</code> count</td><td>One wake per thread per batch</td></tr>
+<tr><td><code>AtomicBool worker_parked[i]</code></td><td><code>inference.rs</code></td><td>Announce-then-recheck sleep handshake (<code>SeqCst</code>); <code>swap</code> claims the wake-up</td><td>Read on every wake request</td></tr>
+<tr><td><code>AtomicBool stop</code>, <code>paused</code></td><td><code>inference.rs</code></td><td>Service shutdown, pause between batches (<code>Acquire</code>/<code>Release</code>)</td><td>Once per worker loop</td></tr>
+<tr><td><code>crossbeam_utils::Backoff</code></td><td><code>inference.rs</code></td><td>Spin, then yield, when a queue is full</td><td>Rare (closed loop)</td></tr>
+<tr><td><code>Mutex&lt;WorkerStats&gt;</code> per worker</td><td><code>inference.rs</code></td><td>Batch and latency statistics</td><td>Its worker, once per batch; a statistics reader</td></tr>
+<tr><td><code>AtomicUsize next_game_id</code></td><td><code>matchup.rs</code></td><td>Claiming game indices (<code>Relaxed</code>)</td><td>Once per game</td></tr>
+<tr><td><code>AtomicBool stop</code>, <code>AtomicUsize finished_now</code></td><td><code>alphazero.rs</code></td><td>Continuous self-play: stop claiming new games and pause the running ones (<code>Relaxed</code>)</td><td>Once per game, and one load per move</td></tr>
+<tr><td><code>Mutex&lt;Vec&lt;UnfinishedGame&gt;&gt;</code></td><td><code>alphazero.rs</code></td><td>Handing paused games to whichever slot claims them</td><td>Once per resumed game</td></tr>
+<tr><td><code>std::thread::scope</code></td><td><code>matchup.rs</code>, <code>root_parallel.rs</code>, <code>nn.rs</code>, the driver</td><td>Borrowing threads: game workers, root-parallel trees, candle replica sync, self-play beside SGD. The join provides happens-before for the <code>Relaxed</code> counters</td><td>None</td></tr>
+<tr><td><code>std::thread::spawn</code></td><td><code>inference.rs</code></td><td>Long-lived inference workers, joined in <code>Drop</code></td><td>None</td></tr>
+<tr><td><code>Arc&lt;Mutex&lt;TchModel&gt;&gt;</code></td><td><code>nn_tch.rs</code></td><td>libtorch master and each replica; lock order master → replica → MPS</td><td>Replica: its worker, plus <code>publish</code> once per iteration. Master: the trainer</td></tr>
+<tr><td><code>static MPS_LOCK: Mutex&lt;()&gt;</code></td><td><code>nn_tch.rs</code></td><td>Serializes all libtorch work on Apple MPS</td><td>All MPS calls (Mac only)</td></tr>
+<tr><td><code>static METAL_LOCK</code> + <code>thread_local!</code> flag</td><td><code>nn.rs</code></td><td>Serializes candle Metal work, re-entrant per thread</td><td>All candle Metal calls (Mac only)</td></tr>
+<tr><td><code>OnceLock&lt;Vec&lt;Device&gt;&gt;</code></td><td><code>nn.rs</code></td><td>One cached candle <code>Device</code> per GPU, so device ids match</td><td>Initialized once</td></tr>
+<tr><td>candle <code>VarMap</code>'s internal mutex</td><td><code>nn.rs</code>, <code>training.rs</code></td><td>Locked by candle replica sync and by the EWA update</td><td>Once per step or sync</td></tr>
+</table></div>
+
+<p><strong>Ordering rules.</strong> Only the sleep handshake needs <code>SeqCst</code>, a Dekker-style pair of a store followed by a load on each side. The pause and stop flags use <code>Acquire</code>/<code>Release</code>. The game counters are <code>Relaxed</code>: they need atomicity, not ordering, and their results are read after a <code>join</code>.</p>
+
+<!-- ============================================================ -->
+<h2 id="memory">16. Memory management summary</h2>
+
+<div class="table-wrap"><table>
+<tr><th>Object</th><th>Allocation</th><th>Lifetime and reuse</th></tr>
+<tr><td>Tree nodes</td><td>Two <code>Vec&lt;Node&gt;</code> arenas per search, 20 B per node; <code>sims × 16</code> (≥ 256) reserved per arena</td><td>Bump-allocated by expansion; <code>advance_to</code> compacts the surviving subtree; <code>clear</code> and <code>reset</code> keep the capacity for as long as the search lives</td></tr>
+<tr><td>Self-play slot (search, evaluator, record)</td><td>Created when a worker first needs another slot</td><td>Lives for one self-play call (one iteration) and plays game after game through <code>begin</code> / <code>MctsSearch::reset</code>; the next call allocates new slots</td></tr>
+<tr><td>Paused game</td><td><code>UnfinishedGame</code>: position plus <code>GameRecord</code></td><td>Kept in the pool between calls; its tree is dropped and rebuilt</td></tr>
+<tr><td>Traversal buffers</td><td><code>path_buf</code> (capacity 64), <code>move_buf</code> (capacity 32) per search</td><td>Cleared each simulation, never freed</td></tr>
+<tr><td>Positions in flight</td><td><code>[f32; G]</code> on the stack, moved by value into the queue slot</td><td>No heap allocation per request; the request clones an <code>Arc</code> and a <code>Thread</code> handle (reference counts only)</td></tr>
+<tr><td>Request and reply queues</td><td><code>ArrayQueue</code> slots allocated when the queue is built</td><td>Reused for the life of the service or client</td></tr>
+<tr><td>Inference worker buffers</td><td>Batch, hash, index, output and wake lists, sized from <code>max_batch_size</code></td><td>Allocated once per worker thread and cleared after each batch</td></tr>
+<tr><td>Replay buffer</td><td><code>capacity × (G + P + N) × 4</code> bytes, one contiguous <code>Vec</code></td><td>A ring that overwrites the oldest; for example <code>G = 324, P = 81, N = 2</code> is 1.6 KB per position, so 100,000 positions take 163 MB</td></tr>
+<tr><td>Held-out positions</td><td><code>VecDeque</code>, at most 8,192</td><td>Oldest dropped first</td></tr>
+<tr><td>Training batch</td><td>Three flat <code>Vec&lt;f32&gt;</code>s in the trainer</td><td>Taken out and put back by <code>train_steps</code>; no allocation per step</td></tr>
+<tr><td>Weights on the GPU</td><td>Master + AdamW moments (2×) + EWA copy + one copy per libtorch replica</td><td>With libtorch and two workers on one GPU that is about 6× the parameter bytes. With candle, replica 0 shares the master</td></tr>
+<tr><td>Self-play results</td><td><code>Vec&lt;TrainingPosition&gt;</code> per call</td><td>Copied into the replay buffer, then dropped</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2 id="other">17. Other engines and utilities</h2>
+<ul>
+  <li><strong><code>minimax.rs</code></strong>:
+    <ul>
+      <li><code>MinimaxPlayer</code>: depth-limited Negamax with alpha-beta for two-player zero-sum games, exact Max<sup>n</sup> for one or three or more players. Generic over a monomorphized <code>HeuristicEvaluator</code>. Terminal scores dominate heuristic ones and prefer quick wins.</li>
+      <li><code>root_move_scores</code>: an exact score for every root move, with a full window.</li>
+      <li><code>TreeMinimaxPlayer</code>: iterative deepening on the generational arena with 12-byte nodes. Budgets are <code>FixedDepth</code>, <code>MaxEvaluations</code> or <code>MaxDuration</code>. An expired budget unwinds through <code>?</code> with a <code>SearchAborted</code> sentinel; a better root move completed at the aborted depth is kept; deepening stops once the whole tree is solved.</li>
+    </ul></li>
+  <li><strong><code>matchup.rs</code></strong>:
+    <ul>
+      <li><code>play_match</code> and <code>play_match_observed</code> play single games with per-seat timing.</li>
+      <li><code>RandomPlayer</code> plays uniformly random legal moves.</li>
+      <li><code>random_openings</code> makes seeded opening positions, which give deterministic engines varied games.</li>
+      <li>The tournament runners are described in <a href="#multiplexer">§8</a>.</li>
+    </ul></li>
+  <li><strong><code>statistics.rs</code></strong>: an online mean, standard deviation, minimum and maximum, mergeable with <code>join</code>.</li>
+  <li><strong><code>checkpoints.rs</code></strong>:
+    <ul>
+      <li>Locates files in <code>checkpoints/</code> or <code>$MCTS_CHECKPOINT_DIR</code> and sanitizes names.</li>
+      <li><code>write_net_config</code> writes the architecture JSON into the safetensors header. Tensor offsets are relative to the header's end, so the tensor data is untouched.</li>
+      <li><code>net_config</code> reads it back, or for old files finds the game preset whose tensor shapes match.</li>
+      <li><code>widen_policy_context</code> converts a <code>BlockNet</code> checkpoint to per-block contexts without changing its function.</li>
+    </ul></li>
+  <li><strong><code>hyperparams.rs</code></strong>: <code>AlphaZeroHyperparams</code> holds the self-play, SGD, network-size and evaluation settings. <code>self_play_config(seed)</code> derives the <code>SelfPlayConfig</code> of one iteration, and <code>resolve_threads</code> turns a thread setting of 0 into all cores but two (at least 2).</li>
+</ul>
+
+<h3>Configuration structs and their defaults</h3>
+<div class="table-wrap"><table>
+<tr><th>Struct</th><th>Configures</th><th>Defaults</th></tr>
+<tr><td><code>AlphaZeroHyperparams::GENERIC</code></td><td>Everything a training run varies; the lab's knobs</td><td>128 games per iteration, 64 simulations per move, 4 opening moves, Dirichlet α 0.3 / ε 0.25, PUCT 19 652 / 1.25, FPU absolute 0, SGD 100 steps × 128, learning rate 1e-3, weight decay 1e-4, buffer 100,000, EWA window 2,000, <code>train_during_self_play</code> off, 40 evaluation games. Threads and games in flight 0 = automatic</td></tr>
+<tr><td><code>SelfPlayConfig</code></td><td>One self-play call</td><td>From <code>self_play_config(seed)</code>; built by hand: 4 opening moves, Dirichlet 0.3 / 0.25, arena <code>sims × 16</code> (≥ 256), no value blending, <code>γ = 1</code></td></tr>
+<tr><td><code>AlphaZeroConfig</code></td><td><code>AlphaZeroPlayer</code> in matches and play</td><td><code>num_trees</code> (0 = batch size), simulations per tree, Dirichlet 0.3 / 0.15, arena per tree <code>sims × 16</code> (≥ 256)</td></tr>
+<tr><td><code>MctsConfig</code></td><td><code>MctsPlayer</code></td><td>Simulations, no opening sampling, arena <code>sims × 16</code></td></tr>
+<tr><td><code>RootParallelConfig</code></td><td><code>RootParallelPlayer</code></td><td>Budget; arena per tree <code>total × 8</code> or <code>sims × 16</code>, at least 2,048; 65,536 for a time budget</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2 id="build">18. Build, backends and deployment</h2>
+<ul>
+  <li><strong>Cargo features</strong>:
+    <ul>
+      <li><code>metal</code>, <code>cuda</code>, <code>cudnn</code> and <code>accelerate</code> enable candle's accelerators;</li>
+      <li><code>tch</code> adds libtorch through tch-rs 0.22 and needs libtorch 2.9 (with <code>LIBTORCH_BYPASS_VERSION_CHECK=1</code> for 2.9.x patch releases).</li>
+    </ul>
+    One binary can contain both backends and switch between them at runtime.</li>
+  <li><strong><code>build.rs</code></strong> embeds libtorch's library directory as an rpath, so binaries need no <code>LD_LIBRARY_PATH</code>. On Linux it also forces <code>libtorch_cuda</code> into the link (<code>--no-as-needed</code>). Nothing references its symbols, so the linker would drop it, and libtorch would then report no GPU.</li>
+  <li><strong>Docker</strong> (the production target, run on RunPod CUDA pods):
+    <ul>
+      <li>based on <code>nvidia/cuda:12.8.1-devel-ubuntu24.04</code>;</li>
+      <li>Rust 1.99.1 and libtorch 2.9.1 for CUDA 12.8 baked in;</li>
+      <li><code>CUDA_COMPUTE_CAP=80</code>, so candle's kernels compile to PTX for Ampere and newer GPUs JIT-compile it;</li>
+      <li><code>tini</code> as PID 1;</li>
+      <li>the toolchain and source are kept, so <code>mcts-build</code> rebuilds on the pod in a minute or two.</li>
+    </ul></li>
+  <li><strong>Defaults the driver picks</strong>:
+    <ul>
+      <li>libtorch when compiled in;</li>
+      <li>inference batch 512;</li>
+      <li>two inference workers per CUDA GPU;</li>
+      <li>self-play threads: all cores but two.</li>
+    </ul>
+    On pods the usable core count is the cgroup quota, not <code>nproc</code>.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="not-covered">19. Not covered here</h2>
+<p>These modules build on the engine above but are game-specific or belong to the Browser Lab:</p>
+<div class="table-wrap"><table>
+<tr><th>Module</th><th>What it is</th></tr>
+<tr><td><code>src/games/*</code></td><td>Nim, Tic-Tac-Toe, Ultimate TTT, Rubik's cube (with beam search), a twist puzzle</td></tr>
+<tr><td><code>telemetry.rs</code></td><td>The lab's HTTP server and live knobs: a <code>TelemetryHub</code> behind <code>Arc&lt;Mutex&lt;…&gt;&gt;</code>, one thread per connection</td></tr>
+<tr><td><code>experiments.rs</code></td><td>Queued lab experiments, each with its own trainer, buffer and inference service</td></tr>
+<tr><td><code>elo.rs</code>, <code>opponents.rs</code></td><td>Anchored Elo ratings, evaluation opponent specifications</td></tr>
+<tr><td><code>play.rs</code>, <code>play_cube.rs</code>, <code>utttai.rs</code></td><td>The Play tab: playable games, move analysis</td></tr>
+<tr><td><code>utilization.rs</code></td><td>CPU and GPU sampling per lab phase</td></tr>
+<tr><td><code>examples/*</code> other than <code>train_alphazero.rs</code></td><td>Benchmarks (<code>bench_mcts</code>, <code>bench_nn</code>, <code>profile_pipeline</code>) and the cube trainer and solver</td></tr>
+</table></div>
+
+
+</main>
+</body>
+</html>
