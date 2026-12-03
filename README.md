@@ -130,5 +130,9 @@ The **Rubik's cube** is a one-player game in the lab: live training and experime
 game, with the cube's own settings (discount γ, first and last round, move budget) next to the shared knobs, and
 are evaluated in noise-free round games (game score, solve rate per round) instead of opponents.
 In the Play tab the cube is drawn in 3D (drag to turn the view): turn faces with the buttons or
-keys, scramble it, and let AlphaZero solve it step by step (⏭) or on its own (▶), with the
-network's prior, the search share and the expected moves to solved for every move.
+keys, scramble it at random or with a scramble in standard notation (`R U2 F' …`, e.g. the one
+you applied to a real cube), and let a network solve it step by step (⏭) or on its own (▶). The
+**Beam** solver searches a whole solution with a beam search guided by the network (width and
+ranking as in `bench_rubiks`, by default 1024 × `mix0.4`) and solves any cube the network has
+learned; **MCTS** searches move by move and shows the network's prior, the search share and the
+expected moves to solved for every move, but only solves short scrambles.

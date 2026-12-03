@@ -20,7 +20,8 @@
   .cb-moves button.best { border-color: var(--amber); color: var(--amber); }
   .cb-history { display: flex; flex-wrap: wrap; gap: 3px; font: 0.76rem monospace; margin-top: 6px; }
   .cb-history span { padding: 1px 5px; border-radius: 3px; background: var(--panel-alt); border: 1px solid var(--border); }
-  .cb-history span.scramble { color: var(--muted); }
+  .cb-history span.scramble, .cb-history span.done { color: var(--muted); }
+  .cb-history span.next { border-color: var(--amber); color: var(--amber); font-weight: 700; }
   .cb-bar { height: 8px; border-radius: 3px; background: var(--accent); }
 </style>
   <div class="cb-layout">
@@ -29,6 +30,7 @@
       <p class="hint" style="margin:0 0 6px;">
         Drag to turn the view. Turn faces with the buttons or keys (U D L R F B, with Shift for the primed, counter-clockwise turn).
         With the solver on, AlphaZero thinks about the cube on the screen: ⏭ plays its move, ▶ solves the cube move by move.
+        MCTS searches move by move and solves short scrambles; Beam searches a whole solution and solves any cube the network has learned.
       </p>
       <div class="pl-row">
         <label title="Quarter turns of the scramble (the round of the round game)">Scramble <input type="number" id="cb-depth" value="6" min="1" max="40"> turns</label>
@@ -37,12 +39,23 @@
         <button class="btn secondary" onclick="cbUndo()" title="Take back the last turn">↶ Undo</button>
         <button class="btn secondary" onclick="cbResetView()" title="Default view">👁</button>
       </div>
+      <div class="pl-row">
+        <input type="text" id="cb-notation" placeholder="Your scramble, e.g. R U2 F' L D' B2" style="flex:1;min-width:12em"
+               onkeydown="if (event.key === 'Enter') cbSetNotation()"
+               title="Standard notation: U D L R F B, ' for counter-clockwise, 2 for a half turn; scramble from white on top, green in front">
+        <button class="btn secondary" onclick="cbSetNotation()" title="Start from the solved cube and apply this scramble">Set</button>
+      </div>
       <div id="cb-stage" class="cb-stage"><div id="cb-scene" class="cb-scene"></div></div>
       <div class="cb-moves" id="cb-moves"></div>
       <div class="pl-row">
         <label><input type="checkbox" id="cb-solver" checked onchange="cbThink()"> Solver</label>
         AlphaZero <select id="cb-ckpt" onchange="cbThink()"></select>
-        <label>sims <input type="number" id="cb-sims" value="800" min="1" step="100" onchange="cbThink()"></label>
+        <select id="cb-mode" onchange="cbModeChanged()" title="MCTS: one search per move. Beam: a whole solution, by beam search guided by the network">
+          <option value="beam">Beam</option><option value="mcts">MCTS</option>
+        </select>
+        <label class="cb-mcts">sims <input type="number" id="cb-sims" value="800" min="1" step="100" onchange="cbThink()"></label>
+        <label class="cb-beam" title="Cubes the beam keeps per step: wider finds shorter solutions and solves more, but takes longer">width <input type="number" id="cb-width" value="1024" min="1" max="65536" step="256" onchange="cbThink()"></label>
+        <label class="cb-beam" title="How the beam ranks cubes: value, policy, top<k> (e.g. top4) or mix<weight> (ln value + weight × path log-probability)">ranking <input type="text" id="cb-ranking" value="mix0.4" size="7" onchange="cbThink()"></label>
         <button class="btn secondary" id="cb-auto" onclick="cbToggleAuto()" title="Solve: play the solver's moves one after another">▶</button>
         <button class="btn secondary" onclick="cbPlayShown()" title="Play the solver's move">⏭</button>
         <label title="Pause between solver moves">Delay <input type="number" id="cb-delay" value="400" min="0" step="100"> ms</label>
@@ -52,12 +65,17 @@
 
     <div class="card">
       <h2><span>Solver</span><span id="cb-meta" style="font-size:0.75rem;color:var(--muted)"></span></h2>
-      <p class="hint" style="margin:0 0 8px;">
+      <p class="hint cb-beam" style="margin:0 0 8px;">
+        The solution the beam search found from the cube it was asked about: played moves dimmed, the next one marked.
+        Turn the cube off the solution and it searches again.
+      </p>
+      <p class="hint cb-mcts" style="margin:0 0 8px;">
         Per move: the network's prior, the share of the search, and the moves to solved the search expects after it
         (from its value γ<sup>moves</sup>, the network's distance estimate). The solver plays the most searched move.
       </p>
       <div id="cb-summary" style="font-size:0.9rem;margin-bottom:8px;"></div>
-      <table>
+      <div class="cb-history cb-beam" id="cb-solution" style="margin-bottom:8px;"></div>
+      <table class="cb-mcts">
         <thead><tr><th style="text-align:left">Move</th><th>Prior</th><th style="width:35%">Search</th><th>Visits</th><th>Moves to solved</th></tr></thead>
         <tbody id="cb-cands"></tbody>
       </table>
@@ -75,7 +93,8 @@ const CB = {
   geometry: null,
   cubies: null,       // [{ el, pos }]
   stickerEls: [],
-  analysis: null,
+  analysis: null,     // what the solver shows: an MCTS analysis, or the beam's next move
+  plan: null,         // the beam's last answer: { key, base (the moves it solved from), beam }
   view: { rx: -28, ry: -38 },
   auto: false,
   animating: false,
@@ -95,7 +114,7 @@ async function cubeActivated() {
     cbBuildMoveButtons();
     cbBindView();
     cbApply(data);
-    cbThink();
+    cbModeChanged();
   }
   cbFillCheckpoints();
 }
@@ -225,10 +244,10 @@ function cbMovesLeft() {
   return Math.max(0, CB.budget - (CB.moves.length - CB.scrambled));
 }
 
-async function cbRequest(engine) {
+async function cbRequest(engine, beam) {
   const res = await fetch('/api/play', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ game: 'rubiks', moves: CB.moves, moves_left: Math.min(255, cbMovesLeft()), engine, seed: CB.seed + CB.moves.length }),
+    body: JSON.stringify({ game: 'rubiks', moves: CB.moves, moves_left: Math.min(255, cbMovesLeft()), engine, beam, seed: CB.seed + CB.moves.length }),
   });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || res.statusText);
@@ -249,20 +268,60 @@ function cbEngine() {
            sims: parseInt(document.getElementById('cb-sims').value, 10) || 800 };
 }
 
+// The beam search's options, or null in MCTS mode.
+function cbBeam() {
+  if (document.getElementById('cb-mode').value !== 'beam') return null;
+  return { width: parseInt(document.getElementById('cb-width').value, 10) || 1024,
+           ranking: document.getElementById('cb-ranking').value.trim() || 'mix0.4' };
+}
+
+function cbModeChanged() {
+  const beam = !!cbBeam();
+  document.querySelectorAll('.cb-beam').forEach(el => el.classList.toggle('hidden', !beam));
+  document.querySelectorAll('.cb-mcts').forEach(el => el.classList.toggle('hidden', beam));
+  cbThink();
+}
+
+// How many moves of the beam's solution the cube has made, if it is still on it (else null).
+function cbPlanStep(key) {
+  const p = CB.plan;
+  if (!p || p.key !== key) return null;
+  const path = [...p.base, ...(p.beam.solution || [])];
+  if (CB.moves.length < p.base.length || CB.moves.length > path.length) return null;
+  return CB.moves.every((mv, i) => mv === path[i]) ? CB.moves.length - p.base.length : null;
+}
+
 // Lets the solver think about the cube on the screen; with ▶ on, plays its move after the delay.
+// The beam searches once and is then followed for as long as the cube stays on its solution.
 async function cbThink() {
   const token = ++CB.token;
   CB.analysis = null;
   cbRenderAnalysis();
   const engine = cbEngine();
   if (!engine || CB.solved || !cbMovesLeft()) { cbStatus(); if (CB.auto) cbSetAuto(false); return; }
-  cbSetStatus('🤔 thinking...', 'var(--amber)');
+  const beam = cbBeam();
+  const key = JSON.stringify([engine.checkpoint, beam]);
   try {
-    const data = await cbRequest(engine);
-    if (token !== CB.token) return;
-    CB.analysis = data.analysis;
+    if (beam) {
+      let step = cbPlanStep(key);
+      if (step == null) {
+        cbSetStatus(`🔎 searching a solution (width ${beam.width})...`, 'var(--amber)');
+        const data = await cbRequest(engine, beam);
+        if (token !== CB.token) return;
+        CB.plan = { key, base: [...CB.moves], beam: data.beam };
+        step = 0;
+      }
+      const solution = CB.plan.beam.solution;
+      CB.analysis = { plan: CB.plan, step, chosen: solution ? solution[step] : null };
+    } else {
+      cbSetStatus('🤔 thinking...', 'var(--amber)');
+      const data = await cbRequest(engine);
+      if (token !== CB.token) return;
+      CB.analysis = data.analysis;
+    }
     cbRenderAnalysis();
     cbStatus();
+    if (CB.auto && CB.analysis.chosen == null) cbSetAuto(false);
     if (CB.auto) {
       await cbSleep(parseInt(document.getElementById('cb-delay').value, 10) || 0);
       if (token === CB.token && CB.auto) cbPlayShown();
@@ -294,7 +353,7 @@ function cbHumanMove(mv) {
 }
 
 function cbPlayShown() {
-  if (CB.analysis && !CB.animating) cbTurn(CB.analysis.chosen, 260);
+  if (CB.analysis && CB.analysis.chosen != null && !CB.animating) cbTurn(CB.analysis.chosen, 260);
 }
 
 function cbSetAuto(on) {
@@ -330,6 +389,26 @@ async function cbScramble() {
   CB.seed = Math.floor(Math.random() * 1e9);
   cbSetAuto(false);
   cbApply(data);
+  cbThink();
+}
+
+// Starts from the solved cube and applies a scramble in standard notation (`R U2 F' …`): quarter and
+// half turns of the six faces, as scrambles for a real cube are written.
+async function cbSetNotation() {
+  const moves = [];
+  for (const token of document.getElementById('cb-notation').value.trim().split(/\s+/).filter(Boolean)) {
+    const m = /^([UDLRFB])(2'?|'|’|)$/.exec(token);
+    if (!m) { cbSetStatus(`⚠ unknown move ${token}: only U D L R F B, with ' or 2`, 'var(--rose)'); return; }
+    const mv = CB_FACE_NAMES.indexOf(m[1]) * 2 + (m[2] === "'" || m[2] === '’' ? 1 : 0);
+    moves.push(mv);
+    if (m[2].startsWith('2')) moves.push(mv);
+  }
+  cbSetAuto(false);
+  CB.moves = moves;
+  CB.scrambled = moves.length;
+  CB.budget = 100;
+  CB.seed = Math.floor(Math.random() * 1e9);
+  cbApply(await cbRequest(null));
   cbThink();
 }
 
@@ -383,13 +462,25 @@ function cbRenderHistory() {
 function cbRenderAnalysis() {
   const a = CB.analysis;
   document.querySelectorAll('#cb-moves button').forEach(b => b.classList.toggle('best', !!a && Number(b.dataset.mv) === a.chosen));
+  const names = CB.geometry.moves.map(([n]) => n);
+  if (a && a.plan) {
+    const b = a.plan.beam;
+    document.getElementById('cb-meta').textContent = `${b.engine} · ${(b.evaluations / 1e6).toFixed(1)}M evaluations · ${(b.millis / 1000).toFixed(1)} s`;
+    document.getElementById('cb-summary').innerHTML = b.solution
+      ? `Solution in <b>${b.solution.length}</b> moves · next <b>${names[a.chosen]}</b> · ${b.solution.length - a.step} to go`
+      : `No solution within ${cbMovesLeft()} moves; try a wider beam`;
+    document.getElementById('cb-solution').innerHTML = (b.solution || [])
+      .map((mv, i) => `<span class="${i < a.step ? 'done' : i === a.step ? 'next' : ''}">${names[mv]}</span>`).join('');
+    document.getElementById('cb-cands').innerHTML = '';
+    return;
+  }
+  document.getElementById('cb-solution').innerHTML = '';
   document.getElementById('cb-meta').textContent = a ? `${a.engine} · ${a.millis.toFixed(0)} ms` : '';
   if (!a) {
     document.getElementById('cb-summary').textContent = '';
     document.getElementById('cb-cands').innerHTML = '';
     return;
   }
-  const names = CB.geometry.moves.map(([n]) => n);
   document.getElementById('cb-summary').innerHTML = `Plays <b>${names[a.chosen]}</b> · `
     + (a.distance == null ? 'no solve in sight' : `≈ <b>${a.distance.toFixed(1)}</b> moves to solved`)
     + ` <span class="hint">(value ${a.value.toFixed(3)})</span>`;

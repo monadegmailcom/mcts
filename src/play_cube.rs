@@ -3,7 +3,9 @@
 //! Stateless like [`crate::play`]: the browser keeps the moves made from the solved cube (scramble
 //! and turns) and sends them with every request; the server returns the stickers to draw, the
 //! cube's geometry, and optionally an AlphaZero analysis of the position: per move the network's
-//! prior, the search's visits and value, and the move it plays.
+//! prior, the search's visits and value, and the move it plays. With `beam`, the network guides a
+//! beam search instead ([`crate::games::rubiks_beam`]), which returns a whole solution: it solves
+//! cubes far beyond what the MCTS solves.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::alphazero::{AlphaZeroGame, NnEvaluator};
 use crate::backend::NetEvaluator;
 use crate::game::PlayerIndex;
+use crate::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve};
 use crate::games::rubiks_cube::{
     INPUT_SIZE, MOVE_NAMES, NO_MOVE, NUM_MOVES, NUM_STICKERS, POLICY_SIZE, RubiksCube, RubiksGame, RubiksMove, RubiksState,
     move_axis, sticker_geometry,
@@ -39,7 +42,22 @@ pub struct CubePlayRequest {
     pub engine: Option<OpponentSpec>,
     #[serde(default)]
     pub seed: u64,
+    /// Solve by beam search with the engine's network instead of analysing the next move.
+    #[serde(default)]
+    pub beam: Option<BeamRequest>,
 }
+
+/// The beam search of a [`CubePlayRequest`].
+#[derive(Debug, Deserialize)]
+pub struct BeamRequest {
+    /// Cubes kept per step.
+    pub width: usize,
+    /// How the cubes are ranked: `value`, `policy`, `top<k>` or `mix<weight>` (see [`BeamRanking`]).
+    pub ranking: String,
+}
+
+/// Largest beam width a request may ask for: about 700k network evaluations per step.
+const MAX_BEAM_WIDTH: usize = 65_536;
 
 const fn default_moves_left() -> u8 {
     100
@@ -52,6 +70,17 @@ pub struct CubeResponse {
     pub solved: bool,
     pub geometry: Geometry,
     pub analysis: Option<CubeAnalysis>,
+    pub beam: Option<CubeBeam>,
+}
+
+/// A beam search's answer.
+#[derive(Debug, Serialize)]
+pub struct CubeBeam {
+    pub engine: String,
+    /// The moves to the solved cube (`None`: none found within the moves left).
+    pub solution: Option<Vec<RubiksMove>>,
+    pub evaluations: u64,
+    pub millis: f64,
 }
 
 /// Everything needed to draw the cube and animate its moves.
@@ -114,14 +143,33 @@ pub fn respond(
         return Err(format!("invalid move {bad}"));
     }
     let state = RubiksState::after_moves(&req.moves, req.moves_left);
-    let analysis = match &req.engine {
-        Some(OpponentSpec::AlphaZero { checkpoint, sims }) if !state.is_solved() && state.remaining_steps > 0 => {
-            Some(analyse(state, network(checkpoint)?.as_ref(), *sims, discount, req.seed, checkpoint))
-        }
-        Some(OpponentSpec::AlphaZero { .. }) | None => None,
+    let (mut analysis, mut beam) = (None, None);
+    match &req.engine {
+        Some(OpponentSpec::AlphaZero { checkpoint, sims }) if !state.is_solved() && state.remaining_steps > 0 => match &req.beam {
+            Some(b) => {
+                let ranking: BeamRanking = b.ranking.parse()?;
+                let search = BeamSearch { width: b.width.clamp(1, MAX_BEAM_WIDTH), ranking, max_batch: 8192 };
+                beam = Some(solve(state, network(checkpoint)?.evaluator(), search, checkpoint));
+            }
+            None => analysis = Some(analyse(state, network(checkpoint)?.as_ref(), *sims, discount, req.seed, checkpoint)),
+        },
+        Some(OpponentSpec::AlphaZero { .. }) | None => {}
         Some(other) => return Err(format!("{} cannot solve the cube; use an AlphaZero network", other.label())),
-    };
-    Ok(CubeResponse { stickers: state.stickers.to_vec(), solved: state.is_solved(), geometry: Geometry::new(), analysis })
+    }
+    Ok(CubeResponse { stickers: state.stickers.to_vec(), solved: state.is_solved(), geometry: Geometry::new(), analysis, beam })
+}
+
+/// Solves `state` within its remaining moves by beam search.
+fn solve<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1>>(state: RubiksState, evaluator: &E, search: BeamSearch, checkpoint: &str) -> CubeBeam {
+    let start = Instant::now();
+    let task = BeamTask { stickers: state.stickers, budget: state.remaining_steps as usize };
+    let (mut solutions, evaluations) = beam_solve(evaluator, &[task], search);
+    CubeBeam {
+        engine: format!("Beam {} × {} · {}", search.width, search.ranking, if checkpoint.is_empty() { "live" } else { checkpoint }),
+        solution: solutions.pop().flatten(),
+        evaluations,
+        millis: start.elapsed().as_secs_f64() * 1000.0,
+    }
 }
 
 fn analyse<E>(
@@ -191,6 +239,7 @@ mod tests {
             moves_left: 2,
             engine: Some(OpponentSpec::AlphaZero { checkpoint: "live".into(), sims: 400 }),
             seed: 1,
+            beam: None,
         };
         let state = RubiksState::after_moves(&req.moves, req.moves_left);
         assert!(!state.is_solved());
@@ -204,8 +253,17 @@ mod tests {
         let geometry = Geometry::new();
         assert_eq!(geometry.stickers.len(), 54);
         assert_eq!(geometry.moves[0], ("U", [0, 1, 0]));
-        let solved = respond(&CubePlayRequest { moves: vec![6, 7], moves_left: 5, engine: None, seed: 0 }, 0.9, |_| unreachable!()).unwrap();
+        let solved = respond(&CubePlayRequest { moves: vec![6, 7], moves_left: 5, engine: None, seed: 0, beam: None }, 0.9, |_| unreachable!()).unwrap();
         assert!(solved.solved && solved.analysis.is_none());
-        assert!(respond(&CubePlayRequest { moves: vec![12], moves_left: 5, engine: None, seed: 0 }, 0.9, |_| unreachable!()).is_err());
+        assert!(respond(&CubePlayRequest { moves: vec![12], moves_left: 5, engine: None, seed: 0, beam: None }, 0.9, |_| unreachable!()).is_err());
+
+        // The beam returns the whole solution, `U' R'`; even blind, a wide beam keeps every cube.
+        let search = BeamSearch { width: 64, ranking: BeamRanking::Mix(0.4), max_batch: 256 };
+        let beam = solve(RubiksState::after_moves(&[6, 0], 2), service.evaluator(), search, "live");
+        assert_eq!(beam.solution, Some(vec![1, 7]));
+        assert!(beam.evaluations > 0);
+        let engine = Some(OpponentSpec::AlphaZero { checkpoint: "live".into(), sims: 1 });
+        let req = CubePlayRequest { moves: vec![6, 0], moves_left: 2, engine, seed: 0, beam: Some(BeamRequest { width: 64, ranking: "best".into() }) };
+        assert!(respond(&req, 0.9, |_| unreachable!()).is_err());
     }
 }
