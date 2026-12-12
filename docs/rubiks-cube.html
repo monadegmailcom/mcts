@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rubik's Cube Add-on</title>
+<style>
+:root {
+  --bg: #fbfbf9; --fg: #1d1f23; --muted: #5d636e; --line: #d9dbe0; --surface: #ffffff;
+  --code-bg: #f1f2f4; --accent: #0a63c2; --accent-soft: #e3effc; --warn: #a15c00; --warn-soft: #fdf1df;
+  --ok: #1d7a46; --ok-soft: #e2f4ea;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171a; --fg: #e4e6ea; --muted: #a0a6b0; --line: #353a42; --surface: #1d2025;
+    --code-bg: #24282e; --accent: #6cb1ff; --accent-soft: #1b3150; --warn: #f0b45c; --warn-soft: #3a2c16;
+    --ok: #6fd49b; --ok-soft: #173326;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171a; --fg: #e4e6ea; --muted: #a0a6b0; --line: #353a42; --surface: #1d2025;
+  --code-bg: #24282e; --accent: #6cb1ff; --accent-soft: #1b3150; --warn: #f0b45c; --warn-soft: #3a2c16;
+  --ok: #6fd49b; --ok-soft: #173326;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+}
+main { max-width: 940px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.01em; }
+h2 { font-size: 1.45rem; margin: 56px 0 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+h3 { font-size: 1.1rem; margin: 32px 0 8px; }
+h4 { font-size: 1rem; margin: 22px 0 6px; }
+p, ul, ol { margin: 0 0 14px; }
+li { margin: 3px 0; }
+a { color: var(--accent); }
+code { font: 0.86em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code-bg); padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; line-height: 1.45; margin: 0 0 16px; }
+pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+.lede { font-size: 1.08rem; color: var(--muted); margin-bottom: 20px; }
+.meta { font-size: 0.85rem; color: var(--muted); }
+.box { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 14px 18px; margin: 18px 0; }
+.box > :last-child { margin-bottom: 0; }
+.note { border-left: 4px solid var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 10px 14px; margin: 16px 0; }
+.note > :last-child { margin-bottom: 0; }
+.caveat { border-left: 4px solid var(--warn); background: var(--warn-soft); border-radius: 6px; padding: 10px 14px; margin: 16px 0; }
+.caveat > :last-child { margin-bottom: 0; }
+.table-wrap { overflow-x: auto; margin: 0 0 18px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+th { font-weight: 600; background: var(--code-bg); }
+td.num, th.num { text-align: right; white-space: nowrap; }
+nav.toc { columns: 2; column-gap: 32px; font-size: 0.93rem; }
+nav.toc ol { margin: 0; padding-left: 22px; }
+nav.toc li { break-inside: avoid; }
+@media (max-width: 640px) { nav.toc { columns: 1; } h1 { font-size: 1.6rem; } }
+figure { margin: 22px 0 26px; }
+figure svg { display: block; width: 100%; height: auto; max-width: 100%; color: var(--fg); }
+figcaption { font-size: 0.87rem; color: var(--muted); margin-top: 8px; }
+.file { font-size: 0.85rem; color: var(--muted); margin: -4px 0 10px; }
+/* Diagram styling: page CSS applies to inline SVG. */
+svg.d text { fill: currentColor; font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+svg.d text.m { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+svg.d text.s { font-size: 10.5px; fill: var(--muted); }
+svg.d text.h { font-weight: 600; font-size: 12.5px; }
+svg.d .bx { fill: var(--surface); stroke: currentColor; stroke-width: 1.2; }
+svg.d .bx2 { fill: var(--code-bg); stroke: var(--line); stroke-width: 1; }
+svg.d .ac { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+svg.d .wn { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1.3; }
+svg.d .okb { fill: var(--ok-soft); stroke: var(--ok); stroke-width: 1.3; }
+svg.d .ln { stroke: currentColor; stroke-width: 1.3; fill: none; }
+svg.d .lna { stroke: var(--accent); stroke-width: 1.8; fill: none; }
+svg.d .lnd { stroke: var(--muted); stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+svg.d .grid { stroke: var(--line); stroke-width: 1; fill: none; }
+svg.d text.at { fill: var(--accent); }
+svg.d text.wt { fill: var(--warn); }
+.defs { position: absolute; width: 0; height: 0; overflow: hidden; color: var(--fg); }
+.defs .mk { fill: currentColor; }
+.defs .mka { fill: var(--accent); }
+.defs .mkm { fill: var(--muted); }
+.pill { display: inline-block; font-size: 0.75rem; padding: 1px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-weight: 600; vertical-align: 1px; }
+</style>
+</head>
+<body>
+<svg class="defs" aria-hidden="true" focusable="false">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mka" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arrm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkm" d="M0,0 L10,5 L0,10 z"/></marker>
+  </defs>
+</svg>
+<main>
+
+<header>
+  <h1>The Rubik's Cube on the Engine</h1>
+  <p class="lede">An add-on to the <a href="architecture.html">engine architecture page</a>. The 3 × 3 × 3 cube is a one-player puzzle, so it changes more of the pipeline than a board game does: values are discounted distances, a game is a chain of rounds of rising difficulty, failed rounds can be kept out of the value training, and a beam search over the network's value solves cubes that self-play cannot and feeds them back as training data.</p>
+  <p class="meta">Describes <code>main</code> at commit <code>3d0608e</code> (December 12, 2026). Run history lives in <code>docs/playbooks/rubiks-cube.md</code> and <code>docs/vertex-ai.md</code>; this page cites them where they explain a design choice. The Browser Lab's cube page is out of scope.</p>
+</header>
+
+<div class="box">
+  <p><strong>What the cube changes, in five points.</strong></p>
+  <ol>
+    <li><strong>One player, payoff 1 or 0, discounted.</strong> Solved pays 1, running out of moves pays 0. With a per-move discount γ in both search and labels, the network learns <code>γ^(moves to solved)</code>, a distance estimate.</li>
+    <li><strong>A 56-byte state and turns generated at compile time.</strong> All twelve quarter turns are sticker permutations derived from 3D rotations in a <code>const</code> block, so no permutation table was typed by hand.</li>
+    <li><strong>A curriculum game.</strong> A game is a chain of rounds: round <code>n</code> is a cube scrambled with <code>n</code> quarter turns. Solving it leads to round <code>n + 1</code>, failing ends the game. Self-play skips the rounds the network has mastered.</li>
+    <li><strong>A wide residual MLP on one-hot stickers.</strong> 324 inputs, 6 blocks of 1024, about 13.5M parameters. Convolutions don't fit a cube's surface, and no symmetries are used.</li>
+    <li><strong>Expert iteration through beam search.</strong> A beam search ranked by the network solves far deeper cubes than the move-by-move MCTS. Its solutions become training positions, so the network learns from cubes its own search fails.</li>
+  </ol>
+</div>
+
+<nav class="toc" aria-label="Contents">
+<ol>
+  <li><a href="#state">The puzzle in the engine</a></li>
+  <li><a href="#values">Values: solved, failed and discounted</a></li>
+  <li><a href="#rounds">The round game</a></li>
+  <li><a href="#network">Input encoding and network</a></li>
+  <li><a href="#benchmark">The evaluation benchmark</a></li>
+  <li><a href="#failed">Failed rounds without value labels</a></li>
+  <li><a href="#beam">Beam search</a></li>
+  <li><a href="#expert">Expert iteration in train_rubiks</a></li>
+  <li><a href="#tools">Solvers, benchmarks and the toy puzzle</a></li>
+  <li><a href="#defaults">Defaults</a></li>
+  <li><a href="#results">What the runs showed</a></li>
+  <li><a href="#codemap">Code map</a></li>
+</ol>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="state">1. The puzzle in the engine</h2>
+<p class="file"><code>src/games/rubiks_cube.rs</code></p>
+
+<h3>Moves and state</h3>
+<div class="table-wrap"><table>
+<tr><th>Item</th><th>Definition</th></tr>
+<tr><td><code>RubiksMove</code></td><td><code>u8</code> in <code>0..12</code>: <code>2 · face + (0 clockwise, 1 counter-clockwise)</code>, faces in the order U, D, L, R, F, B (<code>MOVE_NAMES</code>). The inverse is <code>mv ^ 1</code> (<code>inverse_move</code>). Quarter-turn metric: a half turn is two moves</td></tr>
+<tr><td><code>RubiksState</code> (56 B, <code>Copy</code>)</td><td><code>stickers: [u8; 54]</code> (face-major, 9 per face, value = color), <code>remaining_steps: u8</code> (the move budget left), <code>last_move: u8</code> (<code>NO_MOVE</code> = 12 at the start). The test <code>rubiks_state_fits_in_single_64_byte_cache_line</code> pins the size</td></tr>
+<tr><td><code>SOLVED_STICKERS</code></td><td>Sticker <code>i</code> has color <code>i / 9</code>: every face shows its own color</td></tr>
+</table></div>
+
+<h3>Quarter turns from 3D geometry, at compile time</h3>
+<p><code>MOVE_PERMS: [[u8; 54]; 12]</code> is computed in a <code>const</code> block, so the twelve tables exist before the program runs and no index was typed by hand.</p>
+<ol>
+  <li><strong>Every sticker gets coordinates.</strong> <code>sticker_3d</code> gives each of the 54 stickers the position of its cubie in <code>{−1, 0, 1}³</code> (x right, y up, z front) and the outward normal of its face (<code>FACE_NORMALS</code>).</li>
+  <li><strong>A turn rotates one layer.</strong> For face normal <code>n</code>, the stickers with <code>pos · n = 1</code> rotate 90° clockwise as seen from outside: <code>rotate_cw_90</code> applies Rodrigues' formula <code>(v · n) n + v × n</code> to both position and normal.</li>
+  <li><strong>Find where it lands.</strong> The rotated (position, normal) pair is looked up among the 54 stickers. The clockwise table gets <code>cw[dst] = src</code>, the counter-clockwise one <code>ccw[src] = dst</code>; a failed lookup is a compile error through <code>assert!</code>.</li>
+  <li><strong>Apply as a gather.</strong> <code>apply_move_stickers</code> computes <code>next[i] = current[perm[i]]</code>: 54 byte loads from a fixed table, which the compiler can turn into a few byte shuffles.</li>
+</ol>
+<p>Tests check that every turn has order 4 and its exact inverse, that <code>R U R' U'</code> has order 6 and <code>R U</code> order 105, and that the superflip is an involution.</p>
+
+<h3>Rules</h3>
+<ul>
+  <li><strong>Legal moves.</strong> All 12, except the inverse of <code>last_move</code>: undoing the previous turn is never useful, so the branching factor is 11 after the first move. None when the cube is solved or the budget is used up.</li>
+  <li><strong><code>apply</code></strong> permutes the stickers, decrements <code>remaining_steps</code> and records <code>last_move</code>.</li>
+  <li><strong><code>status</code></strong>: solved gives <code>Terminal([1.0])</code>, a used-up budget <code>Terminal([0.0])</code>, otherwise <code>Ongoing</code>. <code>N = 1</code>, so the engine needs no sign flipping.</li>
+  <li><strong>Scrambles.</strong> <code>RubiksState::scrambled</code> draws random quarter turns but never <code>X X'</code> (an undo) or <code>X X X</code> (one turn the long way), then resets <code>last_move</code> so the solver sees only the cube. <code>RoundGame::round</code> draws again if the scramble happened to return to solved.</li>
+  <li><strong>Notation.</strong> <code>parse_singmaster</code> reads sequences like <code>R U R' U'</code>; <code>R2</code> becomes two quarter turns.</li>
+  <li><strong><code>StickerMatchHeuristic</code></strong> (stickers on their solved face, mapped to <code>[−1, 1]</code>) exists only for Minimax and rollout baselines in tests.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="values">2. Values: solved, failed and discounted</h2>
+<p class="file"><code>MctsSearch::with_discount</code> and <code>backpropagate</code> in <code>src/mcts.rs</code>; <code>SelfPlayConfig::discount</code> and <code>finish_episode</code> in <code>src/alphazero.rs</code></p>
+
+<p>The discount is a generic engine feature (default <code>1.0</code>: none) that exists for puzzles. The cube sets it through <code>RubiksSettings::discount</code> (γ = 0.9 by default) and it applies in two places:</p>
+<ul>
+  <li><strong>Search.</strong> <code>backpropagate</code> multiplies the leaf's payoff by γ for every move above the leaf. A solve found one move deeper is worth γ times as much, so the search prefers short solutions.</li>
+  <li><strong>Labels.</strong> <code>finish_episode</code> gives the position <code>k</code> moves before the end of its episode the value target <code>γ^k × payoff</code>. If <code>value_q_weight</code> is set, the blended search value is <code>γ × root_q</code>, the value one move later discounted once.</li>
+</ul>
+<p>So the network learns <code>γ^(moves to solved)</code> for cubes the search solves, and the value is a distance on a log scale.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 230" role="img" aria-label="Value labels with gamma 0.9. A round solved in 5 moves labels its positions 0.59, 0.66, 0.73, 0.81 and 0.90, rising toward the solved cube, which is terminal and worth 1. A failed round labels every position 0, or, with fail_values=0, no value at all (NaN), keeping only the policy target.">
+  <text class="h" x="20" y="30">Round solved in 5 moves (γ = 0.9)</text>
+  <rect class="bx" x="20" y="42" width="110" height="44" rx="5"/><text class="m" x="75" y="62" text-anchor="middle">γ⁵ = 0.59</text><text class="s" x="75" y="78" text-anchor="middle">scrambled cube</text>
+  <rect class="bx" x="160" y="42" width="110" height="44" rx="5"/><text class="m" x="215" y="68" text-anchor="middle">γ⁴ = 0.66</text>
+  <rect class="bx" x="300" y="42" width="110" height="44" rx="5"/><text class="m" x="355" y="68" text-anchor="middle">γ³ = 0.73</text>
+  <rect class="bx" x="440" y="42" width="110" height="44" rx="5"/><text class="m" x="495" y="68" text-anchor="middle">γ² = 0.81</text>
+  <rect class="bx" x="580" y="42" width="110" height="44" rx="5"/><text class="m" x="635" y="68" text-anchor="middle">γ¹ = 0.90</text>
+  <rect class="okb" x="720" y="42" width="160" height="44" rx="5"/><text class="h" x="800" y="62" text-anchor="middle">solved: payoff 1</text><text class="s" x="800" y="78" text-anchor="middle">terminal, not a sample</text>
+  <line class="ln" x1="130" y1="64" x2="158" y2="64" marker-end="url(#arr)"/>
+  <line class="ln" x1="270" y1="64" x2="298" y2="64" marker-end="url(#arr)"/>
+  <line class="ln" x1="410" y1="64" x2="438" y2="64" marker-end="url(#arr)"/>
+  <line class="ln" x1="550" y1="64" x2="578" y2="64" marker-end="url(#arr)"/>
+  <line class="ln" x1="690" y1="64" x2="718" y2="64" marker-end="url(#arr)"/>
+
+  <text class="h" x="20" y="130">Failed round (budget used up)</text>
+  <rect class="bx" x="20" y="142" width="110" height="44" rx="5"/><text class="m" x="75" y="168" text-anchor="middle">0 or NaN</text>
+  <rect class="bx" x="160" y="142" width="110" height="44" rx="5"/><text class="m" x="215" y="168" text-anchor="middle">0 or NaN</text>
+  <text class="h" x="355" y="169" text-anchor="middle">…</text>
+  <rect class="bx" x="440" y="142" width="110" height="44" rx="5"/><text class="m" x="495" y="168" text-anchor="middle">0 or NaN</text>
+  <rect class="wn" x="580" y="142" width="300" height="44" rx="5"/><text class="h" x="730" y="162" text-anchor="middle">budget used up: payoff 0</text><text class="s" x="730" y="178" text-anchor="middle">NaN with fail_values=0: policy target only (§6)</text>
+  <line class="ln" x1="130" y1="164" x2="158" y2="164" marker-end="url(#arr)"/>
+  <line class="ln" x1="270" y1="164" x2="320" y2="164" marker-end="url(#arr)"/>
+  <line class="ln" x1="385" y1="164" x2="438" y2="164" marker-end="url(#arr)"/>
+  <line class="ln" x1="550" y1="164" x2="578" y2="164" marker-end="url(#arr)"/>
+  <text class="s" x="20" y="214">Every position keeps its policy target (the root's visit distribution) in both cases.</text>
+</svg>
+<figcaption>Figure 1. Value targets of one round. Solved rounds teach a distance; failed rounds teach "unsolvable from here", which is wrong for cubes merely beyond the current search, hence the option of dropping them (§6).</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Why failure pays 0, not −1.</strong> With −1, discounting would make a far-off failure look better than a near one, and the value would mix "how far to solved" with "how far to failing". With 0, an unsolved cube is simply worth nothing and γ<sup>k</sup> stays a clean distance.</li>
+  <li><strong>FPU absolute 0.</strong> An untried move is assumed to lead nowhere: worth what an unsolved cube is worth.</li>
+  <li><strong>Choosing γ.</strong> At 0.9 a cube 20 moves from solved is worth 0.12 and one at 25 moves 0.07, so deep values are small and close together. The beam training runs use 0.98, where solutions of 20 and 40 moves are worth 0.67 and 0.45.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="rounds">3. The round game</h2>
+<p class="file"><code>RoundGame</code>, <code>RubiksSettings</code> in <code>src/games/rubiks_cube.rs</code>; <code>NextEpisode</code>, <code>SelfPlayPool::play_chained</code> in <code>src/alphazero.rs</code></p>
+
+<p>Training on cubes of random depth wastes most games: shallow cubes teach little once mastered, and deep ones are never solved. The round game is a curriculum that follows the network's skill.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 230" role="img" aria-label="The round game. Start at round n equal to first_round. Scramble a cube with n quarter turns and give it a budget of min(2n plus 10, 100) moves. MCTS plays it as one episode with a fresh tree. If it is solved, n increases by one, up to max_rounds, and the next round follows. If not, the game ends and scores the last solved round plus one over its move count.">
+  <rect class="bx" x="15" y="40" width="150" height="58" rx="6"/>
+  <text class="h" x="90" y="63" text-anchor="middle">start</text><text class="m" x="90" y="82" text-anchor="middle">n = first_round</text>
+
+  <rect class="ac" x="190" y="40" width="220" height="58" rx="6"/>
+  <text class="h" x="300" y="63" text-anchor="middle">scramble n quarter turns</text>
+  <text class="m" x="300" y="82" text-anchor="middle">budget min(2n + 10, 100)</text>
+
+  <rect class="bx" x="435" y="40" width="180" height="58" rx="6"/>
+  <text class="h" x="525" y="63" text-anchor="middle">MCTS plays it</text>
+  <text class="s" x="525" y="82" text-anchor="middle">one episode, fresh tree</text>
+
+  <rect class="bx" x="640" y="40" width="100" height="58" rx="6"/>
+  <text class="h" x="690" y="74" text-anchor="middle">solved?</text>
+
+  <rect class="wn" x="765" y="40" width="120" height="58" rx="6"/>
+  <text class="h" x="825" y="58" text-anchor="middle">game over</text>
+  <text class="s" x="825" y="74" text-anchor="middle">score: last solved</text>
+  <text class="s" x="825" y="89" text-anchor="middle">round + 1/r</text>
+
+  <rect class="okb" x="560" y="150" width="260" height="50" rx="6"/>
+  <text class="h" x="690" y="171" text-anchor="middle">n = n + 1</text>
+  <text class="s" x="690" y="188" text-anchor="middle">game over after max_rounds (26)</text>
+
+  <line class="ln" x1="165" y1="69" x2="188" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="410" y1="69" x2="433" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="615" y1="69" x2="638" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="740" y1="69" x2="763" y2="69" marker-end="url(#arr)"/>
+  <text class="s" x="752" y="61" text-anchor="middle">no</text>
+  <line class="ln" x1="690" y1="98" x2="690" y2="148" marker-end="url(#arr)"/>
+  <text class="s" x="697" y="128">yes</text>
+  <polyline class="ln" points="560,175 300,175 300,100" marker-end="url(#arr)"/>
+  <text class="s" x="430" y="168" text-anchor="middle">next round</text>
+</svg>
+<figcaption>Figure 2. One self-play game. Every round is its own episode: labelled when it ends, with a new random cube and a new search tree. The game decides only which cubes are played.</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Budget.</strong> <code>move_budget(n) = min(moves_per_turn · n + extra_moves, max_moves)</code>, by default <code>min(2n + 10, 100)</code>. With a fixed budget of 100, failed rounds made up about 95% of all positions, each adding 100 positions labelled 0. With the growing budget a failure costs 12–60 moves.</li>
+  <li><strong>Score.</strong> Solving round <code>n</code> in <code>r</code> moves scores <code>n + 1/r</code>; a game scores its last solved round. Skipped rounds count as solved, so a game that fails its first round scores <code>first_round − 1</code>.</li>
+  <li><strong>Skipping mastered rounds.</strong> <code>first_round</code> 0 means automatic: <code>RubiksSettings::resolved</code> takes <code>RoundStats::auto_first_round</code> from the last evaluation, three rounds below the <em>frontier</em> (the first depth solved in fewer than 95% of the cubes), at least 1. Nothing is forgotten: solving a 12-move scramble passes cubes 11, 10, …, 1 moves from solved.</li>
+  <li><strong>How the engine chains episodes.</strong> <code>SelfPlayPool::play_chained</code> takes a <code>NextEpisode</code> closure (here <code>RoundGame::next_round</code>). After each terminal position the self-play slot calls <code>finish_episode</code> (labels, <code>Episode</code> record), asks the closure for the next start, and calls <code>start_episode</code>, which resets the search tree. <code>None</code> ends the game.</li>
+  <li><strong>Continuous self-play.</strong> With the pool, an iteration ends once <code>games_per_iteration</code> games have finished. The others pause after their current move and continue in the next iteration, in the same round.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="network">4. Input encoding and network</h2>
+<p class="file"><code>encode_one_hot</code>, <code>RubiksCube::net_config</code>; <code>ResMlp</code> in <code>src/nn.rs</code> and <code>src/nn_tch.rs</code></p>
+
+<ul>
+  <li><strong>Input.</strong> 54 stickers × 6 colors, one-hot: <code>INPUT_SIZE</code> = 324 floats, the encoding DeepCubeA uses. <code>out[6 · i + color] = 1</code>.</li>
+  <li><strong>Not in the input:</strong> <code>last_move</code> and <code>remaining_steps</code>. The value is a property of the cube alone, and the same cube gets the same evaluation whatever budget it has left. The tree still respects both through the rules.</li>
+  <li><strong>Output.</strong> 12 policy logits, one per quarter turn (<code>move_to_policy_index</code> is the identity), and one value (<code>N = 1</code>).</li>
+  <li><strong>No symmetries.</strong> The cube's 48 symmetries would need a color relabelling of the stickers and are not implemented; the buffer samples positions as they are.</li>
+</ul>
+
+<h3>The residual MLP</h3>
+<div class="table-wrap"><table>
+<tr><th>Layer</th><th>Shape</th><th class="num">Parameters</th></tr>
+<tr><td><code>input_fc</code> + <code>input_norm</code> (LayerNorm), ReLU</td><td>324 → 1024</td><td class="num">334,848</td></tr>
+<tr><td>6 × residual block: <code>fc1 → LN → ReLU → fc2 → LN</code>, add input, ReLU</td><td>1024 → 1024 → 1024</td><td class="num">6 × 2,103,296</td></tr>
+<tr><td><code>policy_fc1</code>, ReLU, <code>policy_fc2</code> (zero-initialized)</td><td>1024 → 256 → 12</td><td class="num">265,484</td></tr>
+<tr><td><code>value_fc1</code>, ReLU, <code>value_fc2</code> (zero-initialized), <code>tanh</code></td><td>1024 → 256 → 1</td><td class="num">262,657</td></tr>
+<tr><td><strong>Total</strong></td><td></td><td class="num"><strong>13,482,765</strong></td></tr>
+</table></div>
+<ul>
+  <li><strong>Why an MLP.</strong> Neighbouring stickers in the input lie on different faces, and a turn moves stickers across faces, so there is no grid for a convolution to exploit.</li>
+  <li><strong>Why this big.</strong> It is sized like DeepCubeA's network (about 15M parameters) so that, fully trained, it can learn to solve any cube. Smaller and larger sizes have not been compared.</li>
+  <li><strong>Size is fixed in <code>train_rubiks</code>.</strong> It always builds <code>RubiksCube::net_config()</code> and refuses a checkpoint with another architecture. The generic <code>net_blocks</code> / <code>net_width</code> knobs apply where the engine builds a fresh net through <code>sized_net</code>.</li>
+  <li><strong>Values are tanh outputs</strong> in <code>[−1, 1]</code>, while targets lie in <code>[0, 1]</code>. The beam ranking by <code>Mix</code> clamps the value at <code>1e-6</code> before taking its logarithm.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="benchmark">5. The evaluation benchmark</h2>
+<p class="file"><code>RubiksSettings::evaluate</code>, <code>RoundStats::benchmark</code> and <code>RoundStats::from_counts</code></p>
+
+<p>The evaluation does not play round games. It plays <code>eval_games</code> cubes (32 by default) at every scramble depth from 1 to <code>max_rounds</code>, each within its round's budget, with <code>eval_sims</code> (400) per move, no root noise (<code>with_dirichlet(0.3, 0.0)</code>) and no sampled opening moves. Game <code>i</code> of the run is a cube of depth <code>i % depths + 1</code>.</p>
+<ul>
+  <li><strong>Score.</strong> With solve rate <code>pₙ</code> at depth <code>n</code>, the score is <code>Σₙ p₁ p₂ ⋯ pₙ</code>: the expected number of rounds a round game from round 1 would solve in a row, without the move bonus.</li>
+  <li><strong>Standard error</strong> by the delta method. The derivative with respect to <code>pⱼ</code> is <code>p₁⋯pⱼ₋₁ × (1 + pⱼ₊₁ + pⱼ₊₁pⱼ₊₂ + …)</code>, accumulated from the tail backwards; each depth contributes <code>(∂score/∂pⱼ)² · pⱼ(1 − pⱼ) / nⱼ</code>.</li>
+  <li><strong>Why not chained games.</strong> A chained evaluation reaches depth 15 only in the few games that solved 1–14, so it says almost nothing about the deep rounds. The benchmark measures every depth with the same number of cubes and doesn't depend on <code>first_round</code>.</li>
+  <li><strong>It also steers training.</strong> <code>RoundStats::frontier</code> sets the automatic first round of self-play (§3) and the first depth of the beam phase (§8).</li>
+  <li><strong>Cost.</strong> 26 × 32 = 832 cubes at 400 simulations took about 140 s on the M4, so runs evaluate every few iterations.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="failed">6. Failed rounds without value labels</h2>
+<p class="file"><code>forget_failed_values</code> in <code>src/games/rubiks_cube.rs</code>; option <code>fail_values</code> of <code>train_rubiks</code></p>
+
+<p>A failed round labels all its cubes 0, "can't be solved", although they only lay beyond what this search could solve. Once beam search (§7) adds solutions of the same kind of cube, labelled clearly positive, the two labels fight. In run2 (γ 0.98, both labels in the buffer) the network got worse at beam search instead of better.</p>
+<ul>
+  <li><strong><code>forget_failed_values</code></strong> walks the episodes of a <code>SelfPlayResult</code> in order and sets the value target of every position of a failed round to <code>NaN</code>, returning how many it changed. A debug assertion checks that the episodes' move counts add up to the number of positions.</li>
+  <li><strong>The trainer does the rest.</strong> The value loss masks NaN targets on both backends, so these positions still train the policy, which is still a useful target: the root's visit distribution.</li>
+  <li><strong>Switch.</strong> <code>fail_values=0</code> enables it; the default <code>1</code> keeps the labels.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="beam">7. Beam search</h2>
+<p class="file"><code>src/games/rubiks_beam.rs</code>: <code>beam_solve</code>, <code>beam_solve_many</code>, <code>BeamRanking</code>, <code>solution_positions</code></p>
+
+<p>MCTS solves a cube one move at a time: search, commit, search again, and a wrong move can't be taken back. Beam search keeps the <code>width</code> most promising cubes of every step and expands all of them, so it can drop a path that turns out badly. It needs no tree, only the network.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 290" role="img" aria-label="One step of beam search for one cube. The frontier holds up to W cubes. Each is expanded by the 11 moves that don't undo its last move, or by its top k moves under the policy. A child that is solved ends the search with its path. Children seen before in this search are dropped. The rest are ranked by value, by path log-probability, or by a mix, and the best W form the next frontier, with their parent index and move recorded in a level for path reconstruction. All cubes of a group step in lockstep so each step is one large network batch.">
+  <rect class="ac" x="15" y="40" width="150" height="62" rx="6"/>
+  <text class="h" x="90" y="63" text-anchor="middle">frontier</text>
+  <text class="m" x="90" y="82" text-anchor="middle">≤ W cubes</text>
+
+  <rect class="bx" x="195" y="40" width="160" height="62" rx="6"/>
+  <text class="h" x="275" y="60" text-anchor="middle">expand</text>
+  <text class="s" x="275" y="76" text-anchor="middle">11 moves (no undo)</text>
+  <text class="s" x="275" y="91" text-anchor="middle">Top(k): k most likely</text>
+
+  <rect class="bx" x="385" y="40" width="160" height="62" rx="6"/>
+  <text class="h" x="465" y="60" text-anchor="middle">filter</text>
+  <text class="s" x="465" y="76" text-anchor="middle">solved child → done</text>
+  <text class="s" x="465" y="91" text-anchor="middle">seen before → drop</text>
+
+  <rect class="wn" x="575" y="40" width="150" height="62" rx="6"/>
+  <text class="h" x="650" y="60" text-anchor="middle">rank</text>
+  <text class="s" x="650" y="76" text-anchor="middle">value, path log p,</text>
+  <text class="s" x="650" y="91" text-anchor="middle">or ln v + w · log p</text>
+
+  <rect class="bx" x="755" y="40" width="130" height="62" rx="6"/>
+  <text class="h" x="820" y="63" text-anchor="middle">keep best W</text>
+  <text class="s" x="820" y="82" text-anchor="middle">select_nth_unstable</text>
+
+  <line class="ln" x1="165" y1="71" x2="193" y2="71" marker-end="url(#arr)"/>
+  <line class="ln" x1="355" y1="71" x2="383" y2="71" marker-end="url(#arr)"/>
+  <line class="ln" x1="545" y1="71" x2="573" y2="71" marker-end="url(#arr)"/>
+  <line class="ln" x1="725" y1="71" x2="753" y2="71" marker-end="url(#arr)"/>
+  <polyline class="ln" points="820,102 820,130 90,130 90,104" marker-end="url(#arr)"/>
+  <text class="s" x="100" y="123">next step, until the budget is used up, solved, or nothing new</text>
+
+  <rect class="bx2" x="385" y="160" width="160" height="44" rx="5"/>
+  <text class="m" x="465" y="180" text-anchor="middle">seen: StickerSet</text>
+  <text class="s" x="465" y="195" text-anchor="middle">one per cube, fast hash</text>
+  <line class="lnd" x1="465" y1="158" x2="465" y2="104"/>
+
+  <rect class="bx2" x="575" y="160" width="150" height="44" rx="5"/>
+  <text class="m" x="650" y="180" text-anchor="middle">network batch</text>
+  <text class="s" x="650" y="195" text-anchor="middle">all cubes of a group</text>
+  <line class="lnd" x1="650" y1="158" x2="650" y2="104"/>
+
+  <rect class="bx2" x="755" y="160" width="130" height="44" rx="5"/>
+  <text class="m" x="820" y="180" text-anchor="middle">levels</text>
+  <text class="s" x="820" y="195" text-anchor="middle">(parent, move) per step</text>
+  <line class="lnd" x1="820" y1="158" x2="820" y2="132"/>
+
+  <text class="s" x="15" y="240">A group of cubes is searched in lockstep: each step expands every live beam, then evaluates all their children in one batch</text>
+  <text class="s" x="15" y="256">(chunks of max_batch). A thread of beam_solve_many runs one group at a time; the threads share the network.</text>
+</svg>
+<figcaption>Figure 3. One step of <code>beam_solve</code>. Grey boxes are the per-beam state: the seen set prevents walking in circles, and the levels store just enough to rebuild the path of a solved cube.</figcaption>
+</figure>
+
+<h3>The algorithm</h3>
+<ul>
+  <li><strong>Per cube, a <code>Beam</code>:</strong> the current <code>frontier</code> of <code>Node</code>s (stickers, last move, path log-probability, the log-softmax priors of its next moves), <code>levels</code> (per step and kept cube: parent index and move), a <code>seen</code> set, the budget and the outcome.</li>
+  <li><strong>Expand.</strong> Every frontier cube is expanded by all moves except undoing its last one. With <code>Top(k)</code> the moves are sorted by prior and truncated to <code>k</code>.</li>
+  <li><strong>Solved ends the beam.</strong> The first solved child returns <code>path(parent, move)</code>, which walks <code>levels</code> backwards. Children already in <code>seen</code> are dropped; <code>seen.insert</code> both tests and records.</li>
+  <li><strong>Keep the best <code>W</code>.</strong> Children are grouped by beam, in beam order. Each beam keeps its <code>width</code> best by <code>select_nth_unstable_by</code>, which is linear, not a full sort.</li>
+  <li><strong>End.</strong> A beam dies when its step count passes the budget, when it is solved, or when it produces no new child. The search ends when every beam has.</li>
+  <li><strong>Hashing.</strong> <code>StickerHasher</code> mixes the 54 bytes eight at a time with a rotate, xor and multiply, and folds the high bits down at the end. The default SipHash dominated the search's CPU time.</li>
+</ul>
+
+<h3>Rankings</h3>
+<div class="table-wrap"><table>
+<tr><th><code>BeamRanking</code></th><th>Score of a child</th><th>Network evaluations per step</th></tr>
+<tr><td><code>Value</code> (<code>value</code>, default)</td><td>the network's value, like DeepCubeA's cost-to-go; the policy is unused</td><td>all children, about 11 W</td></tr>
+<tr><td><code>Policy</code> (<code>policy</code>)</td><td><code>Σ ln p(move)</code> along the path, like a language model's beam search; ranked <em>before</em> evaluation</td><td>only the W kept, for their priors: about 11× fewer</td></tr>
+<tr><td><code>Top(k)</code> (<code>top4</code>)</td><td>the value, expanding only each cube's <code>k</code> most likely moves</td><td>k W</td></tr>
+<tr><td><code>Mix(w)</code> (<code>mix0.2</code>)</td><td><code>ln max(value, 1e-6) + w · Σ ln p</code>: the value, with paths the policy finds unlikely pushed down</td><td>all children, about 11 W</td></tr>
+</table></div>
+<p>A ranking that uses the policy evaluates the start cubes once first, for their priors.</p>
+
+<h3>Batching and threads</h3>
+<ul>
+  <li><strong>No inference service.</strong> <code>beam_solve</code> calls <code>BatchEvaluator::evaluate_batch(0, …)</code> directly, with the inference service's evaluator, in chunks of <code>max_batch</code> (8192 in training). The self-play pipeline is idle while the beam runs, and a beam step produces thousands of positions at once, which a queue would only slow down.</li>
+  <li><strong><code>beam_solve_many</code></strong> spreads groups of cubes over <code>threads</code> scoped threads. Groups are claimed from an <code>AtomicUsize</code> with <code>fetch_add(group)</code>, results go into one <code>Mutex</code> and are sorted by task index at the end. With a <code>deadline</code>, no group starts after it; started groups finish.</li>
+  <li><strong>What runs in parallel.</strong> Moves, hashing, encoding and ranking run on all threads. The network calls all go to replica 0, so with libtorch they take turns on its mutex; the GPU sees one large batch at a time.</li>
+  <li><strong>Group size.</strong> <code>train_rubiks</code> sizes groups so that one step fills a batch: <code>⌈beam_batch / (moves evaluated per cube × width)⌉</code>, with 1 move per cube for <code>Policy</code>, <code>k</code> for <code>Top(k)</code> and 11 otherwise. At width 512 by value that is 2 cubes per group.</li>
+</ul>
+
+<h3>Solutions as training data</h3>
+<p><code>solution_positions(stickers, solution, discount)</code> replays a solution from its cube and labels each position like a solved self-play round: policy target one-hot on the solution's move, value target <code>γ^(moves to go)</code>. A debug assertion checks that the replay ends solved.</p>
+
+<!-- ============================================================ -->
+<h2 id="expert">8. Expert iteration in train_rubiks</h2>
+<p class="file"><code>examples/train_rubiks.rs</code></p>
+
+<p><code>train_rubiks</code> is the headless trainer for long runs on a server (Vertex AI, RunPod). It runs the generic pieces (<code>AlphaZeroTrainer</code>, <code>InferenceService</code>, <code>ReplayBuffer</code>, <code>SelfPlayPool</code>) in a cube-specific loop.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 280" role="img" aria-label="One iteration of train_rubiks. Re-read the control file. Self-play plays round games with MCTS through the continuous pool. With fail_values=0, the values of failed rounds are forgotten. The positions go into the replay buffer. If beam_secs is above zero, a beam phase solves cubes from the frontier depth on and adds the solutions' positions, beam_copies times. Then SGD trains on the buffer and the checkpoint is saved. Every eval_every iterations the benchmark runs; its frontier sets the automatic first round of self-play and the first depth of the beam.">
+  <rect class="bx" x="15" y="40" width="115" height="58" rx="6"/>
+  <text class="h" x="72" y="63" text-anchor="middle">control file</text><text class="s" x="72" y="82" text-anchor="middle">re-read, applied</text>
+
+  <rect class="ac" x="155" y="40" width="175" height="58" rx="6"/>
+  <text class="h" x="242" y="63" text-anchor="middle">self-play</text><text class="s" x="242" y="82" text-anchor="middle">round games, MCTS, pool</text>
+
+  <rect class="bx" x="355" y="40" width="150" height="58" rx="6" stroke-dasharray="4 3"/>
+  <text class="h" x="430" y="63" text-anchor="middle">forget failed</text><text class="s" x="430" y="82" text-anchor="middle">if fail_values=0</text>
+
+  <rect class="bx" x="530" y="40" width="130" height="58" rx="6"/>
+  <text class="h" x="595" y="63" text-anchor="middle">replay buffer</text><text class="s" x="595" y="82" text-anchor="middle">500k positions</text>
+
+  <rect class="bx" x="685" y="40" width="95" height="58" rx="6"/>
+  <text class="h" x="732" y="63" text-anchor="middle">SGD</text><text class="s" x="732" y="82" text-anchor="middle">train_epoch</text>
+
+  <rect class="bx" x="805" y="40" width="80" height="58" rx="6"/>
+  <text class="h" x="845" y="63" text-anchor="middle">save</text><text class="s" x="845" y="82" text-anchor="middle">weights</text>
+
+  <line class="ln" x1="130" y1="69" x2="153" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="330" y1="69" x2="353" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="505" y1="69" x2="528" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="660" y1="69" x2="683" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="780" y1="69" x2="803" y2="69" marker-end="url(#arr)"/>
+
+  <rect class="wn" x="355" y="150" width="305" height="58" rx="6"/>
+  <text class="h" x="507" y="170" text-anchor="middle">beam phase (beam_secs &gt; 0)</text>
+  <text class="s" x="507" y="186" text-anchor="middle">depths frontier … frontier + span − 1</text>
+  <text class="s" x="507" y="200" text-anchor="middle">solutions → positions × beam_copies</text>
+  <line class="lna" x1="595" y1="148" x2="595" y2="100" marker-end="url(#arra)"/>
+
+  <rect class="okb" x="685" y="150" width="200" height="58" rx="6"/>
+  <text class="h" x="785" y="170" text-anchor="middle">evaluation benchmark</text>
+  <text class="s" x="785" y="186" text-anchor="middle">every eval_every iterations</text>
+  <text class="s" x="785" y="200" text-anchor="middle">→ frontier</text>
+  <line class="ln" x1="845" y1="98" x2="845" y2="148" marker-end="url(#arr)"/>
+
+  <polyline class="lnd" points="785,208 785,240 242,240 242,100" marker-end="url(#arrm)"/>
+  <line class="lnd" x1="507" y1="240" x2="507" y2="210" marker-end="url(#arrm)"/>
+  <text class="s" x="250" y="258">frontier → automatic first_round (three below) and the beam's first depth (beam_min=0)</text>
+</svg>
+<figcaption>Figure 4. One iteration with the beam phase on. The beam solves cubes past the edge of what self-play solves, with the same network, and its solutions train that network: expert iteration.</figcaption>
+</figure>
+
+<h3>The beam phase</h3>
+<ul>
+  <li><strong>Which cubes.</strong> Depths from <code>beam_min</code> (0: the frontier of the last evaluation) over <code>beam_span</code> depths (8), at most <code>max_rounds</code>. It prepares 4096 cubes with the depths taken in turn, far more than the time allows, so any prefix the deadline leaves is balanced across depths. Each gets its round's move budget.</li>
+  <li><strong>How long.</strong> <code>beam_secs</code> per iteration, as the deadline of <code>beam_solve_many</code>. The time counts as training time.</li>
+  <li><strong>What goes into the buffer.</strong> The positions of every solution, <code>beam_copies</code> times, next to the self-play positions of the iteration.</li>
+  <li><strong>What is logged.</strong> A <code>BeamRecord</code> per iteration: per depth the cubes searched and solved and the solutions' moves, plus positions, network evaluations, seconds, width and ranking.</li>
+</ul>
+
+<h3>Running a long job</h3>
+<ul>
+  <li><strong>Files</strong> in the checkpoint folder (<code>$MCTS_CHECKPOINT_DIR</code>), named by <code>save</code>: the weights after every iteration, snapshots every <code>snapshot_every</code>, <code>&lt;save&gt;.iterations.jsonl</code> rewritten after every iteration, and the replay buffer every <code>buffer_every</code> iterations and at the end.</li>
+  <li><strong>Resume.</strong> Started again with the same <code>save</code>, a run continues with its weights, iteration count, training time and buffer; <code>init</code> is then ignored. <code>minutes</code> is the run's total.</li>
+  <li><strong>Control file.</strong> <code>&lt;save&gt;.control</code> holds <code>key=value</code> words that override the command line from the next iteration on (for example <code>lr=0.0003 eval_every=10</code> or <code>stop=1</code>). It is re-read before every iteration; an unchanged file is skipped, a broken one changes nothing. Learning rate, weight decay and buffer capacity are applied to the live trainer and buffer. Options in <code>FIXED</code> (backend, device, inference batch and workers, save, init) only work on the command line.</li>
+  <li><strong>Engine sweeps.</strong> At the end it prints a <code>summary:</code> line with throughput averaged over the iterations after the first, which the Vertex sweep collects.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="tools">9. Solvers, benchmarks and the toy puzzle</h2>
+<div class="table-wrap"><table>
+<tr><th>Program</th><th>What it does</th></tr>
+<tr><td><code>examples/bench_rubiks.rs</code></td><td>Runs a <code>plan</code> of solvers at every depth and scores each like the benchmark. <code>mcts:&lt;sims&gt;</code> steps run the evaluation benchmark at that many simulations; <code>beam:&lt;width&gt;[:&lt;ranking&gt;]</code> steps all solve one shared set of cubes and are scored by <code>RoundStats::from_counts</code>. Appends one JSON record per step, so a cancelled job keeps the finished steps. Answers whether the search or the network limits the solver</td></tr>
+<tr><td><code>examples/solve_rubiks.rs</code></td><td>Solves uniformly random cubes (100 quarter turns) within a budget and prints a histogram of solution lengths per solver</td></tr>
+<tr><td><code>src/play_cube.rs</code></td><td>The lab's cube page: stateless analysis of a position (priors, visits, values) or a full beam solution</td></tr>
+<tr><td><code>src/games/twist_puzzle.rs</code></td><td>A 3 × 3 tile puzzle with four rotating 2 × 2 quadrants: a small one-player stepping stone for tests. It pays −1 on failure and is not part of cube training</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2 id="defaults">10. Defaults</h2>
+<p class="file"><code>RubiksCube::hyperparams</code>, <code>RubiksSettings::default</code>, <code>RoundGame::default</code>, options of <code>train_rubiks</code></p>
+
+<div class="table-wrap"><table>
+<tr><th>Setting</th><th class="num">Cube</th><th class="num">Generic</th><th>Note</th></tr>
+<tr><td><code>games_per_iteration</code></td><td class="num">512</td><td class="num">128</td><td></td></tr>
+<tr><td><code>simulations_per_move</code></td><td class="num">200</td><td class="num">64</td><td>800 was no better per training minute</td></tr>
+<tr><td><code>opening_moves</code></td><td class="num">0</td><td class="num">4</td><td>No sampled moves: a wrong move only costs moves; root noise gives the variety</td></tr>
+<tr><td>Dirichlet α / ε</td><td class="num">0.5 / 0.25</td><td class="num">0.3 / 0.25</td><td>Never varied</td></tr>
+<tr><td>FPU</td><td class="num">absolute 0</td><td class="num">absolute 0</td><td>An untried move leads nowhere</td></tr>
+<tr><td><code>value_q_weight</code></td><td class="num">0</td><td class="num">0</td><td>0.5 was no better in a 30-minute test</td></tr>
+<tr><td><code>train_steps</code> × <code>batch_size</code></td><td class="num">500 × 512</td><td class="num">100 × 128</td><td>Reuse about 25 in the first iteration (about 20 positions per game), about 6 later (about 90)</td></tr>
+<tr><td><code>learning_rate</code></td><td class="num">1e-3</td><td class="num">1e-3</td><td></td></tr>
+<tr><td><code>buffer_capacity</code></td><td class="num">500,000</td><td class="num">100,000</td><td>About 11 iterations of 44k positions</td></tr>
+<tr><td><code>eval_games</code> / <code>eval_sims</code></td><td class="num">32 / 400</td><td class="num">40 / 0</td><td>Cubes per depth; 832 cubes per evaluation</td></tr>
+<tr><td><code>discount</code> γ</td><td class="num">0.9</td><td class="num">1.0</td><td>Clamped to <code>0.5..=1.0</code> by <code>sanitized</code>; beam runs use 0.98</td></tr>
+<tr><td><code>first_round</code> / <code>max_rounds</code></td><td class="num">0 (auto) / 26</td><td class="num">—</td><td>26 quarter turns reach every cube</td></tr>
+<tr><td><code>moves_per_turn</code> / <code>extra_moves</code> / <code>max_moves</code></td><td class="num">2 / 10 / 100</td><td class="num">—</td><td>Budget <code>min(2n + 10, 100)</code></td></tr>
+<tr><td><code>fail_values</code></td><td class="num">1</td><td class="num">—</td><td><code>train_rubiks</code> only (§6)</td></tr>
+<tr><td><code>beam_secs</code> / <code>beam_width</code> / <code>beam_ranking</code></td><td class="num">0 / 512 / value</td><td class="num">—</td><td><code>train_rubiks</code> only; 0 seconds means no beam phase</td></tr>
+<tr><td><code>beam_min</code> / <code>beam_span</code> / <code>beam_copies</code></td><td class="num">0 / 8 / 1</td><td class="num">—</td><td>0 means the frontier</td></tr>
+<tr><td><code>beam_threads</code> / <code>beam_batch</code></td><td class="num">0 (all cores) / 8192</td><td class="num">—</td><td></td></tr>
+<tr><td><code>infer_batch</code> / <code>infer_workers</code></td><td class="num">512 / 1</td><td class="num">—</td><td>Command line only</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2 id="results">11. What the runs showed</h2>
+<ul>
+  <li><strong>The first live run</strong> (30 iterations from scratch on the M4, 77 minutes) reached a benchmark score of 10.61 ± 0.19: depths 1–8 always solved, 9 at 97%, 12 at 44%, nothing beyond 18. Solved rounds took about <code>n</code> moves: the network reverses the scramble, and when it fails it has lost the way, not run out of moves.</li>
+  <li><strong>Settings didn't separate in 30 minutes.</strong> γ 0.95, <code>value_q_weight</code> 0.5 and 800 simulations all stayed within the noise between evaluations (about ±0.2).</li>
+  <li><strong>The search was the limit, not the network.</strong> With the run1 network, beam search at width 2048 solved about 80% of the cubes at every depth from 15 to 26, with solutions of 30–40 moves. MCTS with 25,600 simulations per move solved 20–40%. That result led to the beam phase.</li>
+  <li><strong>Rankings.</strong> On 100 random cubes with the run5 network, every ranking that uses the policy solved all of them, the value ranking 96. <code>mix0.2</code> at width 2048 gave the shortest solutions (median 34, longest 52) with fewer evaluations; <code>top4</code> at width 4096 matched it at half the value ranking's cost.</li>
+  <li><strong>Labels must agree.</strong> Run2 (γ 0.98 with failed rounds labelled 0) got worse at beam search, which led to <code>fail_values=0</code>.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="codemap">12. Code map</h2>
+<div class="table-wrap"><table>
+<tr><th>Item</th><th>Where</th><th>Role</th></tr>
+<tr><td><code>RubiksState</code>, <code>RubiksCube</code>, <code>MOVE_PERMS</code>, <code>apply_move_stickers</code>, <code>parse_singmaster</code></td><td><code>src/games/rubiks_cube.rs</code></td><td>Rules and compile-time turn tables</td></tr>
+<tr><td><code>encode_one_hot</code>, <code>net_config</code>, <code>hyperparams</code></td><td><code>src/games/rubiks_cube.rs</code></td><td>The <code>AlphaZeroGame</code> implementation</td></tr>
+<tr><td><code>RoundGame</code>, <code>RubiksSettings</code>, <code>RoundStats</code>, <code>forget_failed_values</code></td><td><code>src/games/rubiks_cube.rs</code></td><td>Curriculum, evaluation, label handling</td></tr>
+<tr><td><code>with_discount</code>, <code>backpropagate</code></td><td><code>src/mcts.rs</code></td><td>Discounted search values</td></tr>
+<tr><td><code>Episode</code>, <code>NextEpisode</code>, <code>finish_episode</code>, <code>play_chained</code>, <code>run_chained_self_play</code></td><td><code>src/alphazero.rs</code></td><td>Chained episodes and discounted labels</td></tr>
+<tr><td><code>beam_solve</code>, <code>beam_solve_many</code>, <code>BeamRanking</code>, <code>StickerHasher</code>, <code>solution_positions</code></td><td><code>src/games/rubiks_beam.rs</code></td><td>Beam search and expert positions</td></tr>
+<tr><td><code>train_rubiks</code>, <code>bench_rubiks</code>, <code>solve_rubiks</code></td><td><code>examples/</code></td><td>Trainer, solver benchmark, solution lengths</td></tr>
+</table></div>
+
+</main>
+</body>
+</html>

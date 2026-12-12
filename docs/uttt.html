@@ -1,0 +1,426 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UTTT Engine Add-on</title>
+<style>
+:root {
+  --bg: #fbfbf9; --fg: #1d1f23; --muted: #5d636e; --line: #d9dbe0; --surface: #ffffff;
+  --code-bg: #f1f2f4; --accent: #0a63c2; --accent-soft: #e3effc; --warn: #a15c00; --warn-soft: #fdf1df;
+  --ok: #1d7a46; --ok-soft: #e2f4ea;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171a; --fg: #e4e6ea; --muted: #a0a6b0; --line: #353a42; --surface: #1d2025;
+    --code-bg: #24282e; --accent: #6cb1ff; --accent-soft: #1b3150; --warn: #f0b45c; --warn-soft: #3a2c16;
+    --ok: #6fd49b; --ok-soft: #173326;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171a; --fg: #e4e6ea; --muted: #a0a6b0; --line: #353a42; --surface: #1d2025;
+  --code-bg: #24282e; --accent: #6cb1ff; --accent-soft: #1b3150; --warn: #f0b45c; --warn-soft: #3a2c16;
+  --ok: #6fd49b; --ok-soft: #173326;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+}
+main { max-width: 940px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.01em; }
+h2 { font-size: 1.45rem; margin: 56px 0 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+h3 { font-size: 1.1rem; margin: 32px 0 8px; }
+h4 { font-size: 1rem; margin: 22px 0 6px; }
+p, ul, ol { margin: 0 0 14px; }
+li { margin: 3px 0; }
+a { color: var(--accent); }
+code { font: 0.86em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code-bg); padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; line-height: 1.45; margin: 0 0 16px; }
+pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+.lede { font-size: 1.08rem; color: var(--muted); margin-bottom: 20px; }
+.meta { font-size: 0.85rem; color: var(--muted); }
+.box { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 14px 18px; margin: 18px 0; }
+.box > :last-child { margin-bottom: 0; }
+.note { border-left: 4px solid var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 10px 14px; margin: 16px 0; }
+.note > :last-child { margin-bottom: 0; }
+.caveat { border-left: 4px solid var(--warn); background: var(--warn-soft); border-radius: 6px; padding: 10px 14px; margin: 16px 0; }
+.caveat > :last-child { margin-bottom: 0; }
+.table-wrap { overflow-x: auto; margin: 0 0 18px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+th { font-weight: 600; background: var(--code-bg); }
+td.num, th.num { text-align: right; white-space: nowrap; }
+nav.toc { columns: 2; column-gap: 32px; font-size: 0.93rem; }
+nav.toc ol { margin: 0; padding-left: 22px; }
+nav.toc li { break-inside: avoid; }
+@media (max-width: 640px) { nav.toc { columns: 1; } h1 { font-size: 1.6rem; } }
+figure { margin: 22px 0 26px; }
+figure svg { display: block; width: 100%; height: auto; max-width: 100%; color: var(--fg); }
+figcaption { font-size: 0.87rem; color: var(--muted); margin-top: 8px; }
+.file { font-size: 0.85rem; color: var(--muted); margin: -4px 0 10px; }
+/* Diagram styling: page CSS applies to inline SVG. */
+svg.d text { fill: currentColor; font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+svg.d text.m { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+svg.d text.s { font-size: 10.5px; fill: var(--muted); }
+svg.d text.h { font-weight: 600; font-size: 12.5px; }
+svg.d .bx { fill: var(--surface); stroke: currentColor; stroke-width: 1.2; }
+svg.d .bx2 { fill: var(--code-bg); stroke: var(--line); stroke-width: 1; }
+svg.d .ac { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+svg.d .wn { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1.3; }
+svg.d .okb { fill: var(--ok-soft); stroke: var(--ok); stroke-width: 1.3; }
+svg.d .ln { stroke: currentColor; stroke-width: 1.3; fill: none; }
+svg.d .lna { stroke: var(--accent); stroke-width: 1.8; fill: none; }
+svg.d .lnd { stroke: var(--muted); stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+svg.d .grid { stroke: var(--line); stroke-width: 1; fill: none; }
+svg.d text.at { fill: var(--accent); }
+svg.d text.wt { fill: var(--warn); }
+.defs { position: absolute; width: 0; height: 0; overflow: hidden; color: var(--fg); }
+.defs .mk { fill: currentColor; }
+.defs .mka { fill: var(--accent); }
+.defs .mkm { fill: var(--muted); }
+.pill { display: inline-block; font-size: 0.75rem; padding: 1px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-weight: 600; vertical-align: 1px; }
+</style>
+</head>
+<body>
+<svg class="defs" aria-hidden="true" focusable="false">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mka" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arrm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkm" d="M0,0 L10,5 L0,10 z"/></marker>
+  </defs>
+</svg>
+<main>
+
+<header>
+  <h1>Ultimate Tic-Tac-Toe on the Engine</h1>
+  <p class="lede">An add-on to the <a href="architecture.html">engine architecture page</a>. This page covers what Ultimate Tic-Tac-Toe (UTTT) adds to the generic engine: the compact game state, the input encoding, the block network built for a board of nine sub-boards, the symmetries, the training defaults and the opponents it is measured against.</p>
+  <p class="meta">Describes <code>main</code> at commit <code>3d0608e</code> (December 12, 2026). Run history and measured strength live in <code>docs/playbooks/uttt.md</code>; this page cites them where they explain a design choice. The Browser Lab is out of scope.</p>
+</header>
+
+<div class="box">
+  <p><strong>What UTTT changes, in five points.</strong></p>
+  <ol>
+    <li><strong>A 92-byte <code>Copy</code> state with an eagerly kept outcome.</strong> A move is 2 bytes, so search nodes stay at the engine's 20 bytes, and <code>status</code> is a single byte read.</li>
+    <li><strong>Seven input planes on the 9 × 9 grid.</strong> They are relative to the side to move and spell out the macro board, so the network does not have to rediscover "three in a row inside a sub-board".</li>
+    <li><strong>A block network instead of convolutions.</strong> One encoder, shared by all nine sub-boards, embeds each of them; a residual MLP mixes the nine embeddings; one policy head, shared again, scores the cells of each sub-board. It is built from matrix products only.</li>
+    <li><strong>Eight exact symmetries.</strong> Rotating or reflecting the whole grid maps the game onto itself, so the replay buffer augments every sample with a random one of the eight.</li>
+    <li><strong>Strength is judged by matches against fixed nets.</strong> The classic opponents (Minimax and MCTS with random rollouts) are beaten within minutes, so the yardsticks are earlier checkpoints and a port of the uttt.ai engine.</li>
+  </ol>
+</div>
+
+<nav class="toc" aria-label="Contents">
+<ol>
+  <li><a href="#state">The game in the engine</a></li>
+  <li><a href="#encoding">Input encoding and policy layout</a></li>
+  <li><a href="#blocknet">The block network</a></li>
+  <li><a href="#presets">Network presets and sizes</a></li>
+  <li><a href="#context">Per-block policy context</a></li>
+  <li><a href="#symmetries">Symmetries</a></li>
+  <li><a href="#training">Training defaults</a></li>
+  <li><a href="#opponents">Evaluation and opponents</a></li>
+  <li><a href="#lessons">Design choices and why</a></li>
+  <li><a href="#codemap">Code map</a></li>
+</ol>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="state">1. The game in the engine</h2>
+<p class="file"><code>src/games/ultimate_ttt.rs</code>, on top of <code>src/games/tic_tac_toe.rs</code></p>
+
+<p>UTTT is nine tic-tac-toe boards (sub-boards) arranged as a 3 × 3 macro board. The cell a player picks inside a sub-board sends the opponent to the sub-board at the same position. If that sub-board is already won or full, the opponent may play in any open sub-board (a <em>free move</em>). Winning a sub-board claims its square on the macro board, and three claimed squares in a row win the game.</p>
+
+<h3>Move and state</h3>
+<div class="table-wrap"><table>
+<tr><th>Type</th><th>Size</th><th>Contents</th></tr>
+<tr><td><code>UtttMove</code></td><td class="num">2 B</td><td><code>big_move</code> (sub-board <code>0..9</code>) and <code>small_move</code> (cell <code>0..9</code>), both row-major</td></tr>
+<tr><td><code>UtttState</code></td><td class="num">92 B</td><td><code>small_states: [TttState; 9]</code> (81 one-byte <code>Symbol</code>s), <code>big_state: [SubBoardStatus; 9]</code>, <code>next_big_move: u8</code>, <code>outcome: SubBoardStatus</code></td></tr>
+<tr><td><code>SubBoardStatus</code></td><td class="num">1 B</td><td><code>Ongoing</code>, <code>Player1Win</code>, <code>Player2Win</code>, <code>Draw</code> (<code>#[repr(u8)]</code>); used for each sub-board and for the macro board</td></tr>
+</table></div>
+<ul>
+  <li><strong><code>next_big_move</code></strong> is the sub-board the next player must play in, or <code>NO_BIG_MOVE</code> (9) for a free move.</li>
+  <li><strong><code>NO_MOVE</code></strong> (<code>AlphaZeroGame::SENTINEL_MOVE</code>) marks the root of a fresh tree.</li>
+  <li><strong>Everything is <code>Copy</code> and on the stack.</strong> The engine rebuilds a leaf's position by replaying moves from the root, so a node stores only its 2-byte move. The test <code>uttt_node_sizes_are_20_and_12_bytes</code> pins MCTS nodes at 20 bytes and <code>TreeMinimax</code> nodes at 12.</li>
+</ul>
+
+<h3>Rules</h3>
+<ul>
+  <li><strong><code>apply</code></strong> copies the state, plays the cell with <code>TicTacToe::apply</code> on that sub-board, and recomputes the sub-board's status. Only when the sub-board just finished does it recompute the macro outcome (<code>compute_macro_outcome</code> over <code>WIN_LINES</code>). It then sets <code>next_big_move</code> to <code>small_move</code>, or to <code>NO_BIG_MOVE</code> if that sub-board is finished.</li>
+  <li><strong><code>status</code></strong> reads <code>outcome</code> and nothing else. The C++ predecessor cached the result in a <code>mutable</code> field behind a const reference; keeping it in the state removes that hazard and makes the state <code>Sync</code>.</li>
+  <li><strong>Two ways to list moves.</strong> <code>UtttMoveIter</code> walks the allowed sub-boards lazily and allocates nothing. <code>write_valid_moves</code> fills a reused <code>Vec</code>, which is what tree expansion uses.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="encoding">2. Input encoding and policy layout</h2>
+<p class="file"><code>encode_alphazero_planes</code>, <code>UtttMove::to_policy_index</code></p>
+
+<p>The network sees seven 9 × 9 planes (<code>INPUT_PLANES</code> = 7, <code>INPUT_SIZE</code> = 567 floats) and outputs one logit per cell (<code>POLICY_SIZE</code> = 81). Planes and logits share one cell order: the global 9 × 9 grid, row-major.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 330" role="img" aria-label="Left: the 9 by 9 grid divided into nine 3 by 3 sub-boards numbered 0 to 8; sub-board 5 is highlighted, and in it cell 7, which is global row 5, column 7, policy index 52. Right: the seven input planes: own stones, opponent stones, legal moves, sub-boards won by the side to move, sub-boards won by the opponent, drawn sub-boards, and a constant plane that is 1 when the first player is to move.">
+  <!-- sub-board 5 highlight: rows 3-5, cols 6-8 -->
+  <rect class="ac" x="172" y="106" width="66" height="66"/>
+  <!-- the cell (row 5, col 7) -->
+  <rect class="wn" x="194" y="150" width="22" height="22"/>
+  <!-- thin grid -->
+  <g class="grid">
+    <line x1="40" y1="62" x2="238" y2="62"/><line x1="40" y1="84" x2="238" y2="84"/>
+    <line x1="40" y1="128" x2="238" y2="128"/><line x1="40" y1="150" x2="238" y2="150"/>
+    <line x1="40" y1="194" x2="238" y2="194"/><line x1="40" y1="216" x2="238" y2="216"/>
+    <line x1="62" y1="40" x2="62" y2="238"/><line x1="84" y1="40" x2="84" y2="238"/>
+    <line x1="128" y1="40" x2="128" y2="238"/><line x1="150" y1="40" x2="150" y2="238"/>
+    <line x1="194" y1="40" x2="194" y2="238"/><line x1="216" y1="40" x2="216" y2="238"/>
+  </g>
+  <!-- thick sub-board lines -->
+  <rect class="ln" x="40" y="40" width="198" height="198"/>
+  <line class="ln" x1="106" y1="40" x2="106" y2="238"/><line class="ln" x1="172" y1="40" x2="172" y2="238"/>
+  <line class="ln" x1="40" y1="106" x2="238" y2="106"/><line class="ln" x1="40" y1="172" x2="238" y2="172"/>
+  <!-- sub-board numbers -->
+  <text class="s" x="73" y="77" text-anchor="middle">0</text><text class="s" x="139" y="77" text-anchor="middle">1</text><text class="s" x="205" y="77" text-anchor="middle">2</text>
+  <text class="s" x="73" y="143" text-anchor="middle">3</text><text class="s" x="139" y="143" text-anchor="middle">4</text><text class="s" x="205" y="121" text-anchor="middle">5</text>
+  <text class="s" x="73" y="209" text-anchor="middle">6</text><text class="s" x="139" y="209" text-anchor="middle">7</text><text class="s" x="205" y="209" text-anchor="middle">8</text>
+  <!-- column / row labels -->
+  <text class="s" x="51" y="34" text-anchor="middle">0</text><text class="s" x="227" y="34" text-anchor="middle">8</text>
+  <text class="s" x="32" y="55" text-anchor="end">0</text><text class="s" x="32" y="231" text-anchor="end">8</text>
+  <text class="h" x="139" y="262" text-anchor="middle">UtttMove { big 5, small 7 }</text>
+  <text class="m" x="139" y="280" text-anchor="middle">row = (5/3)·3 + 7/3 = 5</text>
+  <text class="m" x="139" y="296" text-anchor="middle">col = (5%3)·3 + 7%3 = 7</text>
+  <text class="m" x="139" y="312" text-anchor="middle">index = 5·9 + 7 = 52</text>
+
+  <!-- planes -->
+  <text class="h" x="330" y="30">Seven planes, each 9 × 9 in the same cell order</text>
+  <rect class="bx" x="330" y="42" width="540" height="30" rx="5"/><text class="m" x="342" y="61">0</text><text x="370" y="61">stones of the side to move</text>
+  <rect class="bx" x="330" y="78" width="540" height="30" rx="5"/><text class="m" x="342" y="97">1</text><text x="370" y="97">stones of the opponent</text>
+  <rect class="bx" x="330" y="114" width="540" height="30" rx="5"/><text class="m" x="342" y="133">2</text><text x="370" y="133">legal moves: empty cells of the sub-boards the side to move may play in</text>
+  <rect class="ac" x="330" y="150" width="540" height="30" rx="5"/><text class="m" x="342" y="169">3</text><text x="370" y="169">all 9 cells of each sub-board the side to move has won</text>
+  <rect class="ac" x="330" y="186" width="540" height="30" rx="5"/><text class="m" x="342" y="205">4</text><text x="370" y="205">all 9 cells of each sub-board the opponent has won</text>
+  <rect class="ac" x="330" y="222" width="540" height="30" rx="5"/><text class="m" x="342" y="241">5</text><text x="370" y="241">all 9 cells of each drawn sub-board</text>
+  <rect class="bx" x="330" y="258" width="540" height="30" rx="5"/><text class="m" x="342" y="277">6</text><text x="370" y="277">constant: 1 everywhere if the first player is to move, else 0</text>
+  <text class="s" x="330" y="310">Planes 3–5 (blue) spell out the macro board.</text>
+</svg>
+<figcaption>Figure 1. Cell order and input planes. Policy index <code>k</code> is cell <code>k</code> of the row-major 9 × 9 grid. Cutting that grid into 3 × 3 blocks gives the sub-boards in <code>big_move</code> order, with their cells in <code>small_move</code> order. That is exactly how the block network cuts its input (§3).</figcaption>
+</figure>
+
+<ul>
+  <li><strong>Relative to the side to move.</strong> Planes 0, 1, 3 and 4 swap roles with the player, so one set of weights plays both sides. The value head is the engine's usual relative output: one value per player, from the view of the player to move.</li>
+  <li><strong>Planes 3–5 give the macro board for free.</strong> Without them the network must first learn that three own stones in a row inside a 3 × 3 block claim that block, before it can reason about the macro game. The doc comment of <code>encode_alphazero_planes</code> notes that value learning was far slower without them.</li>
+  <li><strong>Plane 2 carries the "sent to" rule.</strong> It marks the empty cells of every sub-board the side to move may play in: one sub-board after a forced move, all open ones after a free move. Without it, the network would have to infer the target from the opponent's last move, which the input does not contain.</li>
+  <li><strong>Plane 6 tells who moved first.</strong> The rest of the encoding is symmetric between the players, but the game is not: the first mover wins clearly more of the decisive games. The plane lets the value head learn that.</li>
+  <li><strong>Cost.</strong> One <code>fill(0.0)</code> of 567 floats, one pass over the 81 cells, and one <code>fill(1.0)</code> for plane 6. The encoder runs once per leaf on the game threads, not on the inference workers.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="blocknet">3. The block network</h2>
+<p class="file"><code>AlphaZeroNetConfig::BlockNet</code> in <code>src/nn.rs</code> (candle) and <code>src/nn_tch.rs</code> (libtorch); <code>BlockLayout</code> in <code>src/nn.rs</code></p>
+
+<p>The architecture is generic: any board made of identical rectangular blocks, where <code>in_planes × H × W</code> is the input length and <code>H × W</code> the policy length. UTTT uses it with nine 3 × 3 blocks. The idea is the inductive bias that makes convolutions work on boards, applied where it fits UTTT: all nine sub-boards follow the same rules, so one small encoder with shared weights embeds each of them.</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 400" role="img" aria-label="Block network data flow. The 567 input floats are cut into nine tokens of 63 floats, one per sub-board. A local encoder with shared weights turns each token into 64 numbers. The nine embeddings are concatenated to 576 numbers, projected to 256 by global_fc, and passed through ten residual MLP blocks, giving the global state g. The value head maps g through 64 to two values with tanh. For the policy, policy_ctx projects g to a 64-number context, shared by all sub-boards or one per sub-board; it is added to each token's embedding, and a policy head shared by all tokens turns each sum into nine cell logits, which logits_to_grid puts back into the 81-cell order.">
+  <!-- trunk -->
+  <rect class="bx" x="15" y="40" width="115" height="58" rx="6"/>
+  <text class="h" x="72" y="63" text-anchor="middle">input</text><text class="m" x="72" y="82" text-anchor="middle">7 × 9 × 9</text>
+
+  <rect class="bx" x="150" y="40" width="115" height="58" rx="6"/>
+  <text class="h" x="207" y="63" text-anchor="middle">tokens</text><text class="m" x="207" y="82" text-anchor="middle">9 × 63</text>
+
+  <rect class="ac" x="285" y="40" width="135" height="58" rx="6"/>
+  <text class="h" x="352" y="58" text-anchor="middle">local encoder</text>
+  <text class="s" x="352" y="74" text-anchor="middle">shared by all 9 tokens</text>
+  <text class="m" x="352" y="90" text-anchor="middle">63→64→64 + skip</text>
+
+  <rect class="bx" x="440" y="40" width="115" height="58" rx="6"/>
+  <text class="h" x="497" y="63" text-anchor="middle">concat</text><text class="m" x="497" y="82" text-anchor="middle">9 × 64 = 576</text>
+
+  <rect class="bx" x="575" y="40" width="120" height="58" rx="6"/>
+  <text class="h" x="635" y="63" text-anchor="middle">global_fc</text><text class="m" x="635" y="82" text-anchor="middle">576 → 256, LN</text>
+
+  <rect class="bx" x="715" y="40" width="170" height="58" rx="6"/>
+  <text class="h" x="800" y="58" text-anchor="middle">10 residual blocks</text>
+  <text class="m" x="800" y="76" text-anchor="middle">256 → 256 → 256</text>
+  <text class="s" x="800" y="91" text-anchor="middle">output: global state g</text>
+
+  <line class="ln" x1="130" y1="69" x2="148" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="265" y1="69" x2="283" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="420" y1="69" x2="438" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="555" y1="69" x2="573" y2="69" marker-end="url(#arr)"/>
+  <line class="ln" x1="695" y1="69" x2="713" y2="69" marker-end="url(#arr)"/>
+
+  <!-- value head -->
+  <rect class="bx" x="715" y="140" width="170" height="58" rx="6"/>
+  <text class="h" x="800" y="163" text-anchor="middle">value head</text>
+  <text class="m" x="800" y="182" text-anchor="middle">256 → 64 → 2, tanh</text>
+  <line class="ln" x1="850" y1="98" x2="850" y2="138" marker-end="url(#arr)"/>
+  <line class="ln" x1="800" y1="198" x2="800" y2="222" marker-end="url(#arr)"/>
+  <text class="s" x="800" y="236" text-anchor="middle">2 values (relative)</text>
+
+  <!-- policy context -->
+  <rect class="wn" x="575" y="140" width="120" height="58" rx="6"/>
+  <text class="h" x="635" y="158" text-anchor="middle">policy_ctx</text>
+  <text class="m" x="635" y="175" text-anchor="middle">256 → 64</text>
+  <text class="s" x="635" y="190" text-anchor="middle">or 256 → 9 × 64</text>
+  <polyline class="ln" points="740,98 740,118 635,118 635,138" marker-end="url(#arr)"/>
+
+  <!-- add context -->
+  <rect class="bx" x="575" y="262" width="120" height="58" rx="6"/>
+  <text class="h" x="635" y="285" text-anchor="middle">add context</text>
+  <text class="m" x="635" y="304" text-anchor="middle">t_k + ctx_k, ReLU</text>
+  <line class="ln" x1="635" y1="198" x2="635" y2="260" marker-end="url(#arr)"/>
+  <polyline class="lna" points="352,98 352,291 573,291" marker-end="url(#arra)"/>
+  <text class="s at" x="360" y="283">token embeddings t_k (9 × 64)</text>
+
+  <!-- policy head -->
+  <rect class="ac" x="715" y="262" width="170" height="58" rx="6"/>
+  <text class="h" x="800" y="280" text-anchor="middle">policy head</text>
+  <text class="s" x="800" y="296" text-anchor="middle">shared by all 9 tokens</text>
+  <text class="m" x="800" y="312" text-anchor="middle">64 → 64 → 9</text>
+  <line class="ln" x1="695" y1="291" x2="713" y2="291" marker-end="url(#arr)"/>
+  <line class="ln" x1="800" y1="320" x2="800" y2="346" marker-end="url(#arr)"/>
+  <text class="s" x="800" y="362" text-anchor="middle">9 × 9 logits → logits_to_grid</text>
+  <text class="s" x="800" y="377" text-anchor="middle">→ 81 logits in cell order</text>
+</svg>
+<figcaption>Figure 2. <code>BlockNet</code> as UTTT's default <code>block_deeper</code> preset uses it (10 residual blocks of width 256). The blue parts have one set of weights applied to every sub-board. The orange box is the only part that can tell sub-boards apart: with a shared context it cannot (§5).</figcaption>
+</figure>
+
+<h3>Step by step</h3>
+<ol>
+  <li><strong>Tokens.</strong> <code>BlockLayout::tokens</code> reshapes <code>[B, 7·81]</code> to <code>[B, 7, 3, 3, 3, 3]</code> (plane, block row, cell row, block column, cell column), permutes to <code>[B, 3, 3, 7, 3, 3]</code> and flattens to <code>[B, 9, 63]</code>. Token <code>k = block_row · 3 + block_col</code> is sub-board <code>big_move = k</code>, holding its 7 × 3 × 3 input values. A unit test (<code>block_net_layout_matches_uttt_move_indexing</code>) pins that correspondence.</li>
+  <li><strong>Local encoder, shared.</strong> <code>local_fc1</code> (63 → 64), <code>local_norm1</code>, ReLU, then <code>local_fc2</code> (64 → 64) with <code>local_norm2</code> as a residual branch, ReLU. A linear layer on a <code>[B, 9, 63]</code> tensor applies the same weights to all nine tokens, so this is a batched matrix product, not nine layers.</li>
+  <li><strong>Global trunk.</strong> The nine embeddings are concatenated in token order (<code>[B, 576]</code>), so the position of a sub-board on the macro board is the position of its slice. <code>global_fc</code> (576 → 256) and <code>global_norm</code> give <code>g</code>, which passes through <code>num_res_blocks</code> residual MLP blocks: <code>fc1 → LN → ReLU → fc2 → LN</code>, added to the input, then ReLU.</li>
+  <li><strong>Value head.</strong> <code>value_fc1</code> (256 → 64), ReLU, <code>value_fc2</code> (64 → 2), <code>tanh</code>. Two outputs because the engine's value vector has one entry per player.</li>
+  <li><strong>Policy head.</strong> <code>policy_ctx</code> projects <code>g</code> to a context of 64 numbers (or one per block, §5) and adds it to each token embedding <code>t_k</code> from step 2. The shared <code>policy_fc1</code> (64 → 64), ReLU and <code>policy_fc2</code> (64 → 9) turn each sum into the nine cell logits of that sub-board. <code>BlockLayout::logits_to_grid</code> puts the <code>[B, 9, 9]</code> logits back into the 81-cell row-major order of Figure 1.</li>
+</ol>
+
+<h3>Why this shape</h3>
+<ul>
+  <li><strong>Matrix products only.</strong> There are no convolutions, so it runs at MLP speed on every backend, including candle's Metal path and libtorch MPS. The convolutional <code>resnet</code> preset was 6.6 times slower and learned no more per game (playbook §2).</li>
+  <li><strong>Local detail reaches the policy directly.</strong> The policy head sees each sub-board's own embedding <code>t_k</code> plus the global context, so cell-level tactics don't have to survive the trip through the 256-wide trunk.</li>
+  <li><strong>Zero-initialized output layers.</strong> <code>policy_fc2</code> and <code>value_fc2</code> are built by <code>linear_zero</code>. An untrained net gives uniform priors and value 0, a clean pure-search start. A value head saturated at initialization (predicting about +1 everywhere) was one of the reasons nothing learned in the first runs; with <code>tanh</code> at saturation the gradient vanishes.</li>
+  <li><strong>The same network on both backends.</strong> candle and libtorch build <code>BlockNet</code> with the same layers and the same parameter names, so a checkpoint loads on either.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="presets">4. Network presets and sizes</h2>
+<p class="file"><code>net_block</code>, <code>net_block_deep</code>, <code>net_block_deeper</code>, <code>net_block_ctx</code>, <code>net_resnet</code>, <code>net_mlp</code>; <code>UltimateTicTacToe::net_presets</code></p>
+
+<p><code>net_config()</code> returns <code>net_block_deeper()</code>, and <code>net_presets()</code> lists it first, because Experiments fall back to the first preset. All block presets share <code>local_dim</code> 64, <code>hidden_dim</code> 256 and <code>head_hidden</code> 64 and differ in depth and policy context. Parameter counts below are computed from the layer shapes; the <code>block_deeper</code> count matches the 1.52M in the doc comment of <code>checkpoints::describe</code>.</p>
+
+<div class="table-wrap"><table>
+<tr><th>Preset</th><th>Architecture</th><th class="num">Parameters</th><th>Verdict (playbook)</th></tr>
+<tr><td><code>block_deeper</code> <span class="pill">default</span></td><td>BlockNet, 10 residual blocks</td><td class="num">1,520,587</td><td>The default since Nov 27. Run6 reached the reference net's level from scratch in about 7 h</td></tr>
+<tr><td><code>block_ctx</code></td><td><code>block_deeper</code> with one policy context per sub-board</td><td class="num">1,652,171</td><td>Prototype; not trained yet (§5)</td></tr>
+<tr><td><code>block</code></td><td>BlockNet, 3 residual blocks</td><td class="num">592,331</td><td>Fast; plateaus at about 1370–1390 Elo</td></tr>
+<tr><td><code>block_deep</code></td><td>BlockNet, 6 residual blocks</td><td class="num">990,155</td><td>Reached the reference strength (<code>uttt_deep27h</code>) and plateaued there through three runs</td></tr>
+<tr><td><code>resnet</code></td><td><code>ResNet2d</code>, 4 blocks of 64 channels, 3 × 3 convolutions</td><td class="num">—</td><td>6.6× slower than <code>block</code>, not better per game</td></tr>
+<tr><td><code>mlp</code></td><td><code>ResMlp</code> 128 wide, 2 blocks</td><td class="num">—</td><td>Learned poorly: a flat vector loses the board structure</td></tr>
+</table></div>
+
+<ul>
+  <li><strong>Where the parameters are.</strong> In <code>block_deeper</code>, the ten residual blocks hold 1,326,080 parameters (132,608 each) and <code>global_fc</code> 147,712. The shared local encoder holds 8,512, the shared policy head (<code>policy_fc1</code>, <code>policy_fc2</code>) 4,745, and <code>policy_ctx</code> 16,448.</li>
+  <li><strong>Resizing.</strong> The knobs <code>net_blocks</code> and <code>net_width</code> pass through <code>AlphaZeroHyperparams::sized_net</code> to <code>AlphaZeroNetConfig::with_size</code>, which changes <code>num_res_blocks</code> and <code>hidden_dim</code> only; encoders and heads keep their sizes (unit test <code>net_size_knobs_resize_only_the_residual_tower</code>). A resized net counts as <code>"custom"</code> in <code>checkpoints::preset_name</code>.</li>
+  <li><strong>No growing.</strong> A deeper net trains from scratch; there is no conversion from <code>block</code> to <code>block_deep</code>. The one conversion that exists is the widening of the policy context (§5).</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="context">5. Per-block policy context</h2>
+<p class="file"><code>per_block_context</code> in <code>AlphaZeroNetConfig::BlockNet</code>; <code>checkpoints::widen_policy_context</code></p>
+
+<p>With the shared context, <code>policy_ctx</code> projects <code>g</code> to one 64-number vector that is broadcast to all nine tokens. The policy head then sees a sub-board's contents and the global state, but not <em>which</em> sub-board it is scoring. Two sub-boards with equal contents get equal logits, even when one of them decides the game.</p>
+<p>That matters on free moves, where the player picks the sub-board and must rank them by their weight on the macro board. Free moves were 12% of all moves and occurred in 199 of 200 games of <code>uttt_run6_iter1073</code> (playbook §2).</p>
+<ul>
+  <li><strong>The change.</strong> With <code>per_block_context: true</code>, <code>policy_ctx</code> projects <code>g</code> to <code>9 × 64</code> numbers, one context per token. The output rows are block-major, so rows <code>64k .. 64k + 64</code> are token <code>k</code>'s. The bias of each slice acts as a learned position embedding.</li>
+  <li><strong>The cost.</strong> <code>(blocks − 1) × local_dim × (hidden_dim + 1)</code> = 8 × 64 × 257 = 131,584 extra parameters, about 9% more than <code>block_deeper</code>, and negligible compute.</li>
+  <li><strong>Converting a checkpoint without changing it.</strong> <code>widen_policy_context</code> reads a <code>block_deeper</code> checkpoint, tiles <code>policy_ctx.weight</code> and <code>policy_ctx.bias</code> nine times along the output dimension (<code>Tensor::cat</code>), and writes the new file with the new config. Every block starts with a copy of the shared projection, so the widened net computes exactly what the original did and can then learn block-specific contexts. It refuses networks that are not block networks or are already widened.</li>
+  <li><strong>Old files.</strong> The field is <code>#[serde(default)]</code>, so checkpoint metadata written before it existed reads as the shared context.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="symmetries">6. Symmetries</h2>
+<p class="file"><code>UltimateTicTacToe::symmetries</code>; <code>Symmetry::dihedral_grid</code> and <code>Symmetry::from_cell_permutation</code> in <code>src/training.rs</code></p>
+
+<ul>
+  <li><strong>Why they are exact.</strong> Rotating or reflecting the whole 9 × 9 grid applies the same transform to the macro board and to every sub-board. Cell <code>j</code> sends the opponent to sub-board <code>j</code>; after the transform, cell <code>σ(j)</code> sends to sub-board <code>σ(j)</code>. The "sent to" rule and every win line survive, so all eight dihedral transforms map the game onto itself.</li>
+  <li><strong>How they are built.</strong> <code>dihedral_grid(7, 9)</code> makes, for each of the eight transforms, a source index per destination cell of the 9 × 9 grid. <code>from_cell_permutation</code> repeats that permutation on each of the seven planes for the state and uses it as is for the 81 policy entries. Plane 6 is constant, so it is unaffected.</li>
+  <li><strong>Where they apply.</strong> The replay buffer stores each position once. <code>ReplayBuffer::with_symmetries</code> registers the group, and every sampled position is transformed by a uniformly random member. That is eight times the data at no storage cost.</li>
+  <li><strong>Tested.</strong> <code>dihedral_symmetries_commute_with_rules_and_encoding</code> plays random games side by side with their transformed copies. At every move it checks that the legal moves map onto the legal moves and that the encoding of the copy is the permuted encoding of the original; at the end, that both games ended the same way.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="training">7. Training defaults</h2>
+<p class="file"><code>UltimateTicTacToe::hyperparams</code> on top of <code>AlphaZeroHyperparams::GENERIC</code></p>
+
+<div class="table-wrap"><table>
+<tr><th>Knob</th><th class="num">UTTT</th><th class="num">Generic</th><th>Why, and what the pod runs</th></tr>
+<tr><td><code>games_per_iteration</code></td><td class="num">1024</td><td class="num">128</td><td>Keeps the inference batches full; 1024 games learned 1.7× faster per minute than 256 in a 15-minute comparison. The A40 pod uses 2048</td></tr>
+<tr><td><code>simulations_per_move</code></td><td class="num">64</td><td class="num">64</td><td>Best from scratch on short budgets; the pod uses 200 later in training (400 gave nothing more)</td></tr>
+<tr><td><code>opening_moves</code></td><td class="num">8</td><td class="num">4</td><td>The first 8 moves are sampled by visit count, for variety</td></tr>
+<tr><td><code>value_q_weight</code></td><td class="num">0.5</td><td class="num">0</td><td>Value target <code>0.5·z + 0.5·q</code>, meant to damp the noise of near-random early games. The 0 vs 0.5 comparison is still open</td></tr>
+<tr><td><code>train_steps</code> × <code>batch_size</code></td><td class="num">800 × 256</td><td class="num">100 × 128</td><td>About 4 visits per new position (1024 games × ~50 positions × 4 / 256). The pod uses 200–400 × 1024, the same samples with faster SGD</td></tr>
+<tr><td><code>learning_rate</code></td><td class="num">2e-3</td><td class="num">1e-3</td><td>2e-3 from scratch, 6e-4 to continue, 2e-4 for the final hours</td></tr>
+<tr><td><code>buffer_capacity</code></td><td class="num">300,000</td><td class="num">100,000</td><td>About 6k games, 5.5 iterations at 1024 games</td></tr>
+<tr><td><code>eval_games</code> / <code>eval_sims</code></td><td class="num">48 / 0</td><td class="num">40 / 0</td><td>24 openings × both colors. 0 sims means the self-play budget; the pod sets 100</td></tr>
+<tr><td>Dirichlet α / ε, <code>c_init</code> / <code>c_base</code>, FPU</td><td class="num">generic</td><td class="num">0.3 / 0.25, 1.25 / 19652, absolute 0</td><td>Never varied</td></tr>
+</table></div>
+
+<ul>
+  <li><strong>Positions per game.</strong> About 53, so 1024 games give about 54k positions per iteration.</li>
+  <li><strong>Draws.</strong> Between nets of similar strength 50–66% of the games are drawn, more with deeper search. Draws narrow the score range: a few points of match score are a real difference.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="opponents">8. Evaluation and opponents</h2>
+<p class="file"><code>PlayableGame for UltimateTicTacToe</code>; <code>UtttHeuristic</code>; <code>src/utttai.rs</code></p>
+
+<h3>The training evaluation</h3>
+<ul>
+  <li><strong><code>eval_openings</code></strong> draws seeded random 2-ply openings (<code>random_openings</code>, seed 4242). Each is played with both colors, so the seat swap cancels what an opening favours. Moves are argmax, without noise.</li>
+  <li><strong>It understates a trained net.</strong> At 100 simulations it scored <code>run6_iter1073</code> about 4 points lower than 400- and 800-simulation matches did. Decisions go by lab matches of 400 games at 400 simulations (about ±1.6 points).</li>
+</ul>
+
+<h3>Classic opponents</h3>
+<ul>
+  <li><strong><code>UtttHeuristic</code></strong> scores a position for Minimax. For each macro win line not blocked by a drawn sub-board, it counts the sub-boards won by the one player if the other has none on that line, weighted by <code>macro_weight</code> (9.0). It adds <code>TttHeuristic</code> for every open sub-board and returns <code>[s, −s]</code>.</li>
+  <li><strong>Saturated quickly.</strong> Minimax at depths 1–3 and MCTS with 200 random-rollout simulations are beaten after about 5 minutes of training. After that only AlphaZero checkpoints serve as opponents.</li>
+</ul>
+
+<h3>uttt.ai as an external reference</h3>
+<p>The arena engine <code>utttai</code> ports the engine of uttt.ai (Apache-2.0). It is a yardstick from outside the project, trained independently.</p>
+<ul>
+  <li><strong>Network.</strong> The site's 5M-parameter ONNX file (<code>MODEL_URL</code>, kept at <code>checkpoints/external/utttai_stage2.onnx</code>), run on the CPU with tract. Its input has four planes: own stones, opponent stones, ±1 for the side to move, and legal moves.</li>
+  <li><strong>Search.</strong> Sequential, one leaf per simulation, selection <code>−Q + c · max(0.01, P) · √N / (n + 1)</code> with <code>EXPLORATION</code> = 2. The final move is the argmax of <code>n + P · max(0, 100 − 0.1 · N)</code>. The subtree of the played move is kept, as on the site.</li>
+  <li><strong>Where it stands.</strong> <code>run6_iter1367</code> at 400 simulations scored 42.8% against uttt.ai at 1000. At 1000 simulations each, <code>uttt_deep27h</code> scored 58% in 100 games (playbook §4).</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="lessons">9. Design choices and why</h2>
+<p>Most of these came from a run that failed or stalled; the playbook has the full history. Two rows rest on weaker evidence and say so.</p>
+<div class="table-wrap"><table>
+<tr><th>Choice</th><th>What forced it</th></tr>
+<tr><td>Zero-initialized policy and value output layers</td><td>A value head saturated at initialization never learned (Nov 14)</td></tr>
+<tr><td>libtorch as the default training backend</td><td>candle's LayerNorm had no backward pass, so every layer in front of it never learned and earlier architecture comparisons were invalid (Nov 15)</td></tr>
+<tr><td>BlockNet instead of a flat MLP or a ResNet</td><td>The flat MLP learned poorly; the ResNet was 6.6× slower without learning more per game</td></tr>
+<tr><td>Macro-board planes 3–5</td><td>According to the doc comment of <code>encode_alphazero_planes</code>, value learning was far slower without them; the playbook records no measurement</td></tr>
+<tr><td>Many cheap games (1024 per iteration, 64 sims) from scratch</td><td>At short budgets the number of games counted more than the quality of the targets: 32 ≈ 64 sims > 128 (Nov 20)</td></tr>
+<tr><td>3 → 6 → 10 residual blocks</td><td>Each size plateaued with every training lever tried; 3 → 6 helped clearly, 6 → 10 reached the same level without passing it so far</td></tr>
+<tr><td>Per-block policy context (prototype)</td><td>Not a run result: a shared context can't tell sub-boards apart on free moves, which occur in almost every game. Untrained so far</td></tr>
+</table></div>
+
+<!-- ============================================================ -->
+<h2 id="codemap">10. Code map</h2>
+<div class="table-wrap"><table>
+<tr><th>Item</th><th>Where</th><th>Role</th></tr>
+<tr><td><code>UtttMove</code>, <code>UtttState</code>, <code>SubBoardStatus</code>, <code>UltimateTicTacToe</code></td><td><code>src/games/ultimate_ttt.rs</code></td><td>Rules, compact state, move iteration</td></tr>
+<tr><td><code>encode_alphazero_planes</code>, <code>to_policy_index</code> / <code>from_policy_index</code></td><td><code>src/games/ultimate_ttt.rs</code></td><td>Network input and policy order</td></tr>
+<tr><td><code>net_block*</code>, <code>net_resnet</code>, <code>net_mlp</code>, <code>hyperparams</code>, <code>symmetries</code></td><td><code>src/games/ultimate_ttt.rs</code></td><td>The <code>AlphaZeroGame</code> implementation</td></tr>
+<tr><td><code>BlockNet</code>, <code>BlockTrunk</code>, <code>BlockLayout</code>, <code>linear_zero</code></td><td><code>src/nn.rs</code>, <code>src/nn_tch.rs</code></td><td>The block network on both backends</td></tr>
+<tr><td><code>widen_policy_context</code>, <code>describe</code>, <code>preset_name</code></td><td><code>src/checkpoints.rs</code></td><td>Checkpoint conversion and naming</td></tr>
+<tr><td><code>Symmetry::dihedral_grid</code></td><td><code>src/training.rs</code></td><td>Augmentation permutations</td></tr>
+<tr><td><code>UtttHeuristic</code>, <code>TttHeuristic</code></td><td><code>src/games/ultimate_ttt.rs</code>, <code>src/games/tic_tac_toe.rs</code></td><td>Minimax evaluation</td></tr>
+<tr><td><code>UtttAiNet</code>, <code>UtttAiPlayer</code></td><td><code>src/utttai.rs</code></td><td>uttt.ai port for arena matches</td></tr>
+<tr><td><code>train_alphazero</code></td><td><code>examples/train_alphazero.rs</code></td><td>Headless trainer for the board games</td></tr>
+</table></div>
+
+</main>
+</body>
+</html>
