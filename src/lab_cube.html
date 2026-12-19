@@ -54,8 +54,19 @@
           <option value="beam">Beam</option><option value="mcts">MCTS</option>
         </select>
         <label class="cb-mcts">sims <input type="number" id="cb-sims" value="800" min="1" step="100" onchange="cbThink()"></label>
-        <label class="cb-beam" title="Cubes the beam keeps per step: wider finds shorter solutions and solves more, but takes longer">width <input type="number" id="cb-width" value="1024" min="1" max="65536" step="256" onchange="cbThink()"></label>
-        <label class="cb-beam" title="How the beam ranks cubes: value, policy, top<k> (e.g. top4) or mix<weight> (ln value + weight × path log-probability)">ranking <input type="text" id="cb-ranking" value="mix0.4" size="7" onchange="cbThink()"></label>
+        <label class="cb-beam" title="Beam settings tuned for the best network (trial 2 of tuning round 2) on 300 random cubes: share solved and network evaluations per cube. Other networks may want others.">preset
+          <select id="cb-preset" onchange="cbPresetChanged()">
+            <option value="11,mix0.10,0.68,1.62">fast · ~40% at 2.5k evals</option>
+            <option value="36,mix0.04,0.75,5.07">medium · ~91% at 8k evals</option>
+            <option value="72,mix0.07,0.70,6.61" selected>reliable · ~100% at 12k evals</option>
+            <option value="117,mix0.01,0.58,17.29">thorough · 100%, shortest, 14k evals</option>
+            <option value="1024,mix0.4,1,">plain · every move, no margin</option>
+            <option value="">custom</option>
+          </select></label>
+        <label class="cb-beam" title="Cubes the beam keeps per step: wider finds shorter solutions and solves more, but takes longer">width <input type="number" id="cb-width" value="72" min="1" max="65536" step="8" onchange="cbCustom()"></label>
+        <label class="cb-beam" title="How the beam ranks cubes: value, policy, top<k> (e.g. top4) or mix<weight> (ln value + weight × path log-probability)">ranking <input type="text" id="cb-ranking" value="mix0.07" size="7" onchange="cbCustom()"></label>
+        <label class="cb-beam" title="Prior mass expanded per cube: its most likely moves until their priors sum to this (1 = every move)">mass <input type="number" id="cb-mass" value="0.70" min="0.05" max="1" step="0.05" onchange="cbCustom()"></label>
+        <label class="cb-beam" title="Keep only cubes within this of the step's best score, in log units (empty = no margin)">margin <input type="text" id="cb-margin" value="6.61" size="5" onchange="cbCustom()"></label>
         <button class="btn secondary" id="cb-auto" onclick="cbToggleAuto()" title="Solve: play the solver's moves one after another">▶</button>
         <button class="btn secondary" onclick="cbPlayShown()" title="Play the solver's move">⏭</button>
         <label title="Pause between solver moves">Delay <input type="number" id="cb-delay" value="400" min="0" step="100"> ms</label>
@@ -271,8 +282,28 @@ function cbEngine() {
 // The beam search's options, or null in MCTS mode.
 function cbBeam() {
   if (document.getElementById('cb-mode').value !== 'beam') return null;
-  return { width: parseInt(document.getElementById('cb-width').value, 10) || 1024,
-           ranking: document.getElementById('cb-ranking').value.trim() || 'mix0.4' };
+  const margin = parseFloat(document.getElementById('cb-margin').value);
+  return { width: parseInt(document.getElementById('cb-width').value, 10) || 72,
+           ranking: document.getElementById('cb-ranking').value.trim() || 'mix0.4',
+           mass: parseFloat(document.getElementById('cb-mass').value) || 1,
+           margin: Number.isFinite(margin) ? margin : null };
+}
+
+// A preset fills in the beam's settings; changing one of them by hand makes them custom.
+function cbPresetChanged() {
+  const preset = document.getElementById('cb-preset').value;
+  if (!preset) return;
+  const [width, ranking, mass, margin] = preset.split(',');
+  document.getElementById('cb-width').value = width;
+  document.getElementById('cb-ranking').value = ranking;
+  document.getElementById('cb-mass').value = mass;
+  document.getElementById('cb-margin').value = margin;
+  cbThink();
+}
+
+function cbCustom() {
+  document.getElementById('cb-preset').value = '';
+  cbThink();
 }
 
 function cbModeChanged() {

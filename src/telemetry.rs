@@ -2595,6 +2595,12 @@ fn handle_http_connection(mut stream: TcpStream, hub: &TelemetryHub) -> std::io:
         return write_http_response(&mut stream, "200 OK", "application/json", &updated);
     }
 
+    if method == "GET" && raw_path.starts_with("/api/runs") {
+        let query = raw_path.split('?').nth(1).unwrap_or("");
+        let json = crate::run_records::runs_json(extract_query_param(query, "name").unwrap_or(""));
+        return write_http_response(&mut stream, "200 OK", "application/json", &json);
+    }
+
     if raw_path.starts_with("/api/experiments") {
         if method == "POST" {
             let req: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
@@ -3224,19 +3230,20 @@ fn escape_json(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// The dashboard with the Experiments tab (`lab_experiments.html`) and the Play tab
-/// (`lab_play.html`) spliced in.
+/// The dashboard with the Experiments tab (`lab_experiments.html`), the Runs tab (`lab_runs.html`)
+/// and the Play tab (`lab_play.html`) spliced in.
 static DASHBOARD_PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     const EXPERIMENTS_TAB: &str = include_str!("lab_experiments.html");
+    const RUNS_TAB: &str = include_str!("lab_runs.html");
     const PLAY_TAB: &str = include_str!("lab_play.html");
     const CUBE_VIEW: &str = include_str!("lab_cube.html");
     DASHBOARD_HTML
         .replacen(
             "</button>\n</div>\n\n<!-- TAB 1",
-            "</button>\n  <button class=\"tab-btn\" id=\"tab-btn-experiments\" onclick=\"switchTab('experiments')\">🧪 Experiments</button>\n</div>\n\n<!-- TAB 1",
+            "</button>\n  <button class=\"tab-btn\" id=\"tab-btn-experiments\" onclick=\"switchTab('experiments')\">🧪 Experiments</button>\n  <button class=\"tab-btn\" id=\"tab-btn-runs\" onclick=\"switchTab('runs')\">📈 Runs</button>\n</div>\n\n<!-- TAB 1",
             1,
         )
-        .replacen("<script>", &format!("{EXPERIMENTS_TAB}\n{}\n<script>", PLAY_TAB.replacen("<!-- CUBE VIEW -->", CUBE_VIEW, 1)), 1)
+        .replacen("<script>", &format!("{EXPERIMENTS_TAB}\n{RUNS_TAB}\n{}\n<script>", PLAY_TAB.replacen("<!-- CUBE VIEW -->", CUBE_VIEW, 1)), 1)
 });
 
 const DASHBOARD_HTML: &str = r#"<!DOCTYPE html>
@@ -4179,7 +4186,10 @@ function switchTab(tab) {
   document.getElementById('tab-btn-play').classList.toggle('active', tab === 'play');
   document.getElementById('tab-experiments').classList.toggle('hidden', tab !== 'experiments');
   document.getElementById('tab-btn-experiments').classList.toggle('active', tab === 'experiments');
+  document.getElementById('tab-runs').classList.toggle('hidden', tab !== 'runs');
+  document.getElementById('tab-btn-runs').classList.toggle('active', tab === 'runs');
   if (tab === 'experiments') expRefresh(true);
+  if (tab === 'runs') runsRefresh();
   if (tab === 'play') playActivated();
   if (tab === 'arena') {
     updateEstimatedTimes();

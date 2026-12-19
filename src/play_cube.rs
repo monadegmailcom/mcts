@@ -54,6 +54,16 @@ pub struct BeamRequest {
     pub width: usize,
     /// How the cubes are ranked: `value`, `policy`, `top<k>` or `mix<weight>` (see [`BeamRanking`]).
     pub ranking: String,
+    /// Prior mass expanded per cube (`1`: every move, see [`BeamSearch`]).
+    #[serde(default = "full_mass")]
+    pub mass: f32,
+    /// Keep only cubes within this of the step's best score, in log units (`None`: no margin).
+    #[serde(default)]
+    pub margin: Option<f32>,
+}
+
+const fn full_mass() -> f32 {
+    1.0
 }
 
 /// Largest beam width a request may ask for: about 700k network evaluations per step.
@@ -148,7 +158,11 @@ pub fn respond(
         Some(OpponentSpec::AlphaZero { checkpoint, sims }) if !state.is_solved() && state.remaining_steps > 0 => match &req.beam {
             Some(b) => {
                 let ranking: BeamRanking = b.ranking.parse()?;
-                let search = BeamSearch::new(b.width.clamp(1, MAX_BEAM_WIDTH), ranking, 8192);
+                let search = BeamSearch {
+                    mass: b.mass.clamp(f32::MIN_POSITIVE, 1.0),
+                    margin: b.margin.map_or(f32::INFINITY, |m| m.max(0.0)),
+                    ..BeamSearch::new(b.width.clamp(1, MAX_BEAM_WIDTH), ranking, 8192)
+                };
                 beam = Some(solve(state, network(checkpoint)?.evaluator(), search, checkpoint));
             }
             None => analysis = Some(analyse(state, network(checkpoint)?.as_ref(), *sims, discount, req.seed, checkpoint)),
@@ -165,7 +179,14 @@ fn solve<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1>>(state: RubiksState, eval
     let task = BeamTask { stickers: state.stickers, budget: state.remaining_steps as usize };
     let (mut solutions, evaluations) = beam_solve(evaluator, 0, &[task], search);
     CubeBeam {
-        engine: format!("Beam {} × {} · {}", search.width, search.ranking, if checkpoint.is_empty() { "live" } else { checkpoint }),
+        engine: format!(
+            "Beam {} × {}{}{} · {}",
+            search.width,
+            search.ranking,
+            if search.mass < 1.0 { format!(" · mass {}", search.mass) } else { String::new() },
+            if search.margin.is_finite() { format!(" · margin {}", search.margin) } else { String::new() },
+            if checkpoint.is_empty() { "live" } else { checkpoint }
+        ),
         solution: solutions.pop().flatten(),
         evaluations,
         millis: start.elapsed().as_secs_f64() * 1000.0,
@@ -263,7 +284,7 @@ mod tests {
         assert_eq!(beam.solution, Some(vec![1, 7]));
         assert!(beam.evaluations > 0);
         let engine = Some(OpponentSpec::AlphaZero { checkpoint: "live".into(), sims: 1 });
-        let req = CubePlayRequest { moves: vec![6, 0], moves_left: 2, engine, seed: 0, beam: Some(BeamRequest { width: 64, ranking: "best".into() }) };
+        let req = CubePlayRequest { moves: vec![6, 0], moves_left: 2, engine, seed: 0, beam: Some(BeamRequest { width: 64, ranking: "best".into(), mass: 1.0, margin: None }) };
         assert!(respond(&req, 0.9, |_| unreachable!()).is_err());
     }
 }

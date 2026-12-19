@@ -25,6 +25,7 @@ pub mod play_cube;
 pub mod nn_tch;
 pub mod player;
 pub mod root_parallel;
+pub mod run_records;
 pub mod statistics;
 pub mod telemetry;
 pub mod training;

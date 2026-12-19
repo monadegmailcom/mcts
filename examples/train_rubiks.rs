@@ -63,6 +63,11 @@
 //!   see [`BeamRanking`]), `beam_mass=1` (`< 1`: expand each cube's most likely moves up to this
 //!   prior mass), `beam_margin=inf` (keep only cubes within this of the step's best score, in log
 //!   units; see [`BeamSearch`]), `beam_threads=0` (`0` = all cores), `beam_batch=8192`
+//! - benchmark: `bench_every=0` (`> 0`: after every this many iterations, the network solves the
+//!   same random cubes by beam search, as `bench_rubiks scramble=100` and `tune_train` do; not
+//!   counted as training time, recorded as `bench`); command line only: `bench_widths=8,16` (one
+//!   beam search per width), `bench_ranking=mix0.4`, `bench_cubes=300`, `bench_scramble=100`
+//!   (quarter turns per cube), `bench_seed=2`
 //! - compute (command line only): `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512`,
 //!   `infer_workers=1`
 //!
@@ -125,7 +130,19 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 6] = ["backend", "device", "infer_batch", "infer_workers", "save", "init"];
+const FIXED: [&str; 11] = [
+    "backend",
+    "device",
+    "infer_batch",
+    "infer_workers",
+    "save",
+    "init",
+    "bench_widths",
+    "bench_ranking",
+    "bench_cubes",
+    "bench_scramble",
+    "bench_seed",
+];
 
 /// The options that may change between iterations (command line, overridden by the control file).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -146,6 +163,8 @@ struct Settings {
     eval_beam: usize,
     /// Seed of the evaluation's cubes (`0`: a new one per iteration).
     eval_seed: u64,
+    /// Iterations between benchmarks (`0`: never, see [`Bench`]).
+    bench_every: usize,
     beam: BeamSettings,
 }
 
@@ -385,6 +404,82 @@ impl Signal {
 /// The evaluation by beam search (`eval_beam`): `eval_games` cubes at every scramble depth from 1
 /// to `rounds`, each to be solved within its round's move budget, counted as
 /// [`RoundStats::benchmark`] counts the MCTS evaluation.
+/// The benchmark: the same random cubes, solved by beam search at each width. The cubes are
+/// those of `bench_rubiks scramble=<scramble> seed=<seed> cubes=<cubes>`, so the counts compare
+/// with its results and with `tune_train`'s.
+struct Bench {
+    widths: Vec<usize>,
+    ranking: BeamRanking,
+    scramble: usize,
+    tasks: Vec<BeamTask>,
+}
+
+/// One benchmark, as recorded in an iteration's `bench`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct BenchRecord {
+    cubes: usize,
+    scramble: usize,
+    ranking: String,
+    widths: Vec<usize>,
+    /// Cubes solved at each width.
+    solved: Vec<usize>,
+    secs: f64,
+}
+
+impl Bench {
+    fn parse(args: &Args) -> Result<Self, String> {
+        let widths = args
+            .get("bench_widths", "8,16".to_string())?
+            .split(',')
+            .map(|w| w.trim().parse::<usize>().map_err(|e| format!("bench_widths: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let (cubes, scramble, seed): (usize, usize, u64) =
+            (args.get("bench_cubes", 300)?, args.get("bench_scramble", 100)?, args.get("bench_seed", 2)?);
+        let rounds = RubiksSettings { rounds: RoundGame { max_rounds: 1, ..RoundGame::default() }, ..RubiksSettings::default() }
+            .sanitized()
+            .rounds;
+        let mut rng = SmallRng::seed_from_u64(seed);
+        let tasks = (0..cubes)
+            .map(|_| rounds.round(scramble, &mut rng))
+            .map(|g| BeamTask { stickers: g.state().stickers, budget: g.state().remaining_steps as usize })
+            .collect();
+        Ok(Self { widths, ranking: args.get("bench_ranking", BeamRanking::Mix(0.4))?, scramble, tasks })
+    }
+
+    fn run(
+        &self,
+        s: &Settings,
+        service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
+    ) -> BenchRecord {
+        let t = Instant::now();
+        let solved = self
+            .widths
+            .iter()
+            .map(|&width| {
+                let search = BeamSearch::new(width, self.ranking, s.beam.batch);
+                let group = s.beam.batch.div_ceil(11 * width).max(1);
+                let (found, _) = beam_solve_many(service.evaluator(), &self.tasks, search, group, s.beam.threads, None);
+                found.iter().filter(|(_, solution)| solution.is_some()).count()
+            })
+            .collect();
+        BenchRecord {
+            cubes: self.tasks.len(),
+            scramble: self.scramble,
+            ranking: self.ranking.to_string(),
+            widths: self.widths.clone(),
+            solved,
+            secs: t.elapsed().as_secs_f64(),
+        }
+    }
+}
+
+impl BenchRecord {
+    fn line(&self) -> String {
+        let at: Vec<String> = self.widths.iter().zip(&self.solved).map(|(w, n)| format!("{n} at width {w}")).collect();
+        format!("bench: {} of {} random cubes solved by {} · {:.0} s", at.join(", "), self.cubes, self.ranking, self.secs)
+    }
+}
+
 fn beam_evaluate(
     s: &Settings,
     service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
@@ -452,6 +547,7 @@ impl Settings {
             reuse: args.get::<f64>("reuse", 0.0)?.max(0.0),
             eval_beam: args.get("eval_beam", 0)?,
             eval_seed: args.get("eval_seed", 0)?,
+            bench_every: args.get("bench_every", 0)?,
             beam: BeamSettings::parse(args)?,
         })
     }
@@ -521,6 +617,9 @@ struct IterationRecord {
     /// The beam search phase, if there was one (its time counts in `train_secs`).
     #[serde(default)]
     beam: Option<BeamRecord>,
+    /// The benchmark after this iteration, if there was one.
+    #[serde(default)]
+    bench: Option<BenchRecord>,
 }
 
 /// The files of run `save` in the checkpoint folder.
@@ -594,6 +693,7 @@ fn run() -> Result<(), String> {
     let device = if cli.get("device", "gpu".to_string())? == "cpu" { NnDevice::cpu(backend) } else { NnDevice::best(backend) };
 
     let mut s = Settings::parse(&cli)?;
+    let bench = Bench::parse(&cli)?;
     let mut control_text = String::new();
     let mut records = files.read_records()?;
     let resume = !records.is_empty() && files.weights().exists();
@@ -742,6 +842,7 @@ fn run() -> Result<(), String> {
             value_loss: m.value_loss,
             buffer: buffer.len(),
             eval: None,
+            bench: None,
             beam,
             self_play,
             self_play_signal,
@@ -786,6 +887,11 @@ fn run() -> Result<(), String> {
             let stats = evaluate(&s, iter);
             records.last_mut().expect("just pushed").eval = Some(stats.clone());
             last_eval = Some(stats);
+        }
+        if s.bench_every > 0 && iter.is_multiple_of(s.bench_every) {
+            let record = bench.run(&s, &service);
+            println!("   {}", record.line());
+            records.last_mut().expect("just pushed").bench = Some(record);
         }
         files.write_records(&records).map_err(|e| format!("writing the iteration records: {e}"))?;
         if s.buffer_every > 0 && iter.is_multiple_of(s.buffer_every) {

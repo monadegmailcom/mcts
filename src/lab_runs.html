@@ -1,0 +1,217 @@
+<!-- TAB 5: RUNS (spliced into the dashboard by telemetry.rs) -->
+<div id="tab-runs" class="hidden">
+  <div class="card" style="margin-bottom:14px;">
+    <h2>
+      <span>📈 Headless Training Runs</span>
+      <span style="display:flex; gap:10px; align-items:center;">
+        <select id="runs-select" onchange="runsLoad()"></select>
+        <label class="hint" style="margin:0;"><input type="checkbox" id="runs-auto" checked> refresh every minute</label>
+      </span>
+    </h2>
+    <p class="hint" style="margin:0;">
+      Read-only view of the runs that <code>train_rubiks</code> writes into the checkpoint folder
+      (<code>&lt;save&gt;.iterations.jsonl</code>); they train outside the lab, which only reads their files.
+      <b>Whether a run still learns</b> shows in the benchmark: with <code>bench_every</code> the run solves the same
+      random cubes by beam search after every few iterations, as <code>bench_rubiks</code> and <code>tune_train</code> do.
+      A single benchmark varies by about ±20 cubes from one network snapshot to the next, so read the moving average
+      (solid line), not the points. Times are training hours (self-play, beam phase and SGD, without benchmarks).
+    </p>
+    <div id="runs-summary" style="margin-top:10px; font-size:0.85rem;"></div>
+  </div>
+  <div class="runs-grid">
+    <div class="card">
+      <h2><span>🎯 Benchmark: random cubes solved</span></h2>
+      <canvas id="runs-bench" width="900" height="300" style="width:100%;"></canvas>
+      <div id="runs-bench-legend" class="legend" style="flex-wrap:wrap;"></div>
+    </div>
+    <div class="card">
+      <h2><span>🔦 Beam phase: share of its cubes solved</span></h2>
+      <canvas id="runs-beam" width="900" height="300" style="width:100%;"></canvas>
+      <div id="runs-beam-legend" class="legend" style="flex-wrap:wrap;"></div>
+    </div>
+    <div class="card">
+      <h2><span>🎲 Self-play and evaluation: game score</span></h2>
+      <canvas id="runs-score" width="900" height="300" style="width:100%;"></canvas>
+      <div id="runs-score-legend" class="legend" style="flex-wrap:wrap;"></div>
+    </div>
+    <div class="card">
+      <h2><span>📉 Training loss on the replay buffer</span></h2>
+      <canvas id="runs-loss" width="900" height="300" style="width:100%;"></canvas>
+      <div id="runs-loss-legend" class="legend" style="flex-wrap:wrap;"></div>
+    </div>
+  </div>
+</div>
+
+<style>
+  .runs-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(480px, 1fr)); gap: 14px; }
+  .runs-kv { display: inline-block; margin-right: 18px; }
+  .runs-kv b { color: var(--accent); font-weight: 600; }
+</style>
+
+<script>
+let runsData = null;
+let runsTimer = null;
+const RUNS_COLORS = ['#38bdf8', '#fbbf24', '#34d399', '#fb7185', '#a78bfa'];
+const RUNS_WINDOW = 5;
+
+async function runsRefresh() {
+  const res = await fetch('/api/runs');
+  const list = (await res.json()).runs || [];
+  const sel = document.getElementById('runs-select');
+  const prev = sel.value;
+  sel.innerHTML = list.map(r => `<option value="${r.name}">${r.name}</option>`).join('');
+  if (list.some(r => r.name === prev)) sel.value = prev;
+  if (!runsTimer) {
+    runsTimer = setInterval(() => {
+      const visible = !document.getElementById('tab-runs').classList.contains('hidden');
+      if (visible && document.getElementById('runs-auto').checked) runsLoad();
+    }, 60000);
+  }
+  await runsLoad();
+}
+
+async function runsLoad() {
+  const name = document.getElementById('runs-select').value;
+  if (!name) {
+    document.getElementById('runs-summary').textContent = 'No runs in the checkpoint folder yet.';
+    return;
+  }
+  const res = await fetch(`/api/runs?name=${encodeURIComponent(name)}`);
+  runsData = await res.json();
+  runsRender();
+}
+
+/// Mean of the last `RUNS_WINDOW` points at each point.
+function runsMovingAverage(pts) {
+  return pts.map(([x], i) => {
+    const window = pts.slice(Math.max(0, i - RUNS_WINDOW + 1), i + 1);
+    return [x, window.reduce((s, [, y]) => s + y, 0) / window.length];
+  });
+}
+
+function runsAge(secs) {
+  const s = Math.max(0, Date.now() / 1000 - secs);
+  return s < 120 ? `${Math.round(s)} s` : (s < 7200 ? `${Math.round(s / 60)} min` : `${(s / 3600).toFixed(1)} h`);
+}
+
+function runsRender() {
+  const d = runsData;
+  const recs = (d && d.records) || [];
+  const summary = document.getElementById('runs-summary');
+  if (!recs.length) {
+    summary.textContent = 'No iterations recorded yet.';
+    ['runs-bench', 'runs-beam', 'runs-score', 'runs-loss'].forEach(id => runsChart(id, [], {}));
+    return;
+  }
+  const hours = r => r.train_secs / 3600;
+  const last = recs[recs.length - 1];
+  const benches = recs.filter(r => r.bench);
+  const widths = benches.length ? benches[benches.length - 1].bench.widths : [];
+
+  // Benchmark: points per width, and their moving average.
+  const benchSeries = widths.flatMap((w, k) => {
+    const pts = benches.filter(r => r.bench.widths[k] === w).map(r => [hours(r), r.bench.solved[k]]);
+    const color = RUNS_COLORS[k % RUNS_COLORS.length];
+    return [
+      { color, pts, dots: true, lineWidth: 0 },
+      { color, pts: runsMovingAverage(pts), name: `width ${w}`, lineWidth: 2.4 },
+    ];
+  });
+  const cubes = benches.length ? benches[benches.length - 1].bench.cubes : 0;
+  runsChart('runs-bench', benchSeries, { yMin: 0, yMax: cubes || undefined });
+
+  // The best benchmark by its total over the widths, and whether its snapshot exists.
+  let best = null;
+  benches.forEach(r => {
+    const total = r.bench.solved.reduce((a, b) => a + b, 0);
+    if (!best || total > best.total) best = { r, total };
+  });
+  const snapshot = best && d.snapshots.includes(best.r.iteration)
+    ? `${d.name}_iter${String(best.r.iteration).padStart(4, '0')}.safetensors`
+    : 'no snapshot at that iteration (set snapshot_every = bench_every)';
+
+  // Beam phase: share solved per iteration, and its moving average.
+  const beamPts = recs.filter(r => r.beam && r.beam.cubes).map(r => [hours(r), 100 * r.beam.solved / r.beam.cubes]);
+  runsChart('runs-beam', [
+    { color: RUNS_COLORS[1], pts: beamPts, dots: true, lineWidth: 0 },
+    { color: RUNS_COLORS[1], pts: runsMovingAverage(beamPts), name: 'solved (%)', lineWidth: 2.4 },
+  ], { yMin: 0, yMax: 100, percent: true });
+
+  const spPts = recs.filter(r => r.self_play_games).map(r => [hours(r), r.self_play_score]);
+  const evalPts = recs.filter(r => r.eval_score !== null && r.eval_score !== undefined).map(r => [hours(r), r.eval_score]);
+  runsChart('runs-score', [
+    { color: RUNS_COLORS[2], pts: runsMovingAverage(spPts), name: 'self-play (moving average)', lineWidth: 2 },
+    { color: RUNS_COLORS[4], pts: evalPts, dots: true, name: 'evaluation', lineWidth: 1.5 },
+  ], { yMin: 0 });
+
+  // Losses on very different scales: value loss ×10 so both lines read on one axis.
+  runsChart('runs-loss', [
+    { color: RUNS_COLORS[0], pts: runsMovingAverage(recs.map(r => [hours(r), r.policy_kl])), name: 'policy KL', lineWidth: 2 },
+    { color: RUNS_COLORS[3], pts: runsMovingAverage(recs.map(r => [hours(r), 10 * r.value_loss])), name: 'value loss × 10', lineWidth: 2 },
+  ], { yMin: 0 });
+
+  const kv = (k, v) => `<span class="runs-kv">${k} <b>${v}</b></span>`;
+  const beam = last.beam;
+  summary.innerHTML = [
+    kv('iterations', last.iteration),
+    kv('training', `${hours(last).toFixed(1)} h`),
+    kv('last record', `${runsAge(d.modified)} ago`),
+    kv('learning rate', last.learning_rate),
+    kv('buffer', last.buffer.toLocaleString()),
+    beam ? kv('beam', `width ${beam.width}, depths ${beam.first_depth}–${beam.first_depth + beam.depths - 1}, ${beam.cubes} cubes in ${beam.secs.toFixed(0)} s`) : '',
+    best ? kv('best benchmark', `${best.r.bench.solved.join(' + ')} = ${best.total} at iteration ${best.r.iteration}`) : kv('benchmark', 'none yet (option bench_every)'),
+    best ? kv('its network', snapshot) : '',
+  ].join('');
+}
+
+/// Draws `series` ({color, pts: [[x, y]], name?, dots?, lineWidth}) on canvas `id`, x in training hours.
+function runsChart(id, series, { yMin, yMax, percent }) {
+  const c = document.getElementById(id);
+  const ctx = c.getContext('2d');
+  const W = c.width, H = c.height;
+  ctx.clearRect(0, 0, W, H);
+  const padL = 44, padR = 14, padT = 12, padB = 30;
+  const plotW = W - padL - padR, plotH = H - padT - padB;
+  const xs = series.flatMap(s => s.pts.map(([x]) => x));
+  const ys = series.flatMap(s => s.pts.map(([, y]) => y));
+  // From the run's start, so a run with few points still shows them where they are.
+  const minX = 0;
+  let maxX = xs.length ? Math.max(...xs) : 1;
+  if (maxX <= minX) maxX = minX + 1;
+  const lo = yMin !== undefined ? yMin : (ys.length ? Math.min(...ys) : 0);
+  let hi = yMax !== undefined ? yMax : (ys.length ? Math.max(...ys) * 1.08 : 1);
+  if (hi <= lo) hi = lo + 1;
+  const X = x => padL + plotW * (x - minX) / (maxX - minX);
+  const Y = y => padT + plotH * (1 - (y - lo) / (hi - lo));
+  ctx.font = '11px monospace';
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = '#1e293b';
+  ctx.fillStyle = '#64748b';
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * i / 4;
+    ctx.beginPath(); ctx.moveTo(padL, Y(v)); ctx.lineTo(W - padR, Y(v)); ctx.stroke();
+    ctx.fillText(percent ? `${v.toFixed(0)}%` : (hi - lo < 2 ? v.toFixed(2) : v.toFixed(0)), 4, Y(v) + 4);
+  }
+  for (let i = 0; i <= 5; i++) {
+    const xv = minX + (maxX - minX) * i / 5;
+    ctx.fillText(xv.toFixed(maxX - minX < 0.5 ? 2 : (maxX - minX < 5 ? 1 : 0)), X(xv) - 10, H - 10);
+  }
+  ctx.fillText('training hours', padL + plotW / 2 - 45, H - 10);
+  series.forEach(s => {
+    ctx.strokeStyle = s.color; ctx.fillStyle = s.color;
+    if (s.lineWidth > 0 && s.pts.length > 1) {
+      ctx.lineWidth = s.lineWidth;
+      ctx.beginPath();
+      s.pts.forEach(([x, y], i) => (i ? ctx.lineTo(X(x), Y(y)) : ctx.moveTo(X(x), Y(y))));
+      ctx.stroke();
+    }
+    if (s.dots) {
+      ctx.globalAlpha = s.lineWidth > 0 ? 1 : 0.6;
+      s.pts.forEach(([x, y]) => { ctx.beginPath(); ctx.arc(X(x), Y(y), 3.5, 0, 2 * Math.PI); ctx.fill(); });
+      ctx.globalAlpha = 1;
+    }
+  });
+  document.getElementById(`${id}-legend`).innerHTML = series.filter(s => s.name)
+    .map(s => `<span style="color:${s.color}">${s.name}</span>`).join('');
+}
+</script>
