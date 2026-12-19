@@ -22,6 +22,7 @@
 //!   and call `backpropagate`—achieving full GPU saturation with **zero virtual loss** and 100%
 //!   informed PUCT selections.
 
+use std::collections::VecDeque;
 use std::task::Poll;
 
 use rand::prelude::{IndexedRandom, RngExt, SeedableRng, SliceRandom, SmallRng};
@@ -66,7 +67,8 @@ pub trait SelectionPolicy: Copy {
     /// Per-parent quantities computed once before the parent's children are scored.
     type Parent: Copy;
 
-    fn parent<M>(&self, parent_visits: u32, children: &[Node<M, MctsPayload>]) -> Self::Parent;
+    /// `bounds`: the `Q` values backed up in the tree so far (see [`QBounds`]).
+    fn parent<M>(&self, parent_visits: u32, children: &[Node<M, MctsPayload>], bounds: QBounds) -> Self::Parent;
 
     fn score(&self, child: &MctsPayload, parent: Self::Parent) -> f32;
 }
@@ -101,7 +103,7 @@ impl SelectionPolicy for Uct {
     type Parent = f32;
 
     #[inline]
-    fn parent<M>(&self, parent_visits: u32, _children: &[Node<M, MctsPayload>]) -> f32 {
+    fn parent<M>(&self, parent_visits: u32, _children: &[Node<M, MctsPayload>], _bounds: QBounds) -> f32 {
         (parent_visits as f32).ln()
     }
 
@@ -149,11 +151,23 @@ impl Fpu {
         }
     }
 
-    /// The `Q` for unvisited children of a parent with these `children`.
-    fn unvisited_q<M>(self, children: &[Node<M, MctsPayload>]) -> f32 {
-        match self {
-            Self::Absolute(v) => v,
-            Self::Relative(reduction) => {
+    /// The `Q` for unvisited children of a parent with these `children`, on `scale`.
+    fn unvisited_q<M>(self, children: &[Node<M, MctsPayload>], scale: QScale) -> f32 {
+        match (self, scale) {
+            (Self::Absolute(v), scale) => scale.apply(v),
+            (Self::Relative(reduction), QScale::Moves { .. }) => {
+                let (mut visits, mut q_sum, mut visited_prior) = (0u32, 0.0f32, 0.0f32);
+                for c in children.iter().filter(|c| c.payload.visits > 0) {
+                    visits += c.payload.visits;
+                    q_sum += c.payload.visits as f32 * scale.apply(c.payload.q_value());
+                    visited_prior += c.payload.prior;
+                }
+                if visits == 0 {
+                    return 0.0;
+                }
+                q_sum / visits as f32 - reduction * visited_prior.sqrt()
+            }
+            (Self::Relative(reduction), QScale::Payoff) => {
                 let (mut visits, mut value_sum, mut visited_prior) = (0u32, 0.0f32, 0.0f32);
                 for c in children.iter().filter(|c| c.payload.visits > 0) {
                     visits += c.payload.visits;
@@ -170,16 +184,89 @@ impl Fpu {
     }
 }
 
+/// How a simulation's value updates the nodes on its path. Either way a node's `value_sum`
+/// is its `Q` times its visits, so [`MctsPayload::q_value`] reads both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backup {
+    /// `Q` is the mean of the values backed up through the node (AlphaZero): it hedges against
+    /// an opponent's and the network's errors.
+    #[default]
+    Mean,
+    /// For one-player puzzles, where a position is worth as much as its best continuation (the
+    /// Bellman backup): a leaf's `Q` is its value, an expanded node's `Q` is `γ` times the best
+    /// `Q` of its visited children. A single good line is not averaged away by its bad siblings,
+    /// and a line that turns out bad loses its value (its node's own estimate is replaced by
+    /// its children's). The move is then chosen by `Q`, not visits ([`MctsSearch::best_root_child`]).
+    Max,
+}
+
+/// The scale on which [`Puct`] compares `Q` with the exploration bonus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QScale {
+    /// `Q` as backed up, a payoff in `[-1, 1]`.
+    #[default]
+    Payoff,
+    /// For puzzles whose values are `γ^(moves to solved)` ([`MctsSearch::with_discount`], `γ < 1`):
+    /// `log_γ`-scaled, `Q` becomes minus the estimated moves to solved. One move closer is then
+    /// worth `+1` at any distance, where on the payoff scale it shrinks with the distance (by
+    /// `0.03` at 13 moves with `γ = 0.9`) until the exploration bonus drowns it. `c_init` and a
+    /// relative [`Fpu`] are then measured in moves.
+    Moves { discount: f32 },
+}
+
+/// The smallest and largest `Q` backed up into the nodes of a tree during the current search
+/// (MuZero's `MinMaxStats`), for [`Puct::with_min_max`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QBounds {
+    min: f32,
+    max: f32,
+}
+
+impl QBounds {
+    /// No `Q` seen yet.
+    pub const EMPTY: Self = Self { min: f32::INFINITY, max: f32::NEG_INFINITY };
+
+    #[inline]
+    fn include(&mut self, q: f32) {
+        self.min = self.min.min(q);
+        self.max = self.max.max(q);
+    }
+}
+
+impl Default for QBounds {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl QScale {
+    /// Payoffs at or below this count as this small on the [`Self::Moves`] scale (131 moves at `γ = 0.9`).
+    const MIN_PAYOFF: f32 = 1e-6;
+
+    #[inline]
+    fn apply(self, q: f32) -> f32 {
+        match self {
+            Self::Payoff => q,
+            Self::Moves { discount } => q.max(Self::MIN_PAYOFF).ln() / -discount.ln(),
+        }
+    }
+}
+
 /// Predictor + Upper Confidence Bound for Trees (AlphaZero PUCT).
 ///
 /// Formula (matching `alphazero.h`):
 /// `Q(s, a) + P(s, a) * (ln((N_p + c_base + 1) / c_base) + c_init) * sqrt(N_p) / (1 + N_c)`,
-/// with `Q` of unvisited children given by [`Fpu`].
+/// with `Q` of unvisited children given by [`Fpu`] and `Q` on the scale [`QScale`].
 #[derive(Clone, Copy, Debug)]
 pub struct Puct {
     pub c_base: f32,
     pub c_init: f32,
     pub fpu: Fpu,
+    pub q_scale: QScale,
+    /// Whether `Q` is mapped to `[0, 1]` by the tree's [`QBounds`] (see [`Self::with_min_max`]).
+    pub min_max: bool,
 }
 
 impl Puct {
@@ -188,6 +275,8 @@ impl Puct {
             c_base,
             c_init,
             fpu: Fpu::Absolute(0.0),
+            q_scale: QScale::Payoff,
+            min_max: false,
         }
     }
 
@@ -195,15 +284,33 @@ impl Puct {
         self.fpu = fpu;
         self
     }
+
+    pub const fn with_q_scale(mut self, q_scale: QScale) -> Self {
+        self.q_scale = q_scale;
+        self
+    }
+
+    /// MuZero's normalisation: `Q` (on [`Self::q_scale`]) is mapped linearly to `[0, 1]`, from the
+    /// smallest to the largest `Q` backed up in the tree during the current search, so that the
+    /// exploration term meets `Q` differences of the same size whatever range the values have
+    /// (e.g. the tiny `γ^k` of a puzzle far from solved). The first-play urgency is mapped too,
+    /// clamped to `[0, 1]`. Until two different values are seen, `Q` stays as it is.
+    pub const fn with_min_max(mut self, min_max: bool) -> Self {
+        self.min_max = min_max;
+        self
+    }
 }
 
 /// Quantities [`Puct`] shares across the children of one parent.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PuctParent {
     /// `(ln((N_p + c_base + 1) / c_base) + c_init) * sqrt(N_p)`.
     explore: f32,
-    /// `Q` assumed for unvisited children.
+    /// `Q` assumed for unvisited children (normalised like the others).
     unvisited_q: f32,
+    /// Lower end and width of the normalisation, on the `Q` scale (`0` and `1`: none).
+    q_low: f32,
+    q_width: f32,
 }
 
 impl Default for Puct {
@@ -216,17 +323,33 @@ impl SelectionPolicy for Puct {
     type Parent = PuctParent;
 
     #[inline]
-    fn parent<M>(&self, parent_visits: u32, children: &[Node<M, MctsPayload>]) -> PuctParent {
+    fn parent<M>(&self, parent_visits: u32, children: &[Node<M, MctsPayload>], bounds: QBounds) -> PuctParent {
         let n = parent_visits as f32;
+        let unvisited_q = self.fpu.unvisited_q(children, self.q_scale);
+        // The scales are increasing, so the bounds map to the bounds of the scaled values.
+        let normalization = (self.min_max && bounds.max > bounds.min).then(|| {
+            let low = self.q_scale.apply(bounds.min);
+            (low, self.q_scale.apply(bounds.max) - low)
+        });
+        let (q_low, q_width) = normalization.unwrap_or((0.0, 1.0));
         PuctParent {
             explore: (((n + self.c_base + 1.0) / self.c_base).ln() + self.c_init) * n.sqrt(),
-            unvisited_q: self.fpu.unvisited_q(children),
+            unvisited_q: match normalization {
+                Some((low, width)) => ((unvisited_q - low) / width).clamp(0.0, 1.0),
+                None => unvisited_q,
+            },
+            q_low,
+            q_width,
         }
     }
 
     #[inline]
     fn score(&self, child: &MctsPayload, parent: PuctParent) -> f32 {
-        let q = if child.visits == 0 { parent.unvisited_q } else { child.q_value() };
+        let q = if child.visits == 0 {
+            parent.unvisited_q
+        } else {
+            (self.q_scale.apply(child.q_value()) - parent.q_low) / parent.q_width
+        };
         q + parent.explore * child.prior / ((child.visits + 1) as f32)
     }
 }
@@ -367,6 +490,14 @@ pub struct MctsSearch<R: GameRules<N>, const N: usize, S: SelectionPolicy> {
     move_buf: Vec<R::Move>,
     /// Per-move discount `γ` of backed-up values (see [`Self::with_discount`]).
     discount: f32,
+    /// How values update the nodes of a path (see [`Self::with_backup`]).
+    backup: Backup,
+    /// Whether the search stops at a solution (see [`Self::with_stop_at_solution`]).
+    stop_at_solution: bool,
+    /// The moves still to play of the solution found, first move first.
+    solution: VecDeque<R::Move>,
+    /// The `Q` values backed up during the current search (one move's), for [`Puct::with_min_max`].
+    q_bounds: QBounds,
 }
 
 impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
@@ -391,6 +522,10 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
             path_buf: Vec::with_capacity(64),
             move_buf: Vec::with_capacity(32),
             discount: 1.0,
+            backup: Backup::Mean,
+            stop_at_solution: false,
+            solution: VecDeque::new(),
+            q_bounds: QBounds::EMPTY,
         }
     }
 
@@ -401,6 +536,25 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
     pub const fn with_discount(mut self, discount: f32) -> Self {
         self.discount = discount;
         self
+    }
+
+    /// How values update the nodes of a path (default [`Backup::Mean`]).
+    pub const fn with_backup(mut self, backup: Backup) -> Self {
+        self.backup = backup;
+        self
+    }
+
+    /// For one-player puzzles: once a simulation reaches a terminal position with a positive
+    /// payoff (a solution), the search stops and plays that path out, move by move, without
+    /// searching further (default `false`: every turn runs all its simulations).
+    pub const fn with_stop_at_solution(mut self, stop: bool) -> Self {
+        self.stop_at_solution = stop;
+        self
+    }
+
+    /// The moves still to play of the solution found, if any (see [`Self::with_stop_at_solution`]).
+    pub fn solution(&self) -> impl ExactSizeIterator<Item = R::Move> + '_ {
+        self.solution.iter().copied()
     }
 
     #[inline]
@@ -494,12 +648,40 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
     pub fn backpropagate(&mut self, payoffs: [f32; N]) {
         let arena = self.tree.active_mut();
         arena.get_mut(NodeId::ROOT).payload.visits += 1;
-        let mut factor = 1.0;
-        for &(node_id, acting_player) in self.path_buf.iter().rev() {
-            let payload = &mut arena.get_mut(node_id).payload;
-            payload.visits += 1;
-            payload.value_sum += factor * payoffs[acting_player.index()];
-            factor *= self.discount;
+        match self.backup {
+            Backup::Mean => {
+                let mut factor = 1.0;
+                for &(node_id, acting_player) in self.path_buf.iter().rev() {
+                    let payload = &mut arena.get_mut(node_id).payload;
+                    payload.visits += 1;
+                    payload.value_sum += factor * payoffs[acting_player.index()];
+                    self.q_bounds.include(payload.q_value());
+                    factor *= self.discount;
+                }
+            }
+            Backup::Max => {
+                for (k, &(node_id, acting_player)) in self.path_buf.iter().rev().enumerate() {
+                    let q = if k == 0 {
+                        payoffs[acting_player.index()]
+                    } else {
+                        let best = arena.children(node_id).iter().filter(|c| c.payload.visits > 0).map(|c| c.payload.q_value());
+                        self.discount * best.fold(f32::NEG_INFINITY, f32::max)
+                    };
+                    let payload = &mut arena.get_mut(node_id).payload;
+                    payload.visits += 1;
+                    payload.value_sum = q * payload.visits as f32;
+                    self.q_bounds.include(q);
+                }
+            }
+        }
+    }
+
+    /// Records the path of the last simulation as the solution if it ended solved (see
+    /// [`Self::with_stop_at_solution`]).
+    fn note_solution(&mut self, payoffs: [f32; N]) {
+        if self.stop_at_solution && N == 1 && payoffs[0] > 0.0 && self.solution.is_empty() {
+            let arena = self.tree.active();
+            self.solution.extend(self.path_buf.iter().map(|&(id, _)| arena.get(id).mv));
         }
     }
 
@@ -516,7 +698,7 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
         target_simulations: usize,
         evaluator: &mut E,
     ) -> Poll<()> {
-        while self.sims_done < target_simulations {
+        while self.sims_done < target_simulations && self.solution.is_empty() {
             if self.pending_leaf.is_none() {
                 if !self.root_prepared
                     && self.tree.root().payload.visits > 0
@@ -529,6 +711,7 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
                 match self.select_to_leaf() {
                     LeafStep::Terminal(payoffs) => {
                         self.backpropagate(payoffs);
+                        self.note_solution(payoffs);
                         self.sims_done += 1;
                         continue;
                     }
@@ -589,20 +772,27 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
         }
     }
 
-    /// Returns the `(NodeId, R::Move)` of the root child with the highest visit count
-    /// (breaking ties by higher `q_value`).
+    /// Returns the `(NodeId, R::Move)` of the root child to play: the next move of a solution
+    /// found ([`Self::with_stop_at_solution`]), else the child with the highest visit count
+    /// (breaking ties by higher `q_value`), or with [`Backup::Max`] the highest `q_value` among
+    /// the visited children (breaking ties by visits).
     pub fn best_root_child(&self) -> (NodeId, R::Move) {
-        self.tree
-            .active()
-            .children_with_ids(NodeId::ROOT)
-            .max_by(|(_, a), (_, b)| {
+        let mut children = self.tree.active().children_with_ids(NodeId::ROOT);
+        let best = if let Some(&mv) = self.solution.front() {
+            children.find(|(_, node)| node.mv == mv)
+        } else if self.backup == Backup::Max {
+            children.filter(|(_, node)| node.payload.visits > 0).max_by(|(_, a), (_, b)| {
+                a.payload.q_value().total_cmp(&b.payload.q_value()).then_with(|| a.payload.visits.cmp(&b.payload.visits))
+            })
+        } else {
+            children.max_by(|(_, a), (_, b)| {
                 a.payload
                     .visits
                     .cmp(&b.payload.visits)
                     .then_with(|| a.payload.q_value().total_cmp(&b.payload.q_value()))
             })
-            .map(|(id, node)| (id, node.mv))
-            .expect("root has no expanded children to choose from")
+        };
+        best.map(|(id, node)| (id, node.mv)).expect("root has no expanded children to choose from")
     }
 
     /// Samples a root child proportionally to its visit count `N(s_root, a)`
@@ -636,20 +826,24 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
     /// Advances both `root_game` and the generational arena tree by `mv`,
     /// reusing the surviving subtree if `mv` was already expanded.
     pub fn advance(&mut self, mv: R::Move) -> bool {
+        self.follow_solution(mv);
         self.root_game = self.root_game.apply(mv);
         self.sims_done = 0;
         self.root_prepared = false;
         self.pending_leaf = None;
+        self.q_bounds = QBounds::EMPTY;
         self.tree.advance_or_reset(mv)
     }
 
     /// Advances `root_game` by `mv` and promotes `child_id` directly to root without scanning.
     #[inline]
     pub fn advance_to_child(&mut self, child_id: NodeId, mv: R::Move) {
+        self.follow_solution(mv);
         self.root_game = self.root_game.apply(mv);
         self.sims_done = 0;
         self.root_prepared = false;
         self.pending_leaf = None;
+        self.q_bounds = QBounds::EMPTY;
         self.tree.advance_to(child_id);
     }
 
@@ -664,6 +858,17 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
         self.tree.reset_root(dummy_move, MctsPayload::default());
         self.path_buf.clear();
         self.move_buf.clear();
+        self.solution.clear();
+        self.q_bounds = QBounds::EMPTY;
+    }
+
+    /// Keeps the rest of the solution found if `mv` is its next move, else drops it.
+    fn follow_solution(&mut self, mv: R::Move) {
+        if self.solution.front() == Some(&mv) {
+            self.solution.pop_front();
+        } else {
+            self.solution.clear();
+        }
     }
 
     /// Shannon entropy `-sum(p_i * ln(p_i))` of the root's normalized child visit distribution
@@ -707,7 +912,7 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
         let children = arena.children(parent_id);
         let base = arena.get(parent_id).first_child().index();
 
-        let parent = self.selector.parent(parent_visits, children);
+        let parent = self.selector.parent(parent_visits, children, self.q_bounds);
         let mut best_offset = 0;
         let mut best_score = f32::NEG_INFINITY;
         for (offset, child) in children.iter().enumerate() {
@@ -897,11 +1102,9 @@ mod tests {
 
     #[test]
     fn discounted_backup_values_a_solve_one_move_later_at_gamma() {
-        use crate::games::rubiks_cube::{NO_MOVE, RubiksGame, RubiksState, apply_move_stickers, inverse_move};
-        // Scramble `U R`: the only 2-move solution is `R' U'`; the budget ends the search at depth 2.
-        let stickers = apply_move_stickers(&apply_move_stickers(&RubiksState::solved(0).stickers, 0), 6);
-        let game = RubiksGame::new(PlayerIndex::P0, RubiksState { stickers, remaining_steps: 2, last_move: NO_MOVE });
-        let mut search = MctsSearch::new(game, NO_MOVE, Uct::new(1.4), 4096, 3).with_discount(0.5);
+        use crate::games::rubiks_cube::{NO_MOVE, RubiksGame, inverse_move};
+        // The budget ends the search at depth 2.
+        let mut search = MctsSearch::new(two_move_cube(), NO_MOVE, Uct::new(1.4), 4096, 3).with_discount(0.5);
         let mut zero = FnEvaluator(|_: &RubiksGame, _: &mut [Node<u8, MctsPayload>]| [0.0]);
         search.run_simulations(400, &mut zero);
 
@@ -913,6 +1116,100 @@ mod tests {
         // grandchildren end unsolved (0).
         assert_eq!(solve.payload.value_sum, solve.payload.visits as f32);
         assert_eq!(tree.get(first_id).payload.value_sum, 0.5 * solve.payload.visits as f32);
+    }
+
+    /// The cube scrambled `U R` with a 2-move budget: the only solution is `R' U'`.
+    fn two_move_cube() -> crate::games::rubiks_cube::RubiksGame {
+        use crate::games::rubiks_cube::{NO_MOVE, RubiksGame, RubiksState, apply_move_stickers};
+        let stickers = apply_move_stickers(&apply_move_stickers(&RubiksState::solved(0).stickers, 0), 6);
+        RubiksGame::new(PlayerIndex::P0, RubiksState { stickers, remaining_steps: 2, last_move: NO_MOVE })
+    }
+
+    #[test]
+    fn max_backup_keeps_the_best_line_and_chooses_moves_by_it() {
+        use crate::games::rubiks_cube::{NO_MOVE, inverse_move};
+        let mut search = MctsSearch::new(two_move_cube(), NO_MOVE, Uct::new(1.4), 4096, 3).with_discount(0.5).with_backup(Backup::Max);
+        // Every unsolved cube looks worth 0.1, so the mean of the first move's subtree would stay
+        // below the 0.5 its solution is worth.
+        let mut flat = FnEvaluator(|_: &crate::games::rubiks_cube::RubiksGame, _: &mut [Node<u8, MctsPayload>]| [0.1]);
+        search.run_simulations(400, &mut flat);
+
+        let tree = search.tree().active();
+        let (first_id, first) = tree.children_with_ids(NodeId::ROOT).find(|(_, c)| c.mv == inverse_move(6)).unwrap();
+        assert_eq!(first.payload.q_value(), 0.5);
+        assert_eq!(first.payload.value_sum, 0.5 * first.payload.visits as f32);
+        // Every other first move ends unsolved: once its own replies have been tried (all end the
+        // budget unsolved, 0), it is worth 0, below its cube's evaluation.
+        for (id, c) in tree.children_with_ids(NodeId::ROOT).filter(|&(id, _)| id != first_id) {
+            let expected = if c.payload.visits > 1 { 0.0 } else { 0.1 };
+            assert_eq!(c.payload.q_value(), expected, "{id:?}");
+        }
+        assert_eq!(search.best_root_child(), (first_id, inverse_move(6)));
+    }
+
+    #[test]
+    fn stop_at_solution_ends_the_search_and_plays_the_solution_out() {
+        use crate::games::rubiks_cube::{NO_MOVE, inverse_move};
+        let mut search = MctsSearch::new(two_move_cube(), NO_MOVE, Uct::new(1.4), 4096, 3).with_discount(0.9).with_stop_at_solution(true);
+        let mut zero = FnEvaluator(|_: &crate::games::rubiks_cube::RubiksGame, _: &mut [Node<u8, MctsPayload>]| [0.0]);
+        search.run_simulations(400, &mut zero);
+        assert_eq!(search.solution().collect::<Vec<_>>(), [inverse_move(6), inverse_move(0)]);
+        assert!(search.tree().root().payload.visits < 400, "the search stops at the solution");
+
+        let (id, mv) = search.best_root_child();
+        assert_eq!(mv, inverse_move(6));
+        search.advance_to_child(id, mv);
+        // The next turn runs no simulations and plays the solution's last move.
+        let visits = search.tree().root().payload.visits;
+        search.run_simulations(400, &mut zero);
+        assert_eq!(search.tree().root().payload.visits, visits);
+        assert_eq!(search.best_root_child().1, inverse_move(0));
+        // A move off the solution drops it.
+        search.advance(inverse_move(3));
+        assert_eq!(search.solution().len(), 0);
+    }
+
+    #[test]
+    fn min_max_maps_q_to_the_range_seen_in_the_tree() {
+        let mut arena = crate::tree::TreeArena::<u8, MctsPayload>::with_capacity(4);
+        let root = arena.init_root(0, MctsPayload::default());
+        let children = arena.expand_from_iter(
+            root,
+            [(0u8, payload(2, 2.0 * 0.12, 0.5)), (1u8, payload(1, 0.10, 0.25)), (2u8, payload(0, 0.0, 0.25))],
+        );
+        let bounds = QBounds { min: 0.10, max: 0.14 };
+        let puct = Puct::new(19_652.0, 1.25).with_min_max(true);
+        let parent = puct.parent(3, children, bounds);
+        // No exploration left to compare: Q alone, 0.12 → 0.5, 0.10 → 0, FPU 0 clamped to 0.
+        let q = |c: &MctsPayload| puct.score(c, parent) - parent.explore * c.prior / (c.visits + 1) as f32;
+        assert!((q(&children[0].payload) - 0.5).abs() < 1e-5);
+        assert!(q(&children[1].payload).abs() < 1e-5);
+        assert_eq!(q(&children[2].payload), 0.0);
+        // Without two different values seen, or without the option, Q stays as it is.
+        let plain = puct.parent(3, children, QBounds::EMPTY);
+        assert!((puct.score(&children[0].payload, plain) - plain.explore * 0.5 / 3.0 - 0.12).abs() < 1e-5);
+        let off = Puct::new(19_652.0, 1.25).parent(3, children, bounds);
+        assert_eq!(off, plain);
+    }
+
+    #[test]
+    fn moves_scale_measures_q_in_moves_to_solved() {
+        let scale = QScale::Moves { discount: 0.9 };
+        assert!((scale.apply(0.9f32.powi(13)) + 13.0).abs() < 1e-3);
+        assert!((scale.apply(0.9f32.powi(12)) - scale.apply(0.9f32.powi(13)) - 1.0).abs() < 1e-3);
+        assert_eq!(QScale::Payoff.apply(0.3), 0.3);
+        // Absolute FPU is a payoff and gets scaled too; relative FPU is a distance in moves below
+        // the visit-weighted mean of the visited children.
+        let mut arena = crate::tree::TreeArena::<u8, MctsPayload>::with_capacity(4);
+        let root = arena.init_root(0, MctsPayload::default());
+        let q = |k: i32| 0.9f32.powi(k);
+        let children = arena.expand_from_iter(
+            root,
+            [(0u8, payload(1, q(10), 0.5)), (1u8, payload(3, 3.0 * q(14), 0.25)), (2u8, payload(0, 0.0, 0.25))],
+        );
+        assert!((Fpu::Absolute(0.0).unvisited_q(children, scale) - scale.apply(QScale::MIN_PAYOFF)).abs() < 1e-3);
+        let relative = Fpu::Relative(2.0).unvisited_q(children, scale);
+        assert!((relative - (-(10.0 + 3.0 * 14.0) / 4.0 - 2.0 * 0.75f32.sqrt())).abs() < 1e-3);
     }
 
     #[test]
@@ -953,12 +1250,12 @@ mod tests {
             root,
             [(0u8, payload(4, 2.0, 0.5)), (1u8, payload(2, 1.0, 0.25)), (2u8, payload(0, 0.0, 0.25))],
         );
-        assert_eq!(Fpu::Absolute(-0.3).unvisited_q(children), -0.3);
-        let relative = Fpu::Relative(0.2).unvisited_q(children);
+        assert_eq!(Fpu::Absolute(-0.3).unvisited_q(children, QScale::Payoff), -0.3);
+        let relative = Fpu::Relative(0.2).unvisited_q(children, QScale::Payoff);
         assert!((relative - (0.5 - 0.2 * 0.75f32.sqrt())).abs() < 1e-6);
         // Nothing visited yet: all siblings share the same Q, so selection goes by prior alone.
         let fresh = [Node::new(0u8, payload(0, 0.0, 0.7)), Node::new(1u8, payload(0, 0.0, 0.3))];
-        assert_eq!(Fpu::Relative(0.2).unvisited_q(&fresh), 0.0);
+        assert_eq!(Fpu::Relative(0.2).unvisited_q(&fresh, QScale::Payoff), 0.0);
     }
 
     #[test]
@@ -971,7 +1268,7 @@ mod tests {
             let root = arena.init_root(0, MctsPayload::default());
             let children = arena.expand_from_iter(root, [(0u8, payload(5, 5.0 * q, 0.9)), (1u8, payload(0, 0.0, 0.1))]);
             let puct = Puct::default().with_fpu(fpu);
-            let parent = puct.parent(5, children);
+            let parent = puct.parent(5, children, QBounds::EMPTY);
             puct.score(&children[1].payload, parent) > puct.score(&children[0].payload, parent)
         };
         // Optimistic absolute FPU always widens.

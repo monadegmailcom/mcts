@@ -32,6 +32,11 @@ pub fn path(name: &str) -> PathBuf {
     dir.join(name)
 }
 
+/// The replay buffer saved beside `checkpoint`: `name.buffer` next to `name.safetensors`.
+pub fn buffer_path(checkpoint: &Path) -> PathBuf {
+    checkpoint.with_extension("buffer")
+}
+
 /// Turns a user-supplied name into a safe checkpoint file name with the extension: only ASCII
 /// letters, digits, `_`, `-` and `.`, no hidden files and no `..`. `None` if nothing usable remains.
 pub fn sanitize_name(raw: &str) -> Option<String> {

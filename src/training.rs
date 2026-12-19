@@ -256,6 +256,18 @@ impl<const G: usize, const P: usize, const N: usize> ReplayBuffer<G, P, N> {
         Ok(())
     }
 
+    /// Replaces the positions with the buffer saved beside `checkpoint`
+    /// ([`crate::checkpoints::buffer_path`]), if there is one: a run started from a checkpoint
+    /// continues with the data that trained it. Returns the file it loaded.
+    pub fn load_beside(&mut self, checkpoint: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
+        let path = crate::checkpoints::buffer_path(checkpoint);
+        if !path.exists() {
+            return Ok(None);
+        }
+        self.load(&path).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        Ok(Some(path))
+    }
+
     /// Uniformly samples `batch_size` positions into contiguous flat buffers
     /// `(states [B * G], policies [B * P], values [B * N])`.
     pub fn sample_flat_batch(
@@ -780,6 +792,22 @@ mod tests {
         smaller.load(&path).unwrap();
         assert_eq!(tags(&smaller), vec![4.0, 5.0], "a smaller buffer keeps the newest");
         assert!(ReplayBuffer::<2, 1, 1>::new(4).load(&path).is_err(), "another game's buffer is rejected");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn replay_buffer_loads_beside_its_checkpoint() {
+        let checkpoint = std::env::temp_dir().join(format!("mcts_beside_test_{}.safetensors", std::process::id()));
+        let mut empty = ReplayBuffer::<1, 1, 1>::new(4);
+        assert!(empty.load_beside(&checkpoint).unwrap().is_none(), "no buffer file: nothing loads");
+        assert!(empty.is_empty());
+
+        let mut buf = ReplayBuffer::<1, 1, 1>::new(4);
+        buf.push(tagged(1.0));
+        let path = crate::checkpoints::buffer_path(&checkpoint);
+        buf.save(&path).unwrap();
+        assert_eq!(empty.load_beside(&checkpoint).unwrap(), Some(path.clone()));
+        assert_eq!(tags(&empty), vec![1.0]);
         std::fs::remove_file(&path).unwrap();
     }
 

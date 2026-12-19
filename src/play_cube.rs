@@ -148,7 +148,7 @@ pub fn respond(
         Some(OpponentSpec::AlphaZero { checkpoint, sims }) if !state.is_solved() && state.remaining_steps > 0 => match &req.beam {
             Some(b) => {
                 let ranking: BeamRanking = b.ranking.parse()?;
-                let search = BeamSearch { width: b.width.clamp(1, MAX_BEAM_WIDTH), ranking, max_batch: 8192 };
+                let search = BeamSearch::new(b.width.clamp(1, MAX_BEAM_WIDTH), ranking, 8192);
                 beam = Some(solve(state, network(checkpoint)?.evaluator(), search, checkpoint));
             }
             None => analysis = Some(analyse(state, network(checkpoint)?.as_ref(), *sims, discount, req.seed, checkpoint)),
@@ -163,7 +163,7 @@ pub fn respond(
 fn solve<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1>>(state: RubiksState, evaluator: &E, search: BeamSearch, checkpoint: &str) -> CubeBeam {
     let start = Instant::now();
     let task = BeamTask { stickers: state.stickers, budget: state.remaining_steps as usize };
-    let (mut solutions, evaluations) = beam_solve(evaluator, &[task], search);
+    let (mut solutions, evaluations) = beam_solve(evaluator, 0, &[task], search);
     CubeBeam {
         engine: format!("Beam {} × {} · {}", search.width, search.ranking, if checkpoint.is_empty() { "live" } else { checkpoint }),
         solution: solutions.pop().flatten(),
@@ -258,7 +258,7 @@ mod tests {
         assert!(respond(&CubePlayRequest { moves: vec![12], moves_left: 5, engine: None, seed: 0, beam: None }, 0.9, |_| unreachable!()).is_err());
 
         // The beam returns the whole solution, `U' R'`; even blind, a wide beam keeps every cube.
-        let search = BeamSearch { width: 64, ranking: BeamRanking::Mix(0.4), max_batch: 256 };
+        let search = BeamSearch::new(64, BeamRanking::Mix(0.4), 256);
         let beam = solve(RubiksState::after_moves(&[6, 0], 2), service.evaluator(), search, "live");
         assert_eq!(beam.solution, Some(vec![1, 7]));
         assert!(beam.evaluations > 0);

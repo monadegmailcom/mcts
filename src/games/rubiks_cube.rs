@@ -591,6 +591,12 @@ pub struct RubiksSettings {
     /// ([`crate::alphazero::SelfPlayConfig::discount`]): the network learns `γ^(moves to solved)`,
     /// so `0.9` values a cube solved in 5 moves at `0.59` and one solved in 20 moves at `0.12`.
     pub discount: f32,
+    /// Solve each round in one search: the search runs until its tree reaches the solved cube,
+    /// which it then plays out, or until it has run its simulations (`sims` / `eval_sims` are
+    /// then per round, not per move), which fails the round. The MCTS plans the whole solution
+    /// before its first move, as a solver may, where a game engine must move after every search.
+    /// Off: every move gets its own search, and the moves are played as they are chosen.
+    pub solve: bool,
     /// Rules of the game played in self-play and evaluation.
     #[serde(flatten)]
     pub rounds: RoundGame,
@@ -598,7 +604,7 @@ pub struct RubiksSettings {
 
 impl Default for RubiksSettings {
     fn default() -> Self {
-        Self { discount: 0.9, rounds: RoundGame::default() }
+        Self { discount: 0.9, solve: false, rounds: RoundGame::default() }
     }
 }
 
@@ -609,6 +615,7 @@ impl RubiksSettings {
         let max_rounds = r.max_rounds.clamp(1, 40);
         Self {
             discount: self.discount.clamp(0.5, 1.0),
+            solve: self.solve,
             rounds: RoundGame {
                 first_round: r.first_round.min(max_rounds),
                 max_rounds,
@@ -642,7 +649,7 @@ impl RubiksSettings {
         E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
     {
         let rounds = self.rounds;
-        let config = hp.self_play_config(seed).with_discount(self.discount);
+        let config = self.puzzle_search(hp.self_play_config(seed).with_discount(self.discount));
         pool.play_chained(service, &config, &|played, rng| rounds.next_round(played, rng))
     }
 
@@ -654,15 +661,44 @@ impl RubiksSettings {
         E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
     {
         let (rounds, depths) = (self.rounds, self.rounds.max_rounds as usize);
-        let config = SelfPlayConfig::new(hp.eval_games * depths, hp.eval_simulations(), seed)
-            .with_workers(hp.eval_thread_count())
-            .with_opening_moves(0)
-            .with_puct(hp.c_base, hp.c_init)
-            .with_fpu(hp.fpu)
-            .with_dirichlet(0.3, 0.0)
-            .with_discount(self.discount);
+        let config = self.eval_config(hp, seed);
         let games = run_self_play_with_initializer(service, &config, |game, rng| rounds.round(game % depths + 1, rng));
         RoundStats::benchmark(&games.episodes, depths)
+    }
+
+    /// The search of [`Self::evaluate`]: `hp.eval_games` cubes per depth at `hp.eval_simulations()`
+    /// per move, without noise.
+    pub fn eval_config(&self, hp: &AlphaZeroHyperparams, seed: u64) -> SelfPlayConfig {
+        self.puzzle_search(
+            SelfPlayConfig::new(hp.eval_games * self.rounds.max_rounds as usize, hp.eval_simulations(), seed)
+                .with_workers(hp.eval_thread_count())
+                .with_opening_moves(0)
+                .with_puct(hp.c_base, hp.c_init)
+                .with_fpu(hp.fpu)
+                .with_dirichlet(0.3, 0.0)
+                .with_discount(self.discount),
+        )
+    }
+
+    /// `config` searching as [`Self::solve`] says.
+    fn puzzle_search(&self, config: SelfPlayConfig) -> SelfPlayConfig {
+        config.with_stop_at_solution(self.solve).with_give_up_unsolved(self.solve)
+    }
+
+    /// [`Self::evaluate`] on given cubes, cube `i` at depth `i % max_rounds + 1` (as
+    /// [`RoundStats::benchmark`] counts them), with `config`'s search (`total_games` is ignored).
+    pub fn evaluate_cubes<E>(
+        &self,
+        service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>,
+        config: &SelfPlayConfig,
+        cubes: &[RubiksGame],
+    ) -> RoundStats
+    where
+        E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
+    {
+        let config = SelfPlayConfig { total_games: cubes.len(), ..*config };
+        let games = run_self_play_with_initializer(service, &config, |game, _| cubes[game]);
+        RoundStats::benchmark(&games.episodes, self.rounds.max_rounds as usize)
     }
 }
 

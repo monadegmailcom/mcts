@@ -19,8 +19,8 @@ use mcts::alphazero::{AlphaZeroGame, SelfPlayConfig, run_self_play_with_initiali
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::game::PlayerIndex;
-use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
-use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RubiksCube, RubiksGame, RubiksSettings, RubiksState};
+use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many};
+use mcts::games::rubiks_cube::{INPUT_SIZE, MOVE_NAMES, POLICY_SIZE, RubiksCube, RubiksGame, RubiksSettings, RubiksState};
 use mcts::training::AlphaZeroTrainer;
 
 /// `key=value` command-line options.
@@ -74,21 +74,21 @@ fn run() -> Result<(), String> {
 
     for step in plan.split(',') {
         let t = std::time::Instant::now();
-        // Solution length per cube (`None` if unsolved within the budget) and network evaluations
-        // (beam search only).
-        let (lengths, evaluations): (Vec<Option<usize>>, Option<u64>) = match step.split_once(':') {
+        // Solution per cube (`None` if unsolved within the budget; MCTS records only its length) and
+        // network evaluations (beam search only).
+        let (solutions, evaluations): (Vec<Option<Moves>>, Option<u64>) = match step.split_once(':') {
             Some(("beam", rest)) => {
                 let (width, ranking) = rest.split_once(':').unwrap_or((rest, "value"));
                 let width: usize = width.parse().map_err(|_| format!("bad step {step}"))?;
                 let ranking: BeamRanking = ranking.parse()?;
                 let tasks: Vec<BeamTask> = starts.iter().map(|s| BeamTask { stickers: s.stickers, budget: budget as usize }).collect();
                 let group = ((1 << 18) / (11 * width * threads)).max(1);
-                let (found, evaluations) = beam_solve_many(service.evaluator(), &tasks, BeamSearch { width, ranking, max_batch: beam_batch }, group, threads, None);
-                let mut lengths = vec![None; cubes];
+                let (found, evaluations) = beam_solve_many(service.evaluator(), &tasks, BeamSearch::new(width, ranking, beam_batch), group, threads, None);
+                let mut solutions = vec![None; cubes];
                 for (i, solution) in found {
-                    lengths[i] = solution.map(|m| m.len());
+                    solutions[i] = solution.map(Moves::Played);
                 }
-                (lengths, Some(evaluations))
+                (solutions, Some(evaluations))
             }
             Some(("mcts", sims)) => {
                 let sims: usize = sims.parse().map_err(|_| format!("bad step {step}"))?;
@@ -101,18 +101,42 @@ fn run() -> Result<(), String> {
                     .with_dirichlet(0.3, 0.0)
                     .with_discount(RubiksSettings::default().discount);
                 let games = run_self_play_with_initializer(&service, &config, |i, _| RubiksGame::new(PlayerIndex::P0, starts[i]));
-                (games.episodes.iter().map(|g| g.first().filter(|e| e.payoffs[0] > 0.0).map(|e| e.moves)).collect(), None)
+                (games.episodes.iter().map(|g| g.first().filter(|e| e.payoffs[0] > 0.0).map(|e| Moves::Counted(e.moves))).collect(), None)
             }
             _ => return Err(format!("plan step '{step}' is not beam:<width>[:<ranking>] or mcts:<sims>")),
         };
-        report(step, &lengths, evaluations, t.elapsed().as_secs_f64());
+        report(step, &solutions, evaluations, t.elapsed().as_secs_f64());
     }
     Ok(())
 }
 
-/// Prints the solved share, the network evaluations, the mean and median length, a histogram in bins of 2 moves, and the
-/// lengths as one JSON line.
-fn report(step: &str, lengths: &[Option<usize>], evaluations: Option<u64>, secs: f64) {
+/// A solution: its moves (beam search) or only their number (MCTS).
+#[derive(Clone)]
+enum Moves {
+    Played(Solution),
+    Counted(usize),
+}
+
+impl Moves {
+    fn len(&self) -> usize {
+        match self {
+            Self::Played(moves) => moves.len(),
+            Self::Counted(n) => *n,
+        }
+    }
+}
+
+/// Prints the solved share, the network evaluations, the mean and median length, a histogram in
+/// bins of 2 moves, and as one JSON line the lengths and, where known, the solutions in notation.
+fn report(step: &str, solutions: &[Option<Moves>], evaluations: Option<u64>, secs: f64) {
+    let lengths: Vec<Option<usize>> = solutions.iter().map(|s| s.as_ref().map(Moves::len)).collect();
+    let notation: Vec<Option<String>> = solutions
+        .iter()
+        .map(|s| match s {
+            Some(Moves::Played(moves)) => Some(moves.iter().map(|&m| MOVE_NAMES[m as usize]).collect::<Vec<_>>().join(" ")),
+            _ => None,
+        })
+        .collect();
     let mut solved: Vec<usize> = lengths.iter().flatten().copied().collect();
     solved.sort_unstable();
     let evaluated = evaluations.map_or(String::new(), |e| format!(" · {:.0}M evaluations", e as f64 / 1e6));
@@ -125,5 +149,5 @@ fn report(step: &str, lengths: &[Option<usize>], evaluations: Option<u64>, secs:
             println!("{:>3}–{:<3} {:>3} {}", lo, lo + 1, n, "█".repeat(n));
         }
     }
-    println!("json {}", serde_json::json!({ "step": step, "secs": secs, "evaluations": evaluations, "lengths": lengths }));
+    println!("json {}", serde_json::json!({ "step": step, "secs": secs, "evaluations": evaluations, "lengths": lengths, "solutions": notation }));
 }

@@ -616,7 +616,14 @@ where
     let mut pool = SelfPlayPool::default();
     let mut rng = SmallRng::seed_from_u64(S::SEED ^ (id * 7919));
     let opponents = if spec.opponents.is_empty() { default_eval_opponents(S::LAB) } else { spec.opponents.clone() };
-    let start_from = if spec.init_checkpoint.is_empty() { String::new() } else { format!(" · from {}", spec.init_checkpoint) };
+    let mut start_from = String::new();
+    if !spec.init_checkpoint.is_empty() {
+        start_from = format!(" · from {}", spec.init_checkpoint);
+        let loaded = buffer.load_beside(&checkpoints::path(&spec.init_checkpoint)).map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+        if loaded.is_some() {
+            start_from += &format!(" with its replay buffer ({} positions)", buffer.len());
+        }
+    }
     let device = device_label(dev, &infer_devices, spec.infer_batch);
     hub.experiment_started(id, opponents.iter().map(OpponentSpec::label).collect(), format!("{device} · {net_name} net{start_from}"));
     println!("🧪 Experiment #{id} '{}' on {device} ({net_name} net, {} min budget)", spec.name, spec.budget_minutes);
@@ -748,15 +755,19 @@ impl<R: LabTraining<G, P, N>, const G: usize, const P: usize, const N: usize> Li
     }
 
     /// Replaces the network with checkpoint `file`, in the architecture recorded in it
-    /// (**Load → Live**). The optimizer state restarts and the games in progress are dropped; the
-    /// replay buffer stays, since its positions don't depend on the network. The live checkpoint
-    /// is rewritten right away, so a restarted lab comes back with the loaded network.
+    /// (**Load → Live**). The optimizer state restarts and the games in progress are dropped. The
+    /// replay buffer saved beside the checkpoint, if there is one, replaces the live buffer;
+    /// otherwise the live buffer stays, since its positions don't depend on the network. The live
+    /// checkpoint is rewritten right away, so a restarted lab comes back with the loaded network.
     fn load(&mut self, file: &str, hub: &TelemetryHub, train_dev: NnDevice, infer_devs: &[NnDevice], infer_batch: usize) -> candle_core::Result<()> {
         let knobs = hub.knobs_for(R::LAB);
         let path = checkpoints::path(file);
         let cfg = checkpoints::net_config::<R, G, P, N>(&path).map_err(candle_core::Error::Msg)?;
         let mut fresh = AlphaZeroTrainer::<G, P, N>::new(cfg, knobs.learning_rate, knobs.weight_decay, train_dev)?;
         fresh.load_checkpoint(&path)?;
+        if let Some(buffer_file) = self.buffer.load_beside(&path).map_err(|e| candle_core::Error::Msg(e.to_string()))? {
+            println!("📦 Replay buffer: {} positions from {}", self.buffer.len(), buffer_file.display());
+        }
         fresh.save_checkpoint(live_checkpoint(R::LAB))?;
         self.service = Arc::new(fresh.build_inference_service(infer_batch, infer_devs)?);
         self.trainer = fresh;

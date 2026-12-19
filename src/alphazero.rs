@@ -40,7 +40,7 @@ use crate::training::Symmetry;
 use crate::inference::{BatchEvaluator, InferenceClient, InferenceService};
 use crate::matchup::{PollableSlot, run_parallel_games};
 use crate::mcts::{
-    Fpu, LeafEvaluator, MctsPayload, MctsSearch, Puct, assign_masked_softmax_priors,
+    Backup, Fpu, LeafEvaluator, MctsPayload, MctsSearch, Puct, QScale, assign_masked_softmax_priors,
 };
 use crate::player::Player;
 use crate::root_parallel::{
@@ -182,6 +182,10 @@ where
     rng: SmallRng,
     dirichlet_alpha: f32,
     dirichlet_epsilon: f32,
+    /// `1 / T` of the policy temperature `T` (see [`Self::with_policy_temperature`]).
+    inverse_temperature: f32,
+    /// Positions submitted for evaluation.
+    evaluations: u64,
     waiting: bool,
     unnotified: bool,
 }
@@ -197,9 +201,22 @@ where
             rng: SmallRng::seed_from_u64(seed),
             dirichlet_alpha: 0.3,
             dirichlet_epsilon: 0.0,
+            inverse_temperature: 1.0,
+            evaluations: 0,
             waiting: false,
             unnotified: false,
         }
+    }
+
+    /// Priors `∝ P^(1/T)` of the network's policy `P` (default `T = 1`: the policy itself).
+    /// `T < 1` sharpens them. PUCT shares a node's visits about in proportion to the priors, so a
+    /// line `d` moves deep gets about the product of its `d` priors of the visits: sharper priors
+    /// let the search follow its likely lines deeper (e.g. for puzzles that must be solved in
+    /// one search, see [`SelfPlayConfig::give_up_unsolved`]), at the cost of trying fewer moves.
+    #[inline]
+    pub const fn with_policy_temperature(mut self, temperature: f32) -> Self {
+        self.inverse_temperature = 1.0 / temperature;
+        self
     }
 
     /// Configures root Dirichlet exploration noise `(alpha, epsilon)` blended into root child
@@ -209,6 +226,12 @@ where
         self.dirichlet_alpha = alpha;
         self.dirichlet_epsilon = epsilon;
         self
+    }
+
+    /// Positions this evaluator has submitted to the network.
+    #[inline]
+    pub const fn evaluations(&self) -> u64 {
+        self.evaluations
     }
 
     /// Wakes an idle background inference worker if this evaluator has enqueued an unnotified request.
@@ -238,14 +261,16 @@ where
             let mut state = [0.0f32; G];
             R::encode_state(game, &mut state);
             self.client.submit(0, state);
+            self.evaluations += 1;
             self.waiting = true;
             self.unnotified = true;
         }
 
         if let Some(resp) = self.client.try_pop() {
             self.waiting = false;
+            let inverse_temperature = self.inverse_temperature;
             assign_masked_softmax_priors(children, |mv| {
-                resp.policy_logits[R::move_to_policy_index(mv)]
+                resp.policy_logits[R::move_to_policy_index(mv)] * inverse_temperature
             });
             Poll::Ready(relative_to_absolute_values(game.current_player(), &resp.value))
         } else {
@@ -551,6 +576,23 @@ pub struct SelfPlayConfig {
     /// value target. For puzzles (solved `1`, failed `0`) the network then learns
     /// `γ^(moves to solved)`, an estimate of the distance to the solution.
     pub discount: f32,
+    /// How the search backs up values (default [`Backup::Mean`]; [`Backup::Max`] for puzzles).
+    pub backup: Backup,
+    /// The scale on which PUCT weighs `Q` against exploration (default [`QScale::Payoff`]).
+    pub q_scale: QScale,
+    /// Whether PUCT maps `Q` to `[0, 1]` by the values seen in the tree (MuZero, see
+    /// [`Puct::with_min_max`]; default `false`).
+    pub q_min_max: bool,
+    /// Whether a game's search stops at the first solution it finds and plays it out (puzzles,
+    /// see [`MctsSearch::with_stop_at_solution`]; default `false`).
+    pub stop_at_solution: bool,
+    /// Policy temperature `T` of the priors (default `1.0`, see [`NnEvaluator::with_policy_temperature`]).
+    pub policy_temperature: f32,
+    /// With [`Self::stop_at_solution`]: an episode whose first search ends without a solution
+    /// ends there, unsolved (payoff `0`), instead of playing a move and searching again. Every
+    /// episode is then one search of `simulations_per_move`, like a solver that plans the whole
+    /// solution before its first move (default `false`).
+    pub give_up_unsolved: bool,
     /// Deterministic base seed.
     pub seed: u64,
 }
@@ -572,12 +614,48 @@ impl SelfPlayConfig {
             value_q_weight: 0.0,
             value_q_schedule: ValueQSchedule::Constant,
             discount: 1.0,
+            backup: Backup::Mean,
+            q_scale: QScale::Payoff,
+            q_min_max: false,
+            stop_at_solution: false,
+            give_up_unsolved: false,
+            policy_temperature: 1.0,
             seed,
         }
     }
 
     pub const fn with_discount(mut self, discount: f32) -> Self {
         self.discount = discount;
+        self
+    }
+
+    pub const fn with_backup(mut self, backup: Backup) -> Self {
+        self.backup = backup;
+        self
+    }
+
+    pub const fn with_q_scale(mut self, q_scale: QScale) -> Self {
+        self.q_scale = q_scale;
+        self
+    }
+
+    pub const fn with_q_min_max(mut self, min_max: bool) -> Self {
+        self.q_min_max = min_max;
+        self
+    }
+
+    pub const fn with_stop_at_solution(mut self, stop: bool) -> Self {
+        self.stop_at_solution = stop;
+        self
+    }
+
+    pub const fn with_give_up_unsolved(mut self, give_up: bool) -> Self {
+        self.give_up_unsolved = give_up;
+        self
+    }
+
+    pub const fn with_policy_temperature(mut self, temperature: f32) -> Self {
+        self.policy_temperature = temperature;
         self
     }
 
@@ -674,7 +752,8 @@ pub struct SelfPlayResult<const G: usize, const P: usize, const N: usize> {
 }
 
 impl<const G: usize, const P: usize, const N: usize> SelfPlayResult<G, P, N> {
-    fn empty() -> Self {
+    /// No games played.
+    pub fn empty() -> Self {
         Self {
             positions: Vec::new(),
             episodes: Vec::new(),
@@ -785,6 +864,8 @@ where
     value_q_weight: f32,
     value_q_schedule: ValueQSchedule,
     discount: f32,
+    /// See [`SelfPlayConfig::give_up_unsolved`].
+    give_up_unsolved: bool,
     /// Starts the next episode of a chained game (`None`: every game is a single episode).
     next_episode: Option<&'a NextEpisode<'a, R, N>>,
     /// Once set, the game pauses after its current move (continuous self-play).
@@ -807,7 +888,7 @@ where
         pause: Option<&'a AtomicBool>,
         slot_seed: u64,
     ) -> Self {
-        let puct = Puct::new(config.c_base, config.c_init).with_fpu(config.fpu);
+        let puct = Puct::new(config.c_base, config.c_init).with_fpu(config.fpu).with_q_scale(config.q_scale).with_min_max(config.q_min_max);
         let search = MctsSearch::new(
             start.game,
             R::SENTINEL_MOVE,
@@ -815,9 +896,12 @@ where
             config.resolved_arena_capacity(),
             slot_seed,
         )
-        .with_discount(config.discount);
+        .with_discount(config.discount)
+        .with_backup(config.backup)
+        .with_stop_at_solution(config.stop_at_solution);
         let evaluator = NnEvaluator::new(service, slot_seed ^ 0xBF58_476D_1CE4_E5B9)
-            .with_dirichlet(config.dirichlet_alpha, config.dirichlet_epsilon);
+            .with_dirichlet(config.dirichlet_alpha, config.dirichlet_epsilon)
+            .with_policy_temperature(config.policy_temperature);
 
         Self {
             search,
@@ -827,6 +911,7 @@ where
             value_q_weight: if N <= 2 { config.value_q_weight.clamp(0.0, 1.0) } else { 0.0 },
             value_q_schedule: config.value_q_schedule,
             discount: config.discount,
+            give_up_unsolved: config.stop_at_solution && config.give_up_unsolved && N == 1,
             next_episode,
             pause,
             rng: SmallRng::seed_from_u64(slot_seed ^ 0x94D0_49BB_1331_11EB),
@@ -907,6 +992,22 @@ where
         self.search.advance_to_child(chosen_id, chosen_mv);
     }
 
+    /// Labels the finished episode with `payoffs` and starts the next one of a chained game;
+    /// returns the slot's exit once the game is over.
+    fn end_episode(&mut self, payoffs: [f32; N]) -> Option<Poll<SlotOutput<R, G, P, N>>> {
+        self.finish_episode(payoffs);
+        if let Some(next) = self.next_episode.and_then(|next| next(&self.record.episodes, &mut self.rng)) {
+            self.start_episode(next);
+            return None;
+        }
+        let record = std::mem::take(&mut self.record);
+        Some(self.exit(SlotExit::Finished(CompletedSelfPlayGame {
+            positions: record.positions,
+            episodes: record.episodes,
+            root_entropy_stats: record.root_entropy_stats,
+        })))
+    }
+
     fn exit(&mut self, exit: SlotExit<R, G, P, N>) -> Poll<SlotOutput<R, G, P, N>> {
         Poll::Ready(SlotOutput { searched_moves: self.searched_moves, exit })
     }
@@ -923,17 +1024,10 @@ where
     fn poll_step(&mut self) -> Poll<Self::Output> {
         loop {
             if let GameStatus::Terminal(payoffs) = self.search.root_game().status() {
-                self.finish_episode(payoffs);
-                if let Some(next) = self.next_episode.and_then(|next| next(&self.record.episodes, &mut self.rng)) {
-                    self.start_episode(next);
-                    continue;
+                if let Some(exit) = self.end_episode(payoffs) {
+                    return exit;
                 }
-                let record = std::mem::take(&mut self.record);
-                return self.exit(SlotExit::Finished(CompletedSelfPlayGame {
-                    positions: record.positions,
-                    episodes: record.episodes,
-                    root_entropy_stats: record.root_entropy_stats,
-                }));
+                continue;
             }
 
             if self
@@ -944,7 +1038,14 @@ where
                 return Poll::Pending;
             }
 
+            let unsolved = self.give_up_unsolved && self.search.solution().len() == 0;
             self.record_turn_and_advance();
+            if unsolved {
+                if let Some(exit) = self.end_episode([0.0; N]) {
+                    return exit;
+                }
+                continue;
+            }
             let paused = self.pause.is_some_and(|pause| pause.load(Ordering::Relaxed));
             if paused && self.search.root_game().status().is_ongoing() {
                 let game = self.search.root_game().clone();
@@ -1535,5 +1636,32 @@ mod tests {
                 assert!((positions.next().unwrap().value[0] - expected).abs() < 1e-6);
             }
         }
+    }
+
+    #[test]
+    fn solving_in_one_search_plays_the_solution_or_gives_the_round_up() {
+        use crate::games::rubiks_cube::RoundGame;
+        let blind = FnBatchEvaluator(|_: &[[f32; 324]], policies: &mut [[f32; 12]], values: &mut [[f32; 1]]| {
+            policies.fill([0.0; 12]);
+            values.fill([0.0]);
+        });
+        let service = InferenceService::new(blind, 32, 1);
+        let rounds = RoundGame { max_rounds: 6, moves_per_turn: 0, extra_moves: 3, max_moves: 3, ..RoundGame::default() };
+        let cfg = SelfPlayConfig::new(1, 2000, 5)
+            .with_workers(1)
+            .with_opening_moves(0)
+            .with_dirichlet(0.3, 0.0)
+            .with_discount(0.9)
+            .with_stop_at_solution(true)
+            .with_give_up_unsolved(true);
+        let result = run_chained_self_play(&service, &cfg, &|played, rng| rounds.next_round(played, rng));
+
+        let game = &result.episodes[0];
+        let (last, solved) = game.split_last().unwrap();
+        assert!(!solved.is_empty() && solved.iter().all(|r| r.payoffs[0] > 0.0), "rounds 1 and 2 are found by search alone: {game:?}");
+        // A solved round plays its solution, one position per move; a failed one ends after its
+        // first search, with that one position.
+        assert!(last.payoffs[0] > 0.0 || last.moves == 1, "{last:?}");
+        assert_eq!(result.positions.len(), game.iter().map(|r| r.moves).sum::<usize>());
     }
 }

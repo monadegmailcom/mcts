@@ -28,6 +28,7 @@ pub mod root_parallel;
 pub mod statistics;
 pub mod telemetry;
 pub mod training;
+pub mod tuning;
 pub mod tree;
 pub mod utilization;
 pub mod utttai;

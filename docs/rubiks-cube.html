@@ -307,6 +307,12 @@ svg.d text.wt { fill: var(--warn); }
   <li><strong><code>forget_failed_values</code></strong> walks the episodes of a <code>SelfPlayResult</code> in order and sets the value target of every position of a failed round to <code>NaN</code>, returning how many it changed. A debug assertion checks that the episodes' move counts add up to the number of positions.</li>
   <li><strong>The trainer does the rest.</strong> The value loss masks NaN targets on both backends, so these positions still train the policy, which is still a useful target: the root's visit distribution.</li>
   <li><strong>Switch.</strong> <code>fail_values=0</code> enables it; the default <code>1</code> keeps the labels.</li>
+  <li><strong>Tried and dropped</strong> (from scratch, 90 Mac minutes, December 2026):
+    <ul>
+      <li><em>Leaving failed rounds out altogether.</em> With only positive labels the value head of a fresh network saturated at 1 for every cube; with a slow start of the learning rate it flattened at about 0.4 beyond depth 10, too flat for the beam to rank by. The 0 labels are what teach it that far cubes are far.</li>
+      <li><em>Beam phase on the cubes self-play just failed</em> instead of new scrambles at the frontier depths. It looked better after 25 minutes, but after 90 it solved 40 and 92 of 100 random cubes at beam widths 64 and 256, against 50 and 93 for the default.</li>
+    </ul>
+  </li>
 </ul>
 
 <!-- ============================================================ -->
@@ -363,7 +369,7 @@ svg.d text.wt { fill: var(--warn); }
   <line class="lnd" x1="820" y1="158" x2="820" y2="132"/>
 
   <text class="s" x="15" y="240">A group of cubes is searched in lockstep: each step expands every live beam, then evaluates all their children in one batch</text>
-  <text class="s" x="15" y="256">(chunks of max_batch). A thread of beam_solve_many runs one group at a time; the threads share the network.</text>
+  <text class="s" x="15" y="256">(chunks of max_batch). A thread of beam_solve_many runs one group at a time, on its own model replica.</text>
 </svg>
 <figcaption>Figure 3. One step of <code>beam_solve</code>. Grey boxes are the per-beam state: the seen set prevents walking in circles, and the levels store just enough to rebuild the path of a solved cube.</figcaption>
 </figure>
@@ -372,6 +378,7 @@ svg.d text.wt { fill: var(--warn); }
 <ul>
   <li><strong>Per cube, a <code>Beam</code>:</strong> the current <code>frontier</code> of <code>Node</code>s (stickers, last move, path log-probability, the log-softmax priors of its next moves), <code>levels</code> (per step and kept cube: parent index and move), a <code>seen</code> set, the budget and the outcome.</li>
   <li><strong>Expand.</strong> Every frontier cube is expanded by all moves except undoing its last one. With <code>Top(k)</code> the moves are sorted by prior and truncated to <code>k</code>.</li>
+  <li><strong>Prior mass and margin.</strong> Two settings of <code>BeamSearch</code> let the network's certainty set the effort, both off by default. <code>mass &lt; 1</code> expands each cube by its most likely moves until their prior (over the allowed moves) adds up to <code>mass</code>, at least one. A finite <code>margin</code> keeps only the cubes within <code>margin</code> of the step's best score in log units, at most <code>width</code>. A fixed share of the ranked cubes would not work: every kept cube has about 10 children, so the beam would grow or shrink by 10× that share per step. Options <code>beam_mass</code>, <code>beam_margin</code> of <code>train_rubiks</code>, step options <code>mass&lt;p&gt;</code>, <code>margin&lt;δ&gt;</code> of <code>bench_rubiks</code>.</li>
   <li><strong>Solved ends the beam.</strong> The first solved child returns <code>path(parent, move)</code>, which walks <code>levels</code> backwards. Children already in <code>seen</code> are dropped; <code>seen.insert</code> both tests and records.</li>
   <li><strong>Keep the best <code>W</code>.</strong> Children are grouped by beam, in beam order. Each beam keeps its <code>width</code> best by <code>select_nth_unstable_by</code>, which is linear, not a full sort.</li>
   <li><strong>End.</strong> A beam dies when its step count passes the budget, when it is solved, or when it produces no new child. The search ends when every beam has.</li>
@@ -390,9 +397,9 @@ svg.d text.wt { fill: var(--warn); }
 
 <h3>Batching and threads</h3>
 <ul>
-  <li><strong>No inference service.</strong> <code>beam_solve</code> calls <code>BatchEvaluator::evaluate_batch(0, …)</code> directly, with the inference service's evaluator, in chunks of <code>max_batch</code> (8192 in training). The self-play pipeline is idle while the beam runs, and a beam step produces thousands of positions at once, which a queue would only slow down.</li>
+  <li><strong>No inference service.</strong> <code>beam_solve</code> calls <code>BatchEvaluator::evaluate_batch(worker, …)</code> directly, with the inference service's evaluator, in chunks of <code>max_batch</code> (8192 in training). The self-play pipeline is idle while the beam runs, and a beam step produces thousands of positions at once, which a queue would only slow down.</li>
   <li><strong><code>beam_solve_many</code></strong> spreads groups of cubes over <code>threads</code> scoped threads. Groups are claimed from an <code>AtomicUsize</code> with <code>fetch_add(group)</code>, results go into one <code>Mutex</code> and are sorted by task index at the end. With a <code>deadline</code>, no group starts after it; started groups finish.</li>
-  <li><strong>What runs in parallel.</strong> Moves, hashing, encoding and ranking run on all threads. The network calls all go to replica 0, so with libtorch they take turns on its mutex; the GPU sees one large batch at a time.</li>
+  <li><strong>What runs in parallel.</strong> Moves, hashing, encoding and ranking run on all threads. Thread <em>i</em> evaluates as inference worker <em>i</em>, so the threads spread over the model replicas (one per GPU and <code>infer_workers</code>). Threads on the same replica take turns on its mutex; with one replica the GPU sees one large batch at a time.</li>
   <li><strong>Group size.</strong> <code>train_rubiks</code> sizes groups so that one step fills a batch: <code>⌈beam_batch / (moves evaluated per cube × width)⌉</code>, with 1 move per cube for <code>Policy</code>, <code>k</code> for <code>Top(k)</code> and 11 otherwise. At width 512 by value that is 2 cubes per group.</li>
 </ul>
 

@@ -13,27 +13,55 @@
 //! - `model=` (required): the network, a file in the checkpoint folder
 //! - `out=<model>_bench`: name of the results file
 //! - `plan=mcts:100,mcts:400,mcts:1600,beam:1,beam:16,beam:256,beam:2048,mcts:6400`: the steps,
-//!   in order; `mcts:<sims>` or `beam:<width>[:<ranking>]`, ranked by `value` (the default),
-//!   `policy`, `top<k>` or `mix<weight>` (see [`mcts::games::rubiks_beam::BeamRanking`])
-//! - `depths=16`, `cubes=128` (per depth), `seed=1`
+//!   in order; `mcts:<sims>[:<option>…]`, `solve:<sims>[:<option>…]` or `beam:<width>[:<ranking>]`.
+//!   - `solve` searches like the beam: one tree per cube, no move played until the tree reaches
+//!     a solved cube (which is then the solution) or has spent `sims` network evaluations (a
+//!     failure; simulations that end in known terminal cubes cost none, at most `20 × sims` of
+//!     them run). It takes the MCTS options below except `stop`, which it implies.
+//!   - MCTS options change the evaluation's search: `c<c_init>` (PUCT exploration, default
+//!     1.25), `cb<c_base>` (its growth with the visits, default 19652), `fpu<q>` (absolute
+//!     first-play urgency, default 0) or `rfpu<reduction>` (relative), `mm` (MuZero's min-max
+//!     normalisation of `Q` to `[0, 1]` by the values in the tree, see
+//!     [`mcts::mcts::Puct::with_min_max`]),
+//!     and for one-player puzzles `max` (back up the best value, choose moves by it, see
+//!     [`mcts::mcts::Backup::Max`]), `log` (compare `Q` with exploration in moves to solved, see
+//!     [`mcts::mcts::QScale::Moves`]; `c` and `rfpu` are then in moves) and `stop` (stop at the
+//!     first solution found and play it out), and `pt<T>`: priors `∝ P^(1/T)` (policy temperature,
+//!     default 1). E.g. `mcts:1600:max:log:c2:rfpu1:stop`, `solve:48000:pt0.5`.
+//!   - Beam options: the ranking, `value` (the default), `policy`, `top<k>` or `mix<weight>` (see
+//!     [`mcts::games::rubiks_beam::BeamRanking`]); `mass<p>` (expand each cube's most likely
+//!     moves up to prior mass `p`) and `margin<δ>` (keep only cubes within `δ` of the step's
+//!     best score, in log units), see [`BeamSearch`]. E.g. `beam:256:mix0.4:mass0.9:margin3`.
+//! - All steps solve the same cubes. Each step records its network evaluations: requests to the
+//!   inference service for MCTS, cubes ranked for beam search.
+//! - `depths=16`, `cubes=128` (per depth), `seed=1`, `scramble=0` (`> 0`: instead, `cubes` cubes
+//!   all scrambled with this many quarter turns, e.g. `scramble=100` for random cubes; each step
+//!   then reports how many it solved)
 //! - compute: `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512` (MCTS), `beam_batch=8192`
 //!   (positions per network call), `beam_children=262144` (new positions per beam step over all threads:
 //!   each thread searches groups of about `beam_children / (11 × width × threads)` cubes),
-//!   `threads=<cores>` (beam search threads; they share the network)
+//!   `threads=<cores>` (beam search threads; they share the network), `in_flight=0` (MCTS games
+//!   at once, `0` = auto; lower it for many sims, each game's tree holds `16 × sims` nodes;
+//!   `solve` steps default to 64)
 //!
 //! Run: `cargo run --release --features metal,tch --example bench_rubiks -- model=rubiks_vertex_run1.safetensors`
 
 use std::path::Path;
+use std::task::Poll;
 use std::time::Instant;
 
 use rand::prelude::{SeedableRng, SmallRng};
 use serde::Serialize;
 
-use mcts::alphazero::AlphaZeroGame;
+use mcts::alphazero::{AlphaZeroGame, NnEvaluator};
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
-use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
+use mcts::games::rubiks_cube::{INPUT_SIZE, NO_MOVE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksGame, RubiksSettings};
+use mcts::hyperparams::AlphaZeroHyperparams;
+use mcts::inference::{BatchEvaluator, InferenceService};
+use mcts::matchup::{PollableSlot, run_parallel_games};
+use mcts::mcts::{Backup, Fpu, MctsSearch, Puct, QScale};
 use mcts::training::AlphaZeroTrainer;
 
 const DEFAULT_PLAN: &str = "mcts:100,mcts:400,mcts:1600,beam:1,beam:16,beam:256,beam:2048,mcts:6400";
@@ -51,30 +79,150 @@ impl Args {
     }
 }
 
+/// An MCTS step: the evaluation's search with `sims` per move (or per cube, `solver`) and these
+/// changes.
+#[derive(Clone, Copy, Debug, Default)]
+struct MctsStep {
+    solver: bool,
+    sims: usize,
+    c_init: Option<f32>,
+    c_base: Option<f32>,
+    fpu: Option<Fpu>,
+    max: bool,
+    log: bool,
+    min_max: bool,
+    stop: bool,
+    policy_temperature: Option<f32>,
+}
+
+impl MctsStep {
+    fn parse(solver: bool, sims: usize, options: &[&str]) -> Option<Self> {
+        let mut step = Self { solver, sims, stop: solver, ..Self::default() };
+        for option in options {
+            let number = |prefix: &str| option.strip_prefix(prefix).and_then(|v| v.parse::<f32>().ok()).filter(|v| v.is_finite());
+            if let Some(flag) = match *option {
+                "max" => Some(&mut step.max),
+                "log" => Some(&mut step.log),
+                "mm" => Some(&mut step.min_max),
+                "stop" => Some(&mut step.stop),
+                _ => None,
+            } {
+                *flag = true;
+            } else if let Some(v) = number("pt").filter(|&v| v > 0.0) {
+                step.policy_temperature = Some(v);
+            } else if let Some(v) = number("rfpu") {
+                step.fpu = Some(Fpu::Relative(v));
+            } else if let Some(v) = number("fpu") {
+                step.fpu = Some(Fpu::Absolute(v));
+            } else if let Some(v) = number("cb").filter(|&v| v > 0.0) {
+                step.c_base = Some(v);
+            } else if let Some(v) = number("c").filter(|&v| v > 0.0) {
+                step.c_init = Some(v);
+            } else {
+                return None;
+            }
+        }
+        Some(step)
+    }
+
+    fn name(self) -> String {
+        let mut name = format!("{}:{}", if self.solver { "solve" } else { "mcts" }, self.sims);
+        for (flag, word) in [(self.max, ":max"), (self.log, ":log"), (self.min_max, ":mm"), (self.stop && !self.solver, ":stop")] {
+            if flag {
+                name += word;
+            }
+        }
+        if let Some(c) = self.c_init {
+            name += &format!(":c{c}");
+        }
+        if let Some(c) = self.c_base {
+            name += &format!(":cb{c}");
+        }
+        match self.fpu {
+            Some(Fpu::Absolute(q)) => name += &format!(":fpu{q}"),
+            Some(Fpu::Relative(r)) => name += &format!(":rfpu{r}"),
+            None => {}
+        }
+        if let Some(t) = self.policy_temperature {
+            name += &format!(":pt{t}");
+        }
+        name
+    }
+
+    /// The evaluation's hyperparameters with this step's `c_init` and FPU.
+    fn hyperparams(self, cubes: usize) -> AlphaZeroHyperparams {
+        let mut hp = RubiksCube::hyperparams();
+        hp.eval_games = cubes;
+        hp.eval_sims = self.sims;
+        hp.c_init = self.c_init.unwrap_or(hp.c_init);
+        hp.c_base = self.c_base.unwrap_or(hp.c_base);
+        hp.fpu = self.fpu.unwrap_or(hp.fpu);
+        hp
+    }
+
+    fn backup(self) -> Backup {
+        if self.max { Backup::Max } else { Backup::Mean }
+    }
+
+    fn q_scale(self, discount: f32) -> QScale {
+        if self.log { QScale::Moves { discount } } else { QScale::Payoff }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Step {
-    Mcts(usize),
-    Beam(usize, BeamRanking),
+    Mcts(MctsStep),
+    /// Its `max_batch` is set when it runs.
+    Beam(BeamSearch),
 }
 
 impl Step {
     fn parse(word: &str) -> Result<Self, String> {
-        let bad = || format!("plan step '{word}' is not mcts:<sims> or beam:<width>[:<ranking>]");
-        let mut parts = word.split(':');
-        let (kind, n, ranking) = (parts.next(), parts.next().ok_or_else(bad)?, parts.next());
-        let n: usize = n.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?;
-        match (kind, ranking, parts.next()) {
-            (Some("mcts"), None, None) => Ok(Self::Mcts(n)),
-            (Some("beam"), ranking, None) => Ok(Self::Beam(n, ranking.map_or(Ok(BeamRanking::Value), str::parse)?)),
+        let bad = || {
+            format!(
+                "plan step '{word}' is not mcts:<sims>[:<option>…], solve:<sims>[:<option>…] \
+                 or beam:<width>[:<option>…]"
+            )
+        };
+        let parts: Vec<&str> = word.split(':').collect();
+        let n: usize = parts.get(1).and_then(|n| n.parse().ok()).filter(|&n| n > 0).ok_or_else(bad)?;
+        match (parts[0], &parts[2..]) {
+            ("mcts", options) => MctsStep::parse(false, n, options).map(Self::Mcts).ok_or_else(bad),
+            ("solve", options) => MctsStep::parse(true, n, options).map(Self::Mcts).ok_or_else(bad),
+            ("beam", options) => {
+                let mut search = BeamSearch::new(n, BeamRanking::Value, 0);
+                for option in options {
+                    let number = |prefix| option.strip_prefix(prefix).and_then(|x| x.parse::<f32>().ok());
+                    if let Some(mass) = number("mass").filter(|m| *m > 0.0 && *m <= 1.0) {
+                        search.mass = mass;
+                    } else if let Some(margin) = number("margin").filter(|m| *m >= 0.0) {
+                        search.margin = margin;
+                    } else {
+                        search.ranking = option.parse()?;
+                    }
+                }
+                Ok(Self::Beam(search))
+            }
             _ => Err(bad()),
         }
     }
 
     fn name(self) -> String {
         match self {
-            Self::Mcts(sims) => format!("mcts:{sims}"),
-            Self::Beam(width, BeamRanking::Value) => format!("beam:{width}"),
-            Self::Beam(width, ranking) => format!("beam:{width}:{ranking}"),
+            Self::Mcts(step) => step.name(),
+            Self::Beam(search) => {
+                let mut name = format!("beam:{}", search.width);
+                if search.ranking != BeamRanking::Value {
+                    name += &format!(":{}", search.ranking);
+                }
+                if search.mass < 1.0 {
+                    name += &format!(":mass{}", search.mass);
+                }
+                if search.margin.is_finite() {
+                    name += &format!(":margin{}", search.margin);
+                }
+                name
+            }
         }
     }
 }
@@ -85,8 +233,8 @@ struct StepRecord {
     step: String,
     model: String,
     secs: f64,
-    /// Network evaluations (beam search only).
-    evaluations: Option<u64>,
+    /// Network evaluations: requests to the inference service (MCTS) or cubes ranked (beam).
+    evaluations: u64,
     stats: RoundStats,
 }
 
@@ -107,13 +255,15 @@ fn run() -> Result<(), String> {
     let out = checkpoints::sanitize_name(&out).ok_or("invalid out name")?.trim_end_matches(checkpoints::EXTENSION).to_string();
     let model = checkpoints::sanitize_name(&model).ok_or("invalid model name")?;
     let plan: Vec<Step> = args.get("plan", DEFAULT_PLAN.to_string())?.split(',').map(Step::parse).collect::<Result<_, _>>()?;
-    let depths: u8 = args.get("depths", 16)?;
+    let scramble: u8 = args.get("scramble", 0)?;
+    let depths: u8 = if scramble > 0 { 1 } else { args.get("depths", 16)? };
     let cubes: usize = args.get("cubes", 128)?;
     let seed: u64 = args.get("seed", 1)?;
     let infer_batch: usize = args.get("infer_batch", 512)?;
     let beam_batch: usize = args.get("beam_batch", 8192)?;
     let beam_children: usize = args.get("beam_children", 1 << 18)?;
     let threads: usize = args.get("threads", std::thread::available_parallelism().map_or(4, |n| n.get()))?;
+    let in_flight: usize = args.get("in_flight", 0)?;
     let default_backend = if Backend::Tch.is_available() { "tch" } else { "candle" };
     let backend = Backend::parse(&args.get("backend", default_backend.to_string())?)
         .filter(|b| b.is_available())
@@ -131,21 +281,20 @@ fn run() -> Result<(), String> {
     trainer.load_checkpoint(&path).map_err(err)?;
     let service = trainer.build_inference_service(infer_batch, &device.replicas(1)).map_err(err)?;
     println!("{device} · {net:?}");
-    println!(
-        "📦 {} · {cubes} cubes at depths 1–{depths} · plan {}",
-        path.display(),
-        plan.iter().map(|s| s.name()).collect::<Vec<_>>().join(", ")
-    );
+    let which = if scramble > 0 { format!("scrambled with {scramble} quarter turns") } else { format!("at depths 1–{depths}") };
+    println!("📦 {} · {cubes} cubes {which} · plan {}", path.display(), plan.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "));
 
     let settings = RubiksSettings { rounds: RoundGame { max_rounds: depths, ..RoundGame::default() }, ..RubiksSettings::default() }.sanitized();
     let rounds = settings.rounds;
     let depths = rounds.max_rounds as usize;
 
-    // The beam searches all solve the same cubes.
+    // Every step solves the same cubes, cube `i` at depth `i % depths + 1` (as `RoundStats::benchmark` counts).
     let mut rng = SmallRng::seed_from_u64(seed);
-    let tasks: Vec<(usize, BeamTask)> = (1..=depths)
-        .flat_map(|d| (0..cubes).map(move |_| d))
-        .map(|d| (d, BeamTask { stickers: rounds.round(d, &mut rng).state().stickers, budget: rounds.move_budget(d) as usize }))
+    let scrambled = |i: usize| if scramble > 0 { scramble as usize } else { i % depths + 1 };
+    let cubes_list: Vec<RubiksGame> = (0..cubes * depths).map(|i| rounds.round(scrambled(i), &mut rng)).collect();
+    let tasks: Vec<BeamTask> = cubes_list
+        .iter()
+        .map(|g| BeamTask { stickers: g.state().stickers, budget: g.state().remaining_steps as usize })
         .collect();
 
     let records_path = checkpoints::path(&format!("{out}.jsonl"));
@@ -154,38 +303,48 @@ fn run() -> Result<(), String> {
         println!("=== {} ({}/{})", step.name(), i + 1, plan.len());
         let t = Instant::now();
         let (stats, evaluations) = match step {
-            Step::Mcts(sims) => {
-                let mut hp = RubiksCube::hyperparams();
-                hp.eval_games = cubes;
-                hp.eval_sims = sims;
-                (settings.evaluate(&service, &hp, seed * 1_000_003 + i as u64), None)
+            Step::Mcts(mcts) if mcts.solver => {
+                service.reset_stats();
+                let in_flight = if in_flight > 0 { in_flight } else { 64 };
+                let step_seed = seed * 1_000_003 + i as u64;
+                let solutions =
+                    solve_with_mcts(&service, &settings, mcts, &cubes_list, threads, in_flight, step_seed);
+                (solve_stats(&solutions, cubes, depths), service.dedup_counts().0)
             }
-            Step::Beam(width, ranking) => {
+            Step::Mcts(mcts) => {
+                let config = settings
+                    .eval_config(&mcts.hyperparams(cubes), seed * 1_000_003 + i as u64)
+                    .with_games_in_flight(in_flight)
+                    .with_backup(mcts.backup())
+                    .with_q_scale(mcts.q_scale(settings.discount))
+                    .with_q_min_max(mcts.min_max)
+                    .with_stop_at_solution(mcts.stop)
+                    .with_policy_temperature(mcts.policy_temperature.unwrap_or(1.0));
+                service.reset_stats();
+                let stats = settings.evaluate_cubes(&service, &config, &cubes_list);
+                (stats, service.dedup_counts().0)
+            }
+            Step::Beam(search) => {
                 // About `beam_children` new cubes per step over all threads, so memory stays bounded.
-                let group = (beam_children / (11 * width * threads)).max(1);
-                let only: Vec<BeamTask> = tasks.iter().map(|(_, task)| *task).collect();
-                let (found, evaluations) = beam_solve_many(service.evaluator(), &only, BeamSearch { width, ranking, max_batch: beam_batch }, group, threads, None);
-                let solves: Vec<Option<usize>> = found.into_iter().map(|(_, s)| s.map(|m| m.len())).collect();
-                let (mut reached, mut solved, mut solve_moves) = (vec![0; depths], vec![0; depths], vec![0; depths]);
-                for ((d, _), moves) in tasks.iter().zip(&solves) {
-                    reached[d - 1] += 1;
-                    if let Some(m) = moves {
-                        solved[d - 1] += 1;
-                        solve_moves[d - 1] += m;
-                    }
-                }
-                (RoundStats::from_counts(cubes, reached, solved, solve_moves), Some(evaluations))
+                let group = (beam_children / (11 * search.width * threads)).max(1);
+                let search = BeamSearch { max_batch: beam_batch, ..search };
+                let (found, evaluations) =
+                    beam_solve_many(service.evaluator(), &tasks, search, group, threads, None);
+                let solutions: Vec<Option<usize>> = found.into_iter().map(|(_, s)| s.map(|moves| moves.len())).collect();
+                (solve_stats(&solutions, cubes, depths), evaluations)
             }
         };
         let secs = t.elapsed().as_secs_f64();
+        let result = if scramble > 0 {
+            format!("solved {}/{cubes}", stats.solved[0])
+        } else {
+            format!("score {:.2} ± {:.2} · best round {}", stats.score, stats.score_stderr, stats.best_round)
+        };
         println!(
-            "   {}: score {:.2} ± {:.2} · best round {} · {:.0} s{}\n{}",
+            "   {}: {result} · {secs:.0} s · {:.1}M evaluations ({:.0}k per cube)\n{}",
             step.name(),
-            stats.score,
-            stats.score_stderr,
-            stats.best_round,
-            secs,
-            evaluations.map_or(String::new(), |e| format!(" · {:.1}M evaluations", e as f64 / 1e6)),
+            evaluations as f64 / 1e6,
+            evaluations as f64 / 1e3 / cubes_list.len() as f64,
             stats.table()
         );
         records.push(StepRecord { step: step.name(), model: model.clone(), secs, evaluations, stats });
@@ -193,6 +352,111 @@ fn run() -> Result<(), String> {
     }
     println!("Results: {}", records_path.display());
     Ok(())
+}
+
+/// Benchmark statistics of solution lengths (`None`: unsolved) of the cubes, cube `i` at depth `i % depths + 1`.
+fn solve_stats(solutions: &[Option<usize>], cubes: usize, depths: usize) -> RoundStats {
+    let (mut reached, mut solved, mut solve_moves) = (vec![0; depths], vec![0; depths], vec![0; depths]);
+    for (i, solution) in solutions.iter().enumerate() {
+        let d = i % depths;
+        reached[d] += 1;
+        if let Some(moves) = solution {
+            solved[d] += 1;
+            solve_moves[d] += moves;
+        }
+    }
+    RoundStats::from_counts(cubes, reached, solved, solve_moves)
+}
+
+/// A cube searched by one MCTS tree until the tree reaches a solved cube or has spent its budget
+/// of network evaluations.
+struct SolveSlot<'a, E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static> {
+    search: MctsSearch<RubiksCube, 1, Puct>,
+    evaluator: NnEvaluator<'a, E, INPUT_SIZE, POLICY_SIZE, 1>,
+    budget: u64,
+    /// The evaluator's count when this cube started.
+    start: u64,
+}
+
+impl<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static> SolveSlot<'_, E> {
+    /// Simulations run between checks of the budget.
+    const CHUNK: usize = 64;
+
+    fn begin(&mut self, cube: RubiksGame) {
+        self.search.reset(cube, NO_MOVE);
+        self.start = self.evaluator.evaluations();
+    }
+}
+
+impl<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static> PollableSlot for SolveSlot<'_, E> {
+    /// The solution's length, if the tree found one.
+    type Output = Option<usize>;
+
+    fn poll_step(&mut self) -> Poll<Option<usize>> {
+        loop {
+            let spent = self.evaluator.evaluations() - self.start;
+            let simulations = u64::from(self.search.tree().root().payload.visits);
+            if self.search.solution().len() > 0 || spent >= self.budget || simulations >= 20 * self.budget {
+                return Poll::Ready(Some(self.search.solution().len()).filter(|&n| n > 0));
+            }
+            if self.search.poll_simulations(Self::CHUNK, &mut self.evaluator).is_pending() {
+                return Poll::Pending;
+            }
+        }
+    }
+
+    fn notify_pending(&mut self) {
+        self.evaluator.notify();
+    }
+}
+
+/// The `solve` steps: every cube searched by its own tree (see [`SolveSlot`]), `in_flight` at once.
+fn solve_with_mcts<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static>(
+    service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>,
+    settings: &RubiksSettings,
+    step: MctsStep,
+    cubes: &[RubiksGame],
+    threads: usize,
+    in_flight: usize,
+    seed: u64,
+) -> Vec<Option<usize>> {
+    let hp = step.hyperparams(0);
+    let puct = Puct::new(hp.c_base, hp.c_init)
+        .with_fpu(hp.fpu)
+        .with_q_scale(step.q_scale(settings.discount))
+        .with_min_max(step.min_max);
+    // Simulations expand one cube each, into at most 12 nodes; at most `20 × sims` run (most end
+    // in terminal cubes, which expand nothing), and nothing is reused.
+    let arena = 12 * (step.sims + SolveSlot::<E>::CHUNK) + 1;
+    let workers = threads.min(in_flight).max(1);
+    let finished = run_parallel_games(
+        cubes.len(),
+        None,
+        workers,
+        in_flight.div_ceil(workers),
+        |_| Vec::new(),
+        |_, _, cube| {
+            let mut slot = SolveSlot {
+                search: MctsSearch::new(cubes[cube], NO_MOVE, puct, arena, seed ^ cube as u64)
+                    .with_discount(settings.discount)
+                    .with_backup(step.backup())
+                    .with_stop_at_solution(true),
+                evaluator: NnEvaluator::new(service, seed ^ (cube as u64).rotate_left(32))
+                    .with_policy_temperature(step.policy_temperature.unwrap_or(1.0)),
+                budget: step.sims as u64,
+                start: 0,
+            };
+            slot.begin(cubes[cube]);
+            slot
+        },
+        |_, slot, cube| slot.begin(cubes[cube]),
+        |found: &mut Vec<(usize, Option<usize>)>, cube, solution| found.push((cube, solution)),
+    );
+    let mut solutions = vec![None; cubes.len()];
+    for (cube, solution) in finished.into_iter().flatten() {
+        solutions[cube] = solution;
+    }
+    solutions
 }
 
 /// Rewrites the records whole via a temporary file (storage like Cloud Storage FUSE cannot append).
