@@ -3,46 +3,54 @@ import CubeCore
 import Foundation
 import Observation
 
-/// Runs the searches off the main thread, on the network loaded once for the GPU.
+/// Runs the searches off the main thread, on each cube size's network, loaded for the GPU when
+/// first needed.
 actor SolverEngine {
-    private var evaluator: CoreMLEvaluator?
+    private var evaluators: [Int: CoreMLEvaluator] = [:]
 
-    private func loaded() throws -> CoreMLEvaluator {
-        if let evaluator { return evaluator }
-        guard let url = Bundle.main.url(forResource: "CubeNet", withExtension: "mlmodelc") else {
-            throw SolverError.noModel
+    private func loaded(_ size: Int) throws -> CoreMLEvaluator {
+        if let evaluator = evaluators[size] { return evaluator }
+        guard let url = Bundle.main.url(forResource: "CubeNet\(size)", withExtension: "mlmodelc") else {
+            throw SolverError.noModel(size)
         }
-        let evaluator = CoreMLEvaluator(compiledModel: url, computeUnits: .cpuAndGPU)
+        let evaluator = CoreMLEvaluator(compiledModel: url, size: size, computeUnits: .cpuAndGPU)
         try evaluator.prepare()
-        self.evaluator = evaluator
+        evaluators[size] = evaluator
         return evaluator
     }
 
-    func prepare() throws {
-        _ = try loaded()
+    func prepare(_ size: Int) throws {
+        _ = try loaded(size)
     }
 
     func solve(_ cube: Cube, settings: BeamSettings) throws -> BeamResult {
-        try beamSolve(cube, settings: settings, evaluator: loaded()) { Task.isCancelled }
+        try beamSolve(cube, settings: settings, evaluator: loaded(cube.size)) { Task.isCancelled }
     }
 }
 
 enum SolverError: Error, CustomStringConvertible {
-    case noModel
+    case noModel(Int)
 
-    var description: String { "CubeNet.mlmodelc is missing: run ios/tools/make_model.sh and rebuild" }
+    var description: String {
+        switch self {
+        case .noModel(let size): "CubeNet\(size).mlmodelc is missing: run ios/tools/make_model.sh \(size) and rebuild"
+        }
+    }
 }
 
-/// The app's state: the cube, the moves that scrambled it, and the solver's answer.
+/// The app's state: the cube size, the cube, the moves that scrambled it, and the solver's answer.
 @MainActor
 @Observable
 final class Solver {
-    let scene = CubeScene()
-    private(set) var cube = Cube.solved
+    /// The cube sizes with a network.
+    static let sizes = [2, 3]
+    let scene = CubeScene(size: 3)
+    private(set) var size = 3
+    private(set) var cube = Cube.solved(3)
     /// The quarter turns from the solved cube to `cube`.
     private(set) var scramble: [Move] = []
     /// The beam width as a power of two, so the slider is finer for narrow beams.
-    var widthExponent = log2(Double(BeamPreset.thorough.settings.width))
+    var widthExponent = log2(Double(BeamSettings.recommended(size: 3).width))
     /// The slider's right end; letting go there raises it by one doubling, up to `maxWidthLimit`.
     private(set) var maxWidthExponent = 10.0
     static let minWidthExponent = 3.0
@@ -68,14 +76,34 @@ final class Solver {
     }
 
     private func prepare() async {
+        let size = size
+        status = "Loading the \(Self.name(size)) network…"
         do {
             let clock = ContinuousClock.now
-            try await engine.prepare()
-            status = "Network ready (\(Self.format(ContinuousClock.now - clock)))"
+            try await engine.prepare(size)
+            if size == self.size, status.hasPrefix("Loading") {
+                status = "Network ready (\(Self.format(ContinuousClock.now - clock)))"
+            }
         } catch {
             status = "⚠ \(error)"
         }
     }
+
+    static func name(_ size: Int) -> String { "\(size)×\(size)×\(size)" }
+
+    /// Switches to the solved `size`-cube, with its network's beam settings.
+    func select(size: Int) {
+        guard size != self.size else { return }
+        stop()
+        self.size = size
+        scene.rebuild(size: size)
+        show([])
+        widthExponent = log2(Double(BeamSettings.recommended(size: size).width))
+        Task { await prepare() }
+    }
+
+    /// The moves of the cube's size, for its buttons.
+    var moves: [Move] { CubeGeometry.of(size).moves }
 
     var width: Int { Int(pow(2, widthExponent).rounded()) }
     var maxWidth: Int { Int(pow(2, maxWidthExponent)) }
@@ -109,17 +137,17 @@ final class Solver {
     /// Scrambles the solved cube, turn by turn on screen.
     func randomScramble() {
         var rng = SystemRandomNumberGenerator()
-        let moves = try! Notation.parse(Notation.randomScramble(using: &rng))
+        let moves = try! Notation.parse(Notation.randomScramble(size: size, using: &rng), size: size)
         show([])
         scramble = moves
-        cube = Cube.solved.applying(moves)
+        cube = Cube.solved(size).applying(moves)
         for move in moves { scene.turn(move, seconds: 0.08) }
     }
 
     private func show(_ scramble: [Move]) {
         stop()
         self.scramble = scramble
-        cube = Cube.solved.applying(scramble)
+        cube = Cube.solved(size).applying(scramble)
         scene.show(cube)
         solution = nil
         status = ""
@@ -131,7 +159,7 @@ final class Solver {
 
     func solve() {
         stop()
-        var settings = BeamPreset.thorough.settings
+        var settings = BeamSettings.recommended(size: size)
         settings.width = width
         let cube = cube
         isSolving = true

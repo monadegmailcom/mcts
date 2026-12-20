@@ -31,6 +31,7 @@ use crate::hyperparams::AlphaZeroHyperparams;
 use crate::inference::{BatchEvaluator, InferenceService};
 use crate::mcts::Fpu;
 use crate::game::{Game, GameRules, GameStatus, PlayerIndex};
+use crate::games::ncube::StickerCube;
 use crate::minimax::HeuristicEvaluator;
 use crate::nn::AlphaZeroNetConfig;
 
@@ -578,6 +579,39 @@ impl AlphaZeroGame<INPUT_SIZE, POLICY_SIZE, 1> for RubiksCube {
     }
 }
 
+impl StickerCube<NUM_STICKERS, INPUT_SIZE, POLICY_SIZE> for RubiksCube {
+    const SIZE: usize = 3;
+
+    fn solved() -> [u8; NUM_STICKERS] {
+        SOLVED_STICKERS
+    }
+
+    fn turn(stickers: &[u8; NUM_STICKERS], mv: u8) -> [u8; NUM_STICKERS] {
+        apply_move_stickers(stickers, mv)
+    }
+
+    fn move_name(mv: u8) -> String {
+        MOVE_NAMES[mv as usize].to_string()
+    }
+
+    fn parse_moves(text: &str) -> Result<Vec<u8>, String> {
+        parse_singmaster(text)
+    }
+
+    fn stickers(game: &RubiksGame) -> [u8; NUM_STICKERS] {
+        game.state().stickers
+    }
+
+    fn game(stickers: [u8; NUM_STICKERS], budget: usize) -> RubiksGame {
+        let remaining_steps = budget.min(u8::MAX as usize) as u8;
+        RubiksGame::new(PlayerIndex::P0, RubiksState { stickers, remaining_steps, last_move: NO_MOVE })
+    }
+
+    fn scramble(depth: usize, rng: &mut impl Rng) -> [u8; NUM_STICKERS] {
+        RubiksState::scrambled(depth as u8, 0, rng).stickers
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Round game
 // ---------------------------------------------------------------------------------------------
@@ -638,31 +672,38 @@ impl RubiksSettings {
 
     /// The self-play games of one iteration: [`Self::rounds`] with `hp`'s search settings, root
     /// noise and this discount. Games paused in `pool` continue first (see [`SelfPlayPool`]).
-    pub fn self_play<E>(
+    pub fn self_play<C, E, const S: usize, const I: usize, const P: usize>(
         &self,
-        service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>,
+        service: &InferenceService<E, I, P, 1>,
         hp: &AlphaZeroHyperparams,
         seed: u64,
-        pool: &mut SelfPlayPool<RubiksCube, INPUT_SIZE, POLICY_SIZE, 1>,
-    ) -> SelfPlayResult<INPUT_SIZE, POLICY_SIZE, 1>
+        pool: &mut SelfPlayPool<C, I, P, 1>,
+    ) -> SelfPlayResult<I, P, 1>
     where
-        E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
+        C: StickerCube<S, I, P>,
+        E: BatchEvaluator<I, P, 1> + 'static,
     {
         let rounds = self.rounds;
         let config = self.puzzle_search(hp.self_play_config(seed).with_discount(self.discount));
-        pool.play_chained(service, &config, &|played, rng| rounds.next_round(played, rng))
+        pool.play_chained(service, &config, &|played, rng| rounds.next_round::<C, S, I, P>(played, rng))
     }
 
     /// The evaluation: `hp.eval_games` cubes at every scramble depth from 1 to `max_rounds`, each
     /// to be solved within its round's move budget, at `hp.eval_simulations()` per move without
     /// noise. Unlike a round game, it measures every depth, also those beyond the first failure.
-    pub fn evaluate<E>(&self, service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>, hp: &AlphaZeroHyperparams, seed: u64) -> RoundStats
+    pub fn evaluate<C, E, const S: usize, const I: usize, const P: usize>(
+        &self,
+        service: &InferenceService<E, I, P, 1>,
+        hp: &AlphaZeroHyperparams,
+        seed: u64,
+    ) -> RoundStats
     where
-        E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
+        C: StickerCube<S, I, P>,
+        E: BatchEvaluator<I, P, 1> + 'static,
     {
         let (rounds, depths) = (self.rounds, self.rounds.max_rounds as usize);
         let config = self.eval_config(hp, seed);
-        let games = run_self_play_with_initializer(service, &config, |game, rng| rounds.round(game % depths + 1, rng));
+        let games = run_self_play_with_initializer(service, &config, |game, rng| rounds.round::<C, S, I, P>(game % depths + 1, rng));
         RoundStats::benchmark(&games.episodes, depths)
     }
 
@@ -687,17 +728,18 @@ impl RubiksSettings {
 
     /// [`Self::evaluate`] on given cubes, cube `i` at depth `i % max_rounds + 1` (as
     /// [`RoundStats::benchmark`] counts them), with `config`'s search (`total_games` is ignored).
-    pub fn evaluate_cubes<E>(
+    pub fn evaluate_cubes<C, E, const S: usize, const I: usize, const P: usize>(
         &self,
-        service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>,
+        service: &InferenceService<E, I, P, 1>,
         config: &SelfPlayConfig,
-        cubes: &[RubiksGame],
+        cubes: &[Game<C, 1>],
     ) -> RoundStats
     where
-        E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static,
+        C: StickerCube<S, I, P>,
+        E: BatchEvaluator<I, P, 1> + 'static,
     {
         let config = SelfPlayConfig { total_games: cubes.len(), ..*config };
-        let games = run_self_play_with_initializer(service, &config, |game, _| cubes[game]);
+        let games = run_self_play_with_initializer(service, &config, |game, _| cubes[game].clone());
         RoundStats::benchmark(&games.episodes, self.rounds.max_rounds as usize)
     }
 }
@@ -877,21 +919,31 @@ impl RoundGame {
 
     /// The cube of the round after `played` (the first round if `played` is empty), or `None` when
     /// the game is over: the last round failed or `max_rounds` were solved.
-    pub fn next_round(&self, played: &[Episode<1>], rng: &mut impl Rng) -> Option<RubiksGame> {
+    pub fn next_round<C, const S: usize, const I: usize, const P: usize>(
+        &self,
+        played: &[Episode<1>],
+        rng: &mut impl Rng,
+    ) -> Option<Game<C, 1>>
+    where
+        C: StickerCube<S, I, P>,
+    {
         let round = self.first() + played.len();
         if played.last().is_some_and(|r| !solved(r)) || round > self.max_rounds as usize {
             return None;
         }
-        Some(self.round(round, rng))
+        Some(self.round::<C, S, I, P>(round, rng))
     }
 
     /// A cube of round `round`: scrambled with `round` quarter turns, with the round's move budget.
-    pub fn round(&self, round: usize, rng: &mut impl Rng) -> RubiksGame {
+    pub fn round<C, const S: usize, const I: usize, const P: usize>(&self, round: usize, rng: &mut impl Rng) -> Game<C, 1>
+    where
+        C: StickerCube<S, I, P>,
+    {
         // Scrambles that cancel out (e.g. `U D U' D'`) are drawn again.
         loop {
-            let state = RubiksState::scrambled(round as u8, self.move_budget(round), rng);
-            if !state.is_solved() {
-                return RubiksGame::new(PlayerIndex::P0, state);
+            let stickers = C::scramble(round, rng);
+            if stickers != C::solved() {
+                return C::game(stickers, self.move_budget(round) as usize);
             }
         }
     }
@@ -918,7 +970,7 @@ fn solved(round: &Episode<1>) -> bool {
 /// A failed round labels its cubes `0`, "can't be solved", although they only lay beyond what the
 /// search could solve; solutions from a stronger search (e.g. [`crate::games::rubiks_beam`]) label
 /// the same kind of cube with a clearly positive value, and the two labels would fight.
-pub fn forget_failed_values(result: &mut SelfPlayResult<INPUT_SIZE, POLICY_SIZE, 1>) -> usize {
+pub fn forget_failed_values<const I: usize, const P: usize>(result: &mut SelfPlayResult<I, P, 1>) -> usize {
     let (mut start, mut changed) = (0, 0);
     for round in result.episodes.iter().flatten() {
         let end = start + round.moves;
@@ -950,13 +1002,13 @@ mod tests {
         let solved = |moves| Episode { payoffs: [1.0], moves };
         let failed = Episode { payoffs: [0.0], moves: 10 };
 
-        let first = game.next_round(&[], &mut rng).unwrap();
+        let first = game.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(&[], &mut rng).unwrap();
         assert!(!first.state().is_solved());
         assert_eq!(first.state().remaining_steps, 12);
         assert_eq!([2, 20, 45, 50].map(|n| game.move_budget(n)), [14, 50, 100, 100]);
-        assert!(game.next_round(&[solved(1), solved(4)], &mut rng).is_some(), "round 3 follows");
-        assert!(game.next_round(&[solved(1), failed], &mut rng).is_none(), "a failed round ends the game");
-        assert!(game.next_round(&[solved(1), solved(2), solved(3)], &mut rng).is_none(), "max_rounds reached");
+        assert!(game.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(&[solved(1), solved(4)], &mut rng).is_some(), "round 3 follows");
+        assert!(game.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(&[solved(1), failed], &mut rng).is_none(), "a failed round ends the game");
+        assert!(game.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(&[solved(1), solved(2), solved(3)], &mut rng).is_none(), "max_rounds reached");
 
         assert_eq!(game.score(&[]), 0.0);
         assert_eq!(game.score(&[failed]), 0.0);
@@ -971,9 +1023,9 @@ mod tests {
         let solved = |moves| Episode { payoffs: [1.0], moves };
         let failed = Episode { payoffs: [0.0], moves: 20 };
 
-        let first = game.next_round(&[], &mut rng).unwrap();
+        let first = game.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(&[], &mut rng).unwrap();
         assert_eq!(first.state().remaining_steps, game.move_budget(5), "the game starts with round 5");
-        assert!(game.next_round(&[solved(5), solved(6), solved(7)], &mut rng).is_none(), "max_rounds reached");
+        assert!(game.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(&[solved(5), solved(6), solved(7)], &mut rng).is_none(), "max_rounds reached");
         assert_eq!(game.score(&[failed]), 4.0, "rounds 1-4 count as solved");
         assert!((game.score(&[solved(5), failed]) - 5.2).abs() < 1e-12);
 
@@ -1021,7 +1073,7 @@ mod tests {
             1,
         );
         let mut result = crate::alphazero::run_chained_self_play(&service, &config, &|played: &[Episode<1>], rng: &mut SmallRng| {
-            rules.next_round(played, rng)
+            rules.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(played, rng)
         });
         let failed: usize = result.episodes.iter().flatten().filter(|r| !solved(r)).map(|r| r.moves).sum();
         assert!(failed > 0 && failed < result.positions.len(), "needs solved and failed rounds");

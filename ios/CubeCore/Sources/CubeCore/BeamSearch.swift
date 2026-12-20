@@ -1,9 +1,9 @@
 import Foundation
 
 /// The network's view of cubes: per cube a value (`γ^moves to solved`, about) and the
-/// log-probabilities of its 12 next moves.
+/// log-probabilities of its next moves (12 on the 3×3×3, 6 on the 2×2×2).
 public protocol CubeEvaluator {
-    /// Appends per cube its value to `values` and its 12 move log-probabilities to `logPriors`.
+    /// Appends per cube its value to `values` and its move logits (in [`Move`] order) to `logPriors`.
     func evaluate(_ cubes: ArraySlice<Cube>, values: inout [Float], logPriors: inout [Float]) throws
 }
 
@@ -19,15 +19,23 @@ public struct BeamSettings: Hashable, Sendable {
     /// Quarter turns the search may take.
     public var maxMoves = 100
 
-    public init(width: Int, mix: Float, mass: Float = 1, margin: Float = .infinity) {
+    public init(width: Int, mix: Float, mass: Float = 1, margin: Float = .infinity, maxMoves: Int = 100) {
         self.width = width
         self.mix = mix
         self.mass = mass
         self.margin = margin
+        self.maxMoves = maxMoves
+    }
+
+    /// The settings for a cube size's network: the lab's "thorough" preset for the 3×3×3, and for
+    /// the 2×2×2's (`cube2_pilot`) the shortest solutions `tune_beam` found for their cost: 99%
+    /// optimal, 4.6k evaluations per cube.
+    public static func recommended(size: Int) -> BeamSettings {
+        size == 2 ? BeamSettings(width: 155, mix: 0.053, mass: 0.998, margin: 4.77, maxMoves: 50) : BeamPreset.thorough.settings
     }
 }
 
-/// The lab's presets, tuned for the network `rubiks_best_t2` (solved out of 300 random cubes and
+/// The lab's 3×3×3 presets, tuned for the network `rubiks_best_t2` (solved out of 300 random cubes and
 /// network evaluations per cube, measured there).
 public struct BeamPreset: Hashable, Identifiable, Sendable {
     public let name: String
@@ -70,7 +78,7 @@ public func beamSolve(
 
 private struct Beam {
     /// A kept cube: the move that led to it (`noMove` at the start), the log-probability of its
-    /// path, and the log-probabilities of its next moves.
+    /// path, and the log-probabilities of its next moves (up to 16).
     struct Node {
         var cube: Cube
         var last: UInt8
@@ -86,7 +94,7 @@ private struct Beam {
         var logP: Float
     }
 
-    static let noMove: UInt8 = 12
+    static let noMove = UInt8.max
 
     let settings: BeamSettings
     var evaluations = 0
@@ -100,11 +108,11 @@ private struct Beam {
     }
 
     /// The moves from the start to node `index` of the last level, then `last`.
-    func path(to index: Int, then last: UInt8) -> [Move] {
-        var moves = [Move(last)]
+    func path(to index: Int, then last: UInt8, size: Int) -> [Move] {
+        var moves = [Move(last, size: size)]
         var index = index
         for level in levels.dropFirst().reversed() {
-            moves.append(Move(level[index].move))
+            moves.append(Move(level[index].move, size: size))
             index = Int(level[index].parent)
         }
         return moves.reversed()
@@ -118,9 +126,9 @@ private struct Beam {
     }
 
     /// The log-softmax of cube `i`'s move logits.
-    func priors(_ i: Int) -> SIMD16<Float> {
+    func priors(_ i: Int, moves: Int) -> SIMD16<Float> {
         var p = SIMD16<Float>(repeating: -.infinity)
-        let logits = logPriors[i * 12..<(i + 1) * 12]
+        let logits = logPriors[i * moves..<(i + 1) * moves]
         let max = logits.max()!
         let logSum = log(logits.reduce(0) { $0 + exp($1 - max) }) + max
         for (k, l) in logits.enumerated() { p[k] = l - logSum }
@@ -129,8 +137,11 @@ private struct Beam {
 
     mutating func run(_ start: Cube, evaluator: some CubeEvaluator, isCancelled: () -> Bool) throws -> [Move]? {
         if start.isSolved { return [] }
+        let (size, moveCount) = (start.size, start.geometry.moveCount)
+        precondition(moveCount <= 16, "more moves than the beam keeps priors for")
+        let turns = start.geometry.moves
         try evaluate([start], evaluator: evaluator)
-        var frontier = [Node(cube: start, last: Beam.noMove, logP: 0, priors: priors(0))]
+        var frontier = [Node(cube: start, last: Beam.noMove, logP: 0, priors: priors(0, moves: moveCount))]
         levels = [[(-1, Beam.noMove)]]
         var seen: Set<Cube> = [start]
         var children: [Child] = []
@@ -140,7 +151,7 @@ private struct Beam {
             if isCancelled() { throw CancellationError() }
             children.removeAll(keepingCapacity: true)
             for (parent, node) in frontier.enumerated() {
-                moves = (0..<12).filter { node.last == Beam.noMove || $0 != node.last ^ 1 }
+                moves = (0..<UInt8(moveCount)).filter { node.last == Beam.noMove || $0 != node.last ^ 1 }
                 if settings.mass < 1 {
                     moves.sort { node.priors[Int($0)] > node.priors[Int($1)] }
                     let p = moves.map { exp(node.priors[Int($0)]) }
@@ -151,8 +162,8 @@ private struct Beam {
                     }
                 }
                 for move in moves {
-                    let cube = node.cube.applying(Move(move))
-                    if cube.isSolved { return path(to: parent, then: move) }
+                    let cube = node.cube.applying(turns[Int(move)])
+                    if cube.isSolved { return path(to: parent, then: move, size: size) }
                     if seen.insert(cube).inserted {
                         children.append(Child(cube: cube, move: move, parent: Int32(parent), logP: node.logP + node.priors[Int(move)]))
                     }
@@ -166,7 +177,7 @@ private struct Beam {
             if settings.margin.isFinite, let best = kept.first {
                 kept = kept.prefix { scores[$0] >= scores[best] - settings.margin }
             }
-            frontier = kept.map { Node(cube: children[$0].cube, last: children[$0].move, logP: children[$0].logP, priors: priors($0)) }
+            frontier = kept.map { Node(cube: children[$0].cube, last: children[$0].move, logP: children[$0].logP, priors: priors($0, moves: moveCount)) }
             levels.append(kept.map { (children[$0].parent, children[$0].move) })
         }
         return nil

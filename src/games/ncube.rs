@@ -1,0 +1,507 @@
+//! The n×n×n cube for any `n` from 2 to 15, and [`StickerCube`]: what the round game, the beam
+//! search and the cube trainer need of a cube, implemented by this one and by the 3×3×3
+//! [`RubiksCube`](super::rubiks_cube::RubiksCube).
+//!
+//! ### Stickers
+//! `6 n²` stickers, face by face in the order `U D L R F B`, each face row by row as the 3×3×3 lays
+//! them out (`face × n² + row × n + col`); colour `f` is face `f`'s colour, so the solved cube has
+//! sticker `i` coloured `i / n²`. The network sees them one-hot (`6 n² × 6` inputs).
+//!
+//! ### Moves
+//! A move turns one layer by a quarter turn, clockwise as seen from the face it is counted from
+//! (`2R` is the second layer from `R`, primed: counter-clockwise). One layer per axis never turns,
+//! so that no sequence of moves turns the whole cube and the solved cube is one sticker array:
+//! - odd `n`: the middle layer; the moves turn the `(n - 1) / 2` outer layers on each side, which
+//!   for `n = 3` are the 12 face turns of the 3×3×3, in the same order;
+//! - even `n`: the `D`, `L` and `B` faces; the moves turn the other `n - 1` layers of each axis,
+//!   counted from `U`, `R` and `F` (the 2×2×2 turns `U`, `R` and `F`).
+//!
+//! That is `6 (n - 1)` moves, numbered face by face (`U D L R F B`), outer layer first, each
+//! clockwise then counter-clockwise: move `m`'s inverse is `m ^ 1`.
+
+use std::fmt;
+use std::sync::OnceLock;
+
+use rand::prelude::{Rng, RngExt};
+
+use crate::alphazero::AlphaZeroGame;
+use crate::game::{Game, GameRules, GameStatus, PlayerIndex};
+use crate::hyperparams::AlphaZeroHyperparams;
+use crate::nn::AlphaZeroNetConfig;
+
+/// Face letters in sticker order.
+pub const FACE_LETTERS: [char; 6] = ['U', 'D', 'L', 'R', 'F', 'B'];
+
+/// Outward normals of the faces (`x` right, `y` up, `z` front).
+const FACE_NORMALS: [[i8; 3]; 6] = [[0, 1, 0], [0, -1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, 1], [0, 0, -1]];
+
+/// The largest cube supported.
+pub const MAX_SIZE: usize = 15;
+
+/// Where sticker `index` of the `n`-cube sits: the position of its cubie in doubled coordinates
+/// (each in `-(n-1)..=n-1` in steps of 2, so that they are integers for even `n` too) and the
+/// outward normal of its face.
+pub fn sticker_geometry(n: usize, index: usize) -> ([i8; 3], [i8; 3]) {
+    let (face, cell) = (index / (n * n), index % (n * n));
+    let (row, col, m) = ((cell / n) as i8, (cell % n) as i8, n as i8 - 1);
+    let (across, down) = (2 * col - m, m - 2 * row);
+    let pos = match face {
+        0 => [across, m, -down],
+        1 => [across, -m, down],
+        2 => [-m, down, across],
+        3 => [m, down, -across],
+        4 => [across, down, m],
+        5 => [-across, down, -m],
+        _ => panic!("sticker {index} out of range for n = {n}"),
+    };
+    (pos, FACE_NORMALS[face])
+}
+
+/// The index of the sticker at `pos` facing `normal` (the inverse of [`sticker_geometry`]).
+fn sticker_index(n: usize, pos: [i8; 3], normal: [i8; 3]) -> usize {
+    let face = FACE_NORMALS.iter().position(|&f| f == normal).expect("a face normal");
+    let m = n as i8 - 1;
+    let (across, down) = match face {
+        0 => (pos[0], -pos[2]),
+        1 => (pos[0], pos[2]),
+        2 => (pos[2], pos[1]),
+        3 => (-pos[2], pos[1]),
+        4 => (pos[0], pos[1]),
+        _ => (-pos[0], pos[1]),
+    };
+    let (row, col) = ((m - down) / 2, (across + m) / 2);
+    face * n * n + row as usize * n + col as usize
+}
+
+/// `v` turned a quarter turn clockwise as seen from outside along `axis` (a unit axis vector).
+fn rotate_cw(v: [i8; 3], axis: [i8; 3]) -> [i8; 3] {
+    let along = v[0] * axis[0] + v[1] * axis[1] + v[2] * axis[2];
+    [
+        along * axis[0] + (v[1] * axis[2] - v[2] * axis[1]),
+        along * axis[1] + (v[2] * axis[0] - v[0] * axis[2]),
+        along * axis[2] + (v[0] * axis[1] - v[1] * axis[0]),
+    ]
+}
+
+/// An `n`-cube's moves: each one's face, depth (0: the face's own layer) and gather permutation
+/// (`next[i] = current[perm[i]]`).
+pub struct CubeTables {
+    pub n: usize,
+    pub layers: Vec<(usize, usize)>,
+    perms: Vec<Vec<u16>>,
+}
+
+impl CubeTables {
+    fn new(n: usize) -> Self {
+        let layers: Vec<(usize, usize)> = (0..6)
+            .flat_map(|face| {
+                let depths = if n % 2 == 1 {
+                    (n - 1) / 2
+                } else if matches!(face, 0 | 3 | 4) {
+                    n - 1
+                } else {
+                    0
+                };
+                (0..depths).map(move |depth| (face, depth))
+            })
+            .collect();
+        let stickers = 6 * n * n;
+        let mut perms = Vec::with_capacity(2 * layers.len());
+        for &(face, depth) in &layers {
+            let axis = FACE_NORMALS[face];
+            let level = n as i8 - 1 - 2 * depth as i8;
+            let mut cw = vec![0u16; stickers];
+            let mut ccw = vec![0u16; stickers];
+            for (from, back) in ccw.iter_mut().enumerate() {
+                let (pos, normal) = sticker_geometry(n, from);
+                let in_layer = pos[0] * axis[0] + pos[1] * axis[1] + pos[2] * axis[2] == level;
+                let to = if in_layer { sticker_index(n, rotate_cw(pos, axis), rotate_cw(normal, axis)) } else { from };
+                cw[to] = from as u16;
+                *back = to as u16;
+            }
+            perms.push(cw);
+            perms.push(ccw);
+        }
+        Self { n, layers, perms }
+    }
+
+    /// The tables of the `n`-cube, built on first use.
+    pub fn get(n: usize) -> &'static Self {
+        static TABLES: [OnceLock<CubeTables>; MAX_SIZE + 1] = [const { OnceLock::new() }; MAX_SIZE + 1];
+        assert!((2..=MAX_SIZE).contains(&n), "cube size {n} not in 2..={MAX_SIZE}");
+        TABLES[n].get_or_init(|| Self::new(n))
+    }
+
+    pub fn moves(&self) -> usize {
+        self.perms.len()
+    }
+
+    /// `stickers` after move `mv`.
+    pub fn turn<const S: usize>(&self, stickers: &[u8; S], mv: u8) -> [u8; S] {
+        let perm = &self.perms[mv as usize];
+        std::array::from_fn(|i| stickers[perm[i] as usize])
+    }
+
+    /// Move `mv` in notation: the layer's depth from its face (when not the face itself), the
+    /// face, and `'` for counter-clockwise (`U`, `2R'`).
+    pub fn move_name(&self, mv: u8) -> String {
+        let (face, depth) = self.layers[mv as usize / 2];
+        let layer = if depth > 0 { (depth + 1).to_string() } else { String::new() };
+        format!("{layer}{}{}", FACE_LETTERS[face], if mv % 2 == 1 { "'" } else { "" })
+    }
+
+    /// Parses moves separated by spaces: an optional layer number, a face letter, then `2` for a
+    /// half turn (two quarter turns) and/or `'` for counter-clockwise (`R`, `2U'`, `F2`).
+    pub fn parse(&self, text: &str) -> Result<Vec<u8>, String> {
+        let mut moves = Vec::new();
+        for token in text.split_whitespace() {
+            let digits = token.chars().take_while(char::is_ascii_digit).count();
+            let depth = if digits == 0 {
+                0
+            } else {
+                token[..digits].parse::<usize>().map_err(|e| format!("{token}: {e}"))? - 1
+            };
+            let mut rest = token[digits..].chars();
+            let face = rest
+                .next()
+                .and_then(|c| FACE_LETTERS.iter().position(|&f| f == c.to_ascii_uppercase()))
+                .ok_or_else(|| format!("{token}: expected a face letter (U D L R F B)"))?;
+            let layer = self.layers.iter().position(|&l| l == (face, depth)).ok_or_else(|| {
+                format!(
+                    "{token}: layer {} of {} does not turn on the {n}x{n}x{n}",
+                    depth + 1,
+                    FACE_LETTERS[face],
+                    n = self.n
+                )
+            })?;
+            let suffix: String = rest.collect();
+            let (turns, prime) = match suffix.as_str() {
+                "" => (1, false),
+                "'" | "’" => (1, true),
+                "2" | "2'" | "2’" => (2, false),
+                _ => return Err(format!("{token}: unexpected suffix {suffix:?}")),
+            };
+            moves.extend(std::iter::repeat_n((2 * layer + usize::from(prime)) as u8, turns));
+        }
+        Ok(moves)
+    }
+}
+
+/// A cube that the round game ([`super::rubiks_cube::RoundGame`]), the beam search
+/// ([`super::rubiks_beam`]) and `train_rubiks` work with: `S` stickers coloured `0..6`, `P`
+/// quarter-turn moves (move `m`'s inverse is `m ^ 1`) and a one-hot input of `I = 6 S` floats.
+pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
+    AlphaZeroGame<I, P, 1, Move = u8> + Copy + Send + Sync + 'static
+{
+    /// Edge length: the cube is `SIZE`×`SIZE`×`SIZE`.
+    const SIZE: usize;
+
+    /// The solved cube's stickers.
+    fn solved() -> [u8; S];
+
+    /// `stickers` after move `mv`.
+    fn turn(stickers: &[u8; S], mv: u8) -> [u8; S];
+
+    /// Move `mv` in notation.
+    fn move_name(mv: u8) -> String;
+
+    /// Moves in notation, separated by spaces.
+    fn parse_moves(text: &str) -> Result<Vec<u8>, String>;
+
+    /// The cube of `game`.
+    fn stickers(game: &Game<Self, 1>) -> [u8; S];
+
+    /// A game on the cube `stickers` with `budget` moves left and every move allowed next.
+    fn game(stickers: [u8; S], budget: usize) -> Game<Self, 1>;
+
+    /// The network input of the cube `stickers`: one-hot colours, sticker by sticker.
+    fn encode_stickers(stickers: &[u8; S], out: &mut [f32; I]) {
+        out.fill(0.0);
+        for (i, &color) in stickers.iter().enumerate() {
+            out[i * 6 + color as usize] = 1.0;
+        }
+    }
+
+    /// The solved cube after `depth` random quarter turns, never undoing the last one nor turning
+    /// one layer three times in a row (both shorter another way).
+    fn scramble(depth: usize, rng: &mut impl Rng) -> [u8; S] {
+        let (mut stickers, mut last, mut before) = (Self::solved(), None, None);
+        for _ in 0..depth {
+            let mv = loop {
+                let mv = rng.random_range(0..P as u8);
+                if last != Some(mv ^ 1) && !(last == Some(mv) && before == Some(mv)) {
+                    break mv;
+                }
+            };
+            stickers = Self::turn(&stickers, mv);
+            (before, last) = (last, Some(mv));
+        }
+        stickers
+    }
+
+    /// `moves` in notation, separated by spaces.
+    fn format_moves(moves: &[u8]) -> String {
+        moves.iter().map(|&mv| Self::move_name(mv)).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Every 2×2×2 position's distance from the solved cube in quarter turns, by breadth-first search
+/// (3,674,160 positions, a few seconds).
+pub fn cube2_distances() -> std::collections::HashMap<[u8; 24], u8> {
+    let mut depth = std::collections::HashMap::from([(Cube2::solved(), 0)]);
+    let mut queue = std::collections::VecDeque::from([Cube2::solved()]);
+    while let Some(cube) = queue.pop_front() {
+        let d = depth[&cube];
+        for mv in 0..6 {
+            let next = Cube2::turn(&cube, mv);
+            depth.entry(next).or_insert_with(|| {
+                queue.push_back(next);
+                d + 1
+            });
+        }
+    }
+    depth
+}
+
+/// No move played yet.
+pub const NO_MOVE: u8 = u8::MAX;
+
+/// A position of the `N`-cube: its stickers, the moves left, and the last move (not undone next).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NCubeState<const S: usize> {
+    pub stickers: [u8; S],
+    pub remaining_steps: u16,
+    pub last_move: u8,
+}
+
+/// The `N`×`N`×`N` cube with `S = 6 N²` stickers, `I = 6 S` inputs and `P = 6 (N - 1)` moves
+/// (Rust cannot compute these from `N` in a type, so the aliases below spell them out).
+#[derive(Clone, Copy, Debug)]
+pub struct NCube<const N: usize, const S: usize, const I: usize, const P: usize>;
+
+pub type Cube2 = NCube<2, 24, 144, 6>;
+pub type Cube4 = NCube<4, 96, 576, 18>;
+pub type Cube5 = NCube<5, 150, 900, 24>;
+
+impl<const N: usize, const S: usize, const I: usize, const P: usize> NCube<N, S, I, P> {
+    const SIZES_MATCH: () = assert!(S == 6 * N * N && I == 6 * S && P == 6 * (N - 1) && P < NO_MOVE as usize);
+
+    fn tables() -> &'static CubeTables {
+        let () = Self::SIZES_MATCH;
+        CubeTables::get(N)
+    }
+}
+
+/// Legal moves: all but the inverse of the last one, none once solved or out of moves.
+pub struct NCubeMoves {
+    next: u8,
+    end: u8,
+    skip: u8,
+}
+
+impl Iterator for NCubeMoves {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<u8> {
+        while self.next < self.end {
+            let mv = self.next;
+            self.next += 1;
+            if mv != self.skip {
+                return Some(mv);
+            }
+        }
+        None
+    }
+}
+
+impl<const N: usize, const S: usize, const I: usize, const P: usize> GameRules<1> for NCube<N, S, I, P> {
+    type Move = u8;
+    type State = NCubeState<S>;
+    type MoveIter<'a> = NCubeMoves;
+
+    fn valid_moves(state: &Self::State, _player: PlayerIndex<1>) -> NCubeMoves {
+        let over = state.remaining_steps == 0 || state.stickers == Self::solved();
+        let skip = if state.last_move == NO_MOVE { NO_MOVE } else { state.last_move ^ 1 };
+        NCubeMoves { next: 0, end: if over { 0 } else { P as u8 }, skip }
+    }
+
+    fn apply(state: &Self::State, _player: PlayerIndex<1>, mv: u8) -> Self::State {
+        assert!(state.remaining_steps > 0, "no moves left");
+        NCubeState {
+            stickers: Self::turn(&state.stickers, mv),
+            remaining_steps: state.remaining_steps - 1,
+            last_move: mv,
+        }
+    }
+
+    fn status(state: &Self::State, _current_player: PlayerIndex<1>) -> GameStatus<1> {
+        if state.stickers == Self::solved() {
+            GameStatus::Terminal([1.0])
+        } else if state.remaining_steps == 0 {
+            GameStatus::Terminal([0.0])
+        } else {
+            GameStatus::Ongoing
+        }
+    }
+}
+
+impl<const N: usize, const S: usize, const I: usize, const P: usize> AlphaZeroGame<I, P, 1> for NCube<N, S, I, P> {
+    const SENTINEL_MOVE: u8 = NO_MOVE;
+
+    fn move_to_policy_index(mv: u8) -> usize {
+        mv as usize
+    }
+
+    fn encode_state(game: &Game<Self, 1>, out: &mut [f32; I]) {
+        Self::encode_stickers(&game.state().stickers, out);
+    }
+
+    /// The 3×3×3's residual MLP, narrower for the 2×2×2 (3.7 million positions).
+    fn net_config() -> AlphaZeroNetConfig {
+        if N == 2 {
+            AlphaZeroNetConfig::ResMlp { hidden_dim: 512, num_res_blocks: 4, head_hidden: 128 }
+        } else {
+            AlphaZeroNetConfig::ResMlp { hidden_dim: 1024, num_res_blocks: 6, head_hidden: 256 }
+        }
+    }
+
+    /// The 3×3×3's settings (see [`super::rubiks_cube::RubiksCube`]).
+    fn hyperparams() -> AlphaZeroHyperparams {
+        super::rubiks_cube::RubiksCube::hyperparams()
+    }
+}
+
+impl<const N: usize, const S: usize, const I: usize, const P: usize> StickerCube<S, I, P> for NCube<N, S, I, P> {
+    const SIZE: usize = N;
+
+    fn solved() -> [u8; S] {
+        let () = Self::SIZES_MATCH;
+        std::array::from_fn(|i| (i / (N * N)) as u8)
+    }
+
+    fn turn(stickers: &[u8; S], mv: u8) -> [u8; S] {
+        Self::tables().turn(stickers, mv)
+    }
+
+    fn move_name(mv: u8) -> String {
+        Self::tables().move_name(mv)
+    }
+
+    fn parse_moves(text: &str) -> Result<Vec<u8>, String> {
+        Self::tables().parse(text)
+    }
+
+    fn stickers(game: &Game<Self, 1>) -> [u8; S] {
+        game.state().stickers
+    }
+
+    fn game(stickers: [u8; S], budget: usize) -> Game<Self, 1> {
+        let remaining_steps = budget.min(u16::MAX as usize) as u16;
+        Game::new(PlayerIndex::P0, NCubeState { stickers, remaining_steps, last_move: NO_MOVE })
+    }
+}
+
+impl<const S: usize> fmt::Display for NCubeState<S> {
+    /// The unfolded cube: `U` above `L F R B`, `D` below.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let n = (1..=MAX_SIZE).find(|n| 6 * n * n == S).expect("a cube's sticker count");
+        let row = |face: usize, r: usize| -> String {
+            (0..n).map(|c| ['W', 'Y', 'O', 'R', 'G', 'B'][self.stickers[face * n * n + r * n + c] as usize]).collect()
+        };
+        let pad = " ".repeat(n + 1);
+        for r in 0..n {
+            writeln!(f, "{pad}{}", row(0, r))?;
+        }
+        for r in 0..n {
+            writeln!(f, "{} {} {} {}", row(2, r), row(4, r), row(3, r), row(5, r))?;
+        }
+        for r in 0..n {
+            writeln!(f, "{pad}{}", row(1, r))?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::games::rubiks_cube::{MOVE_NAMES, NUM_STICKERS, apply_move_stickers};
+    use rand::prelude::{SeedableRng, SmallRng};
+
+    #[test]
+    fn three_by_three_matches_the_rubiks_cube() {
+        let tables = CubeTables::get(3);
+        assert_eq!(tables.moves(), 12);
+        let identity: [u8; NUM_STICKERS] = std::array::from_fn(|i| i as u8);
+        for mv in 0..12u8 {
+            assert_eq!(tables.turn(&identity, mv), apply_move_stickers(&identity, mv), "move {mv}");
+            assert_eq!(tables.move_name(mv), MOVE_NAMES[mv as usize]);
+        }
+    }
+
+    #[test]
+    fn geometry_round_trips() {
+        for n in 2..=MAX_SIZE {
+            for i in 0..6 * n * n {
+                let (pos, normal) = sticker_geometry(n, i);
+                assert_eq!(sticker_index(n, pos, normal), i, "n = {n}, sticker {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn moves_are_permutations_with_inverses_and_order_four() {
+        for n in 2..=7 {
+            let tables = CubeTables::get(n);
+            assert_eq!(tables.moves(), 6 * (n - 1), "n = {n}");
+            let identity: Vec<u16> = (0..(6 * n * n) as u16).collect();
+            for mv in 0..tables.moves() as u8 {
+                let perm = &tables.perms[mv as usize];
+                let mut sorted = perm.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, identity, "n = {n}: move {mv} is not a permutation");
+                let after = |moves: &[u8]| {
+                    moves.iter().fold(identity.clone(), |s, &m| {
+                        tables.perms[m as usize].iter().map(|&p| s[p as usize]).collect()
+                    })
+                };
+                assert_eq!(after(&[mv, mv ^ 1]), identity, "n = {n}: {} undone", tables.move_name(mv));
+                assert_eq!(after(&[mv; 4]), identity, "n = {n}: four {}", tables.move_name(mv));
+                assert_ne!(after(&[mv]), identity, "n = {n}: {} moves nothing", tables.move_name(mv));
+            }
+        }
+    }
+
+    #[test]
+    fn notation_round_trips() {
+        let tables = CubeTables::get(5);
+        let moves: Vec<u8> = (0..tables.moves() as u8).collect();
+        let text = moves.iter().map(|&m| tables.move_name(m)).collect::<Vec<_>>().join(" ");
+        assert!(text.starts_with("U U' 2U 2U' D D'"), "{text}");
+        assert_eq!(tables.parse(&text).unwrap(), moves);
+        assert_eq!(tables.parse("R2 2F’").unwrap(), vec![12, 12, 19]);
+        assert!(tables.parse("3U").is_err(), "the 5x5x5's middle layer is held still");
+        assert!(CubeTables::get(2).parse("D").is_err(), "the 2x2x2's D layer is held still");
+    }
+
+    #[test]
+    fn solved_cube_and_game_rules() {
+        let mut rng = SmallRng::seed_from_u64(1);
+        let stickers = Cube4::scramble(30, &mut rng);
+        assert_ne!(stickers, Cube4::solved());
+        let game = Cube4::game(stickers, 5);
+        assert_eq!(Cube4::valid_moves(game.state(), PlayerIndex::P0).count(), 18);
+        let solved = Cube4::game(Cube4::solved(), 5);
+        assert!(matches!(Cube4::status(solved.state(), PlayerIndex::P0), GameStatus::Terminal([1.0])));
+        assert_eq!(Cube4::valid_moves(solved.state(), PlayerIndex::P0).count(), 0);
+    }
+
+    /// The 2×2×2's size and longest optimal solution are known: 3,674,160 positions, 14 quarter turns.
+    #[test]
+    #[ignore = "a few seconds in release mode: cargo test --release -- --ignored"]
+    fn two_by_two_has_known_size_and_diameter() {
+        let depth = cube2_distances();
+        assert_eq!(depth.len(), 3_674_160);
+        assert_eq!(depth.values().max(), Some(&14));
+    }
+}

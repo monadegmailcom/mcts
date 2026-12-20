@@ -1589,7 +1589,7 @@ mod tests {
 
     #[test]
     fn continuous_chained_self_play_resumes_games_within_their_round() {
-        use crate::games::rubiks_cube::RoundGame;
+        use crate::games::rubiks_cube::{INPUT_SIZE, NUM_STICKERS, POLICY_SIZE, RoundGame, RubiksCube};
         let blind = FnBatchEvaluator(|_: &[[f32; 324]], policies: &mut [[f32; 12]], values: &mut [[f32; 1]]| {
             policies.fill([0.0; 12]);
             values.fill([0.0]);
@@ -1599,7 +1599,7 @@ mod tests {
         let mut pool = SelfPlayPool::default();
         for call in 0..3 {
             let cfg = SelfPlayConfig::new(8, 40, 11 + call).with_workers(2).with_games_in_flight(24).with_discount(0.9);
-            let res = pool.play_chained(&service, &cfg, &|played, rng| rounds.next_round(played, rng));
+            let res = pool.play_chained(&service, &cfg, &|played, rng| rounds.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(played, rng));
             assert_eq!(res.episodes.len(), 8);
             assert!(pool.games_in_progress() > 0, "the games beyond the count wait for the next call");
             for game in &res.episodes {
@@ -1613,7 +1613,7 @@ mod tests {
 
     #[test]
     fn chained_round_game_labels_each_round_with_discounted_moves_to_go() {
-        use crate::games::rubiks_cube::RoundGame;
+        use crate::games::rubiks_cube::{INPUT_SIZE, NUM_STICKERS, POLICY_SIZE, RoundGame, RubiksCube};
         // Uniform priors, no value knowledge: the search alone solves the shallow rounds.
         let blind = FnBatchEvaluator(|_: &[[f32; 324]], policies: &mut [[f32; 12]], values: &mut [[f32; 1]]| {
             policies.fill([0.0; 12]);
@@ -1622,7 +1622,7 @@ mod tests {
         let service = InferenceService::new(blind, 32, 1);
         let rounds = RoundGame { max_rounds: 4, moves_per_turn: 0, extra_moves: 3, max_moves: 3, ..RoundGame::default() };
         let cfg = SelfPlayConfig::new(1, 300, 5).with_workers(1).with_opening_moves(0).with_dirichlet(0.3, 0.0).with_discount(0.9);
-        let result = run_chained_self_play(&service, &cfg, &|played, rng| rounds.next_round(played, rng));
+        let result = run_chained_self_play(&service, &cfg, &|played, rng| rounds.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(played, rng));
 
         let game = &result.episodes[0];
         assert!(game.len() >= 2, "rounds 1 and 2 are solved by search alone: {game:?}");
@@ -1640,7 +1640,7 @@ mod tests {
 
     #[test]
     fn solving_in_one_search_plays_the_solution_or_gives_the_round_up() {
-        use crate::games::rubiks_cube::RoundGame;
+        use crate::games::rubiks_cube::{INPUT_SIZE, NUM_STICKERS, POLICY_SIZE, RoundGame, RubiksCube};
         let blind = FnBatchEvaluator(|_: &[[f32; 324]], policies: &mut [[f32; 12]], values: &mut [[f32; 1]]| {
             policies.fill([0.0; 12]);
             values.fill([0.0]);
@@ -1654,7 +1654,7 @@ mod tests {
             .with_discount(0.9)
             .with_stop_at_solution(true)
             .with_give_up_unsolved(true);
-        let result = run_chained_self_play(&service, &cfg, &|played, rng| rounds.next_round(played, rng));
+        let result = run_chained_self_play(&service, &cfg, &|played, rng| rounds.next_round::<RubiksCube, NUM_STICKERS, INPUT_SIZE, POLICY_SIZE>(played, rng));
 
         let game = &result.episodes[0];
         let (last, solved) = game.split_last().unwrap();

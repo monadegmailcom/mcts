@@ -1,11 +1,12 @@
-"""Converts a trained Rubik's cube network (`checkpoints/<name>.safetensors`, the ResMlp tower of
+"""Converts a trained cube network (`checkpoints/<name>.safetensors`, the ResMlp tower of
 `src/nn.rs`) into a Core ML model for the iOS solver.
 
     uv venv -p 3.13 .venv && uv pip install coremltools numpy
     .venv/bin/python ios/tools/convert_coreml.py checkpoints/rubiks_best_t2.safetensors \
-        ios/CubeSolver/CubeSolver/CubeNet.mlpackage [--fixtures ios/generated/fixtures.json]
+        ios/CubeSolver/CubeSolver/CubeNet3.mlpackage [--fixtures ios/generated/fixtures.json]
 
-Input `x`: one-hot stickers, `[batch, 324]`; outputs `logits` `[batch, 12]` and `value` `[batch, 1]`.
+Input `x`: one-hot stickers, `[batch, 36 n²]` (324 for the 3x3x3); outputs `logits` `[batch, moves]`
+(12 for the 3x3x3, 6 for the 2x2x2) and `value` `[batch, 1]`. The sizes come from the weights.
 The batch is one of a few fixed sizes (the solver pads to the next one), so the model can run on the
 Neural Engine; the solver loads one instance per size, as switching an instance's size costs ~25 ms. With `--fixtures`, the model's outputs are compared with the Rust network's.
 """
@@ -17,7 +18,7 @@ from coremltools.converters.mil import Builder as mb
 from coremltools.converters.mil.mil import get_new_symbol
 
 BATCHES = [16, 32, 64, 128, 256, 384, 512]
-INPUT, MOVES, COLORS = 324, 12, 6
+COLORS = 6
 
 
 def load_safetensors(path):
@@ -35,12 +36,12 @@ def load_safetensors(path):
     return tensors
 
 
-def build(w):
+def build(w, inputs):
     blocks = sorted({int(k.split(".")[0][4:]) for k in w if k.startswith("res_")})
     linear = lambda x, n: mb.linear(x=x, weight=w[n + ".weight"], bias=w[n + ".bias"])
     norm = lambda x, n: mb.layer_norm(x=x, axes=[-1], gamma=w[n + ".weight"], beta=w[n + ".bias"], epsilon=1e-5)
 
-    @mb.program(input_specs=[mb.TensorSpec(shape=(get_new_symbol(), INPUT))], opset_version=ct.target.iOS17)
+    @mb.program(input_specs=[mb.TensorSpec(shape=(get_new_symbol(), inputs))], opset_version=ct.target.iOS17)
     def program(x):
         h = mb.relu(x=norm(linear(x, "input_fc"), "input_norm"))
         for b in blocks:
@@ -54,8 +55,8 @@ def build(w):
     return program
 
 
-def one_hot(stickers):
-    x = np.zeros(INPUT, dtype=np.float32)
+def one_hot(stickers, inputs):
+    x = np.zeros(inputs, dtype=np.float32)
     x[np.arange(len(stickers)) * COLORS + np.asarray(stickers)] = 1.0
     return x
 
@@ -68,22 +69,25 @@ def main():
     p.add_argument("--precision", choices=["float16", "float32"], default="float16")
     a = p.parse_args()
 
+    weights = load_safetensors(a.weights)
+    inputs = weights["input_fc.weight"].shape[1]
     model = ct.convert(
-        build(load_safetensors(a.weights)),
+        build(weights, inputs),
         convert_to="mlprogram",
-        inputs=[ct.TensorType(name="x", shape=ct.EnumeratedShapes(shapes=[(b, INPUT) for b in BATCHES], default=(256, INPUT)))],
+        inputs=[ct.TensorType(name="x", shape=ct.EnumeratedShapes(shapes=[(b, inputs) for b in BATCHES], default=(256, inputs)))],
         compute_precision=ct.precision.FLOAT16 if a.precision == "float16" else ct.precision.FLOAT32,
         minimum_deployment_target=ct.target.iOS17,
     )
-    model.short_description = "Rubik's cube network: move logits and value (γ^moves to solved) per cube"
+    size = round((inputs / COLORS / 6) ** 0.5)
+    model.short_description = f"{size}x{size}x{size} cube network: move logits and value (γ^moves to solved) per cube"
     model.save(a.out)
     print("saved", a.out)
 
     if a.fixtures:
         cases = json.load(open(a.fixtures))["net"]
-        x = np.zeros((BATCHES[1], INPUT), dtype=np.float32)
+        x = np.zeros((BATCHES[1], inputs), dtype=np.float32)
         for i, c in enumerate(cases):
-            x[i] = one_hot(c["stickers"])
+            x[i] = one_hot(c["stickers"], inputs)
         for units in [ct.ComputeUnit.CPU_ONLY, ct.ComputeUnit.ALL]:
             m = ct.models.MLModel(a.out, compute_units=units)
             out = m.predict({"x": x})

@@ -2,9 +2,9 @@ import CubeCore
 @preconcurrency import SceneKit
 import SwiftUI
 
-/// The 3-D cube: 26 cubies with their stickers. A turn rotates the cubies of its layer about the
-/// face's axis; once done, they snap back and the stickers take their new colours, so the cubies
-/// themselves never move.
+/// The 3-D cube: its outer cubies with their stickers, scaled so every size looks as large. A turn
+/// rotates the cubies of its layer about the face's axis; once done, they snap back and the
+/// stickers take their new colours, so the cubies themselves never move.
 @MainActor
 final class CubeScene {
     /// U white, D yellow, L orange, R red, F green, B blue, as in the lab.
@@ -21,40 +21,21 @@ final class CubeScene {
     var onTurnShown: ((Move) -> Void)?
 
     private let cubeNode = SCNNode()
+    /// The cubies by their position in the doubled coordinates of `CubeGeometry.stickers`.
     private var cubies: [SIMD3<Int8>: SCNNode] = [:]
     private var stickers: [SCNNode] = []
+    private let body = CubeScene.material(.init(white: 0.08, alpha: 1))
     private let materials = CubeScene.colors.map(CubeScene.material)
-    private var shown = Cube.solved
+    private var shown: Cube
     private var queue: [(move: Move, seconds: TimeInterval)] = []
     private var turning = false
     /// A cube to show once the current turn is done.
     private var pending: Cube?
+    /// Counts rebuilds, so a turn still drawn on the cubies of before ends without effect.
+    private var generation = 0
 
-    init() {
-        let body = CubeScene.material(.init(white: 0.08, alpha: 1))
-        for x: Int8 in -1...1 {
-            for y: Int8 in -1...1 {
-                for z: Int8 in -1...1 where x != 0 || y != 0 || z != 0 {
-                    let box = SCNBox(width: 0.96, height: 0.96, length: 0.96, chamferRadius: 0.08)
-                    box.firstMaterial = body
-                    let node = SCNNode(geometry: box)
-                    node.position = SCNVector3(Float(x), Float(y), Float(z))
-                    cubeNode.addChildNode(node)
-                    cubies[[x, y, z]] = node
-                }
-            }
-        }
-        for (position, normal) in CubeGeometry.stickers {
-            let plane = SCNPlane(width: 0.82, height: 0.82)
-            plane.cornerRadius = 0.1
-            let node = SCNNode(geometry: plane)
-            let n = SIMD3<Float>(Float(normal.x), Float(normal.y), Float(normal.z))
-            node.simdPosition = n * 0.485
-            // A plane faces +z; turn it to face along the normal.
-            node.eulerAngles = SCNVector3(-n.y * .pi / 2, n.x * .pi / 2 + (n.z < 0 ? .pi : 0), 0)
-            cubies[position]!.addChildNode(node)
-            stickers.append(node)
-        }
+    init(size: Int) {
+        shown = .solved(size)
         scene.rootNode.addChildNode(cubeNode)
 
         camera.camera = SCNCamera()
@@ -67,6 +48,40 @@ final class CubeScene {
         ambient.light!.type = .ambient
         ambient.light!.intensity = 450
         scene.rootNode.addChildNode(ambient)
+        rebuild(size: size)
+    }
+
+    /// Builds the solved `size`-cube, dropping the turns not yet drawn.
+    func rebuild(size: Int) {
+        generation += 1
+        queue.removeAll()
+        pending = nil
+        turning = false
+        cubeNode.childNodes.forEach { $0.removeFromParentNode() }
+        cubies.removeAll()
+        stickers.removeAll()
+        let geometry = CubeGeometry.of(size)
+        for (position, normal) in geometry.stickers {
+            if cubies[position] == nil {
+                let box = SCNBox(width: 0.96, height: 0.96, length: 0.96, chamferRadius: 0.08)
+                box.firstMaterial = body
+                let node = SCNNode(geometry: box)
+                node.simdPosition = SIMD3(Float(position.x), Float(position.y), Float(position.z)) / 2
+                cubeNode.addChildNode(node)
+                cubies[position] = node
+            }
+            let plane = SCNPlane(width: 0.82, height: 0.82)
+            plane.cornerRadius = 0.1
+            let node = SCNNode(geometry: plane)
+            let n = SIMD3<Float>(Float(normal.x), Float(normal.y), Float(normal.z))
+            node.simdPosition = n * 0.485
+            // A plane faces +z; turn it to face along the normal.
+            node.eulerAngles = SCNVector3(-n.y * .pi / 2, n.x * .pi / 2 + (n.z < 0 ? .pi : 0), 0)
+            cubies[position]!.addChildNode(node)
+            stickers.append(node)
+        }
+        cubeNode.simdScale = SIMD3(repeating: 3 / Float(size))
+        shown = geometry.solved
         recolor()
     }
 
@@ -126,15 +141,17 @@ final class CubeScene {
         turning = true
         let pivot = SCNNode()
         cubeNode.addChildNode(pivot)
-        let layer = cubies.filter { (position, _) in (position &* move.axis).wrappedSum() == 1 }.map(\.value)
+        let layer = cubies.filter { (position, _) in (position &* move.axis).wrappedSum() == move.level }.map(\.value)
         layer.forEach { pivot.addChildNode($0) }
         // Clockwise as seen from outside is a negative turn about the outward normal.
         let axis = SCNVector3(Float(move.axis.x), Float(move.axis.y), Float(move.axis.z))
         let rotate = SCNAction.rotate(by: move.isPrime ? .pi / 2 : -.pi / 2, around: axis, duration: seconds)
         rotate.timingMode = .easeInEaseOut
+        let generation = generation
         pivot.runAction(rotate) {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    guard generation == self.generation else { return }
                     layer.forEach { self.cubeNode.addChildNode($0) }
                     pivot.removeFromParentNode()
                     self.shown = self.pending ?? self.shown.applying(move)

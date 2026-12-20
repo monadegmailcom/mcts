@@ -177,7 +177,7 @@ pub fn respond(
 fn solve<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1>>(state: RubiksState, evaluator: &E, search: BeamSearch, checkpoint: &str) -> CubeBeam {
     let start = Instant::now();
     let task = BeamTask { stickers: state.stickers, budget: state.remaining_steps as usize };
-    let (mut solutions, evaluations) = beam_solve(evaluator, 0, &[task], search);
+    let (mut solutions, evaluations) = beam_solve::<RubiksCube, _, _, _, _>(evaluator, 0, &[task], search);
     CubeBeam {
         engine: format!(
             "Beam {} × {}{}{} · {}",

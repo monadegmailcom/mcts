@@ -57,7 +57,7 @@ use mcts::alphazero::{AlphaZeroGame, NnEvaluator};
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
-use mcts::games::rubiks_cube::{INPUT_SIZE, NO_MOVE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksGame, RubiksSettings};
+use mcts::games::rubiks_cube::{INPUT_SIZE, NO_MOVE, NUM_STICKERS, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksGame, RubiksSettings};
 use mcts::hyperparams::AlphaZeroHyperparams;
 use mcts::inference::{BatchEvaluator, InferenceService};
 use mcts::matchup::{PollableSlot, run_parallel_games};
@@ -292,7 +292,7 @@ fn run() -> Result<(), String> {
     let mut rng = SmallRng::seed_from_u64(seed);
     let scrambled = |i: usize| if scramble > 0 { scramble as usize } else { i % depths + 1 };
     let cubes_list: Vec<RubiksGame> = (0..cubes * depths).map(|i| rounds.round(scrambled(i), &mut rng)).collect();
-    let tasks: Vec<BeamTask> = cubes_list
+    let tasks: Vec<BeamTask<NUM_STICKERS>> = cubes_list
         .iter()
         .map(|g| BeamTask { stickers: g.state().stickers, budget: g.state().remaining_steps as usize })
         .collect();
@@ -329,7 +329,7 @@ fn run() -> Result<(), String> {
                 let group = (beam_children / (11 * search.width * threads)).max(1);
                 let search = BeamSearch { max_batch: beam_batch, ..search };
                 let (found, evaluations) =
-                    beam_solve_many(service.evaluator(), &tasks, search, group, threads, None);
+                    beam_solve_many::<RubiksCube, _, _, _, _>(service.evaluator(), &tasks, search, group, threads, None);
                 let solutions: Vec<Option<usize>> = found.into_iter().map(|(_, s)| s.map(|moves| moves.len())).collect();
                 (solve_stats(&solutions, cubes, depths), evaluations)
             }

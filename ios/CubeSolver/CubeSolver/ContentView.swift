@@ -8,14 +8,18 @@ struct ContentView: View {
         ScrollViewReader { scroll in
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    Picker("Cube", selection: Binding(get: { solver.size }, set: solver.select(size:))) {
+                        ForEach(Solver.sizes, id: \.self) { Text(Solver.name($0)) }
+                    }
+                    .pickerStyle(.segmented)
+                    .id("top")
                     CubeSceneView(cube: solver.scene)
                         .frame(height: 320)
                         .frame(maxWidth: .infinity)
-                        .id("cube")
                     moves
                     scramble
                     solve {
-                        withAnimation { scroll.scrollTo("cube", anchor: .top) }
+                        withAnimation { scroll.scrollTo("top", anchor: .top) }
                         solver.play()
                     }
                 }
@@ -24,13 +28,13 @@ struct ContentView: View {
         }
     }
 
-    /// The 12 quarter turns: clockwise above, counter-clockwise below.
+    /// The cube's quarter turns (12 on the 3×3×3, 6 on the 2×2×2): clockwise above,
+    /// counter-clockwise below.
     private var moves: some View {
         Grid(horizontalSpacing: 8, verticalSpacing: 8) {
-            ForEach([false, true], id: \.self) { prime in
+            ForEach([0, 1], id: \.self) { prime in
                 GridRow {
-                    ForEach(0..<6) { face in
-                        let move = Move(face: face, prime: prime)
+                    ForEach(solver.moves.filter { Int($0.index % 2) == prime }, id: \.self) { move in
                         Button(move.name) { solver.turn(move) }
                             .font(.body.monospaced().bold())
                             .frame(maxWidth: .infinity)

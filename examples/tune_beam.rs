@@ -3,6 +3,11 @@
 //! evaluations. The result is a Pareto front, not one winner: the settings no other setting beats
 //! in both cubes solved and evaluations per cube, from cheap to thorough.
 //!
+//! With `objective=moves` the first goal is short solutions instead of many: the mean solution
+//! length, an unsolved cube counting as `budget` moves. For a network that solves every cube (the
+//! 2x2x2's), the front then trades solution length for evaluations. On the 2x2x2 the output also
+//! compares the solutions with optimal ones (see [`mcts::games::ncube::cube2_distances`]).
+//!
 //! Every trial solves the same cubes, each with at most `evals` evaluations (the beam's
 //! `max_evaluations`, which bounds a trial's time). A trial that solves fewer than `min_solved`
 //! cubes counts as using the whole budget: else the cheapest useless beam would be a front end,
@@ -10,6 +15,7 @@
 //! (the next seed), to show whether it was only good on these.
 //!
 //! Options (`key=value`):
+//! - `cube=3` (`2` to `5`, see [`mcts::games::ncube`]), `objective=solved|moves`
 //! - `model=` (required): the network, a file in the checkpoint folder
 //! - `evals=` (required): network evaluations per cube, e.g. `150000`
 //! - beam settings, each a value (fixed) or a range (tuned, see [`mcts::tuning::Param`]):
@@ -30,11 +36,11 @@ use std::io::Write;
 use rand::prelude::{SeedableRng, SmallRng};
 use serde_json::json;
 
-use mcts::alphazero::AlphaZeroGame;
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
+use mcts::games::ncube::{Cube2, Cube4, Cube5, StickerCube, cube2_distances};
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
-use mcts::games::rubiks_cube::{INPUT_SIZE, POLICY_SIZE, RubiksCube, RubiksState};
+use mcts::games::rubiks_cube::RubiksCube;
 use mcts::inference::InferenceService;
 use mcts::training::AlphaZeroTrainer;
 use mcts::tuning::{Param, Sampling, Trial, Tuner};
@@ -70,15 +76,30 @@ struct Outcome {
     solved: usize,
     evals_per_cube: f64,
     mean_moves: f64,
+    /// Mean moves over all cubes, an unsolved one counting as the move budget.
+    moves_or_budget: f64,
+    /// Of the solved cubes, how many in the fewest moves possible (when known).
+    optimal: Option<usize>,
     secs: f64,
 }
 
 impl Outcome {
-    /// What the tuner maximises: cubes solved, and minus the evaluations per cube, counted as the
-    /// whole budget if fewer than `min_solved` cubes were solved.
-    fn objectives(&self, evals: u64, min_solved: usize) -> Vec<f64> {
+    /// What the tuner maximises: cubes solved (`objective=moves`: minus the mean moves, an unsolved
+    /// cube counting as the budget), and minus the evaluations per cube, counted as the whole
+    /// budget if fewer than `min_solved` cubes were solved.
+    fn objectives(&self, by_moves: bool, evals: u64, min_solved: usize) -> Vec<f64> {
         let cost = if self.solved < min_solved { evals as f64 } else { self.evals_per_cube };
-        vec![self.solved as f64, -cost]
+        vec![if by_moves { -self.moves_or_budget } else { self.solved as f64 }, -cost]
+    }
+
+    fn describe(&self, cubes: usize) -> String {
+        let optimal = self.optimal.map_or(String::new(), |n| format!(" ({:.0}% optimal)", 100.0 * n as f64 / self.solved.max(1) as f64));
+        format!(
+            "solved {}/{cubes} · {:.1}k evals/cube · {:.2} moves{optimal}",
+            self.solved,
+            self.evals_per_cube / 1e3,
+            self.mean_moves
+        )
     }
 }
 
@@ -91,6 +112,21 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args = Args(std::env::args().skip(1).collect());
+    match args.get("cube", 3)? {
+        2 => tune::<Cube2, 24, 144, 6>(args),
+        3 => tune::<RubiksCube, 54, 324, 12>(args),
+        4 => tune::<Cube4, 96, 576, 18>(args),
+        5 => tune::<Cube5, 150, 900, 24>(args),
+        n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
+    }
+}
+
+fn tune<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(args: Args) -> Result<(), String> {
+    let by_moves = match args.get("objective", "solved".to_string())?.as_str() {
+        "solved" => false,
+        "moves" => true,
+        other => return Err(format!("objective='{other}' is not solved or moves")),
+    };
     let model = checkpoints::sanitize_name(&args.get("model", String::new())?).ok_or("model=<checkpoint> is required")?;
     let evals: u64 = args.get("evals", 0)?;
     if evals == 0 {
@@ -129,14 +165,17 @@ fn run() -> Result<(), String> {
         .ok_or("backend not available (tch needs --features tch)")?;
     let device = if args.get("device", "gpu".to_string())? == "cpu" { NnDevice::cpu(backend) } else { NnDevice::best(backend) };
     let err = |e: candle_core::Error| e.to_string();
-    let mut trainer = AlphaZeroTrainer::<INPUT_SIZE, POLICY_SIZE, 1>::new(RubiksCube::net_config(), 1e-3, 1e-4, device).map_err(err)?;
+    let mut trainer = AlphaZeroTrainer::<I, P, 1>::new(C::net_config(), 1e-3, 1e-4, device).map_err(err)?;
     trainer.load_checkpoint(checkpoints::path(&model)).map_err(err)?;
     let service = trainer.build_inference_service(512, &device.replicas(1)).map_err(err)?;
 
-    let tasks = |seed: u64| -> Vec<BeamTask> {
+    let tasks = |seed: u64| -> Vec<BeamTask<S>> {
         let mut rng = SmallRng::seed_from_u64(seed);
-        (0..cubes).map(|_| BeamTask { stickers: RubiksState::scrambled(scramble, budget as u8, &mut rng).stickers, budget }).collect()
+        (0..cubes).map(|_| BeamTask { stickers: C::scramble(scramble as usize, &mut rng), budget }).collect()
     };
+    // The 2x2x2's optimal solution lengths, by sticker array.
+    let optimal: Option<std::collections::HashMap<Vec<u8>, u8>> =
+        (C::SIZE == 2).then(|| cube2_distances().into_iter().map(|(stickers, d)| (stickers.to_vec(), d)).collect());
     let (cubes_tuned, cubes_new) = (tasks(seed), tasks(seed + 1));
     // The beam of a trial's values (in `params` order).
     let search = |values: &[f64]| -> BeamSearch {
@@ -153,7 +192,7 @@ fn run() -> Result<(), String> {
             ..BeamSearch::new(width as usize, BeamRanking::Mix(mix as f32), beam_batch)
         }
     };
-    let attempt = |search: BeamSearch, tasks: &[BeamTask]| solve(&service, search, tasks, threads);
+    let attempt = |search: BeamSearch, tasks: &[BeamTask<S>]| solve::<C, S, I, P>(&service, search, tasks, threads, optimal.as_ref());
 
     println!(
         "{device} · 📦 {model} · {cubes} cubes of {scramble} quarter turns, {budget} moves, {evals} evaluations each · tuning {}",
@@ -163,7 +202,8 @@ fn run() -> Result<(), String> {
     // What the trials of this run have in common: an earlier run's trials continue only if it matches.
     let space = format!(
         "{model} · {cubes} cubes of {scramble} quarter turns, seed {seed}, {budget} moves, {evals} evaluations · {} · \
-         maximising solved and -evaluations (all of them below {min_solved} solved) · {sampling:?}",
+         maximising {} and -evaluations (all of them below {min_solved} solved) · {sampling:?}",
+        if by_moves { "-moves (unsolved: budget)" } else { "solved" },
         SETTINGS.iter().map(|&(name, default)| format!("{name}={}", args.raw(name).unwrap_or(default))).collect::<Vec<_>>().join(" ")
     );
     let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
@@ -183,17 +223,9 @@ fn run() -> Result<(), String> {
         let values = tuner.ask();
         let beam = search(&values);
         let outcome = attempt(beam, &cubes_tuned);
-        let objectives = outcome.objectives(evals, min_solved);
+        let objectives = outcome.objectives(by_moves, evals, min_solved);
         let tuned: serde_json::Map<String, serde_json::Value> = names.iter().zip(&values).map(|(n, v)| (n.to_string(), json!(v))).collect();
-        println!(
-            "trial {:>3}: {} → solved {}/{cubes} · {:.0}k evals/cube · {:.1} moves · {:.0} s",
-            tuner.trials().len() + 1,
-            describe(&beam),
-            outcome.solved,
-            outcome.evals_per_cube / 1e3,
-            outcome.mean_moves,
-            outcome.secs
-        );
+        println!("trial {:>3}: {} → {} · {:.0} s", tuner.trials().len() + 1, describe(&beam), outcome.describe(cubes), outcome.secs);
         let line = json!({
             "space": space, "tuned": tuned, "beam": describe(&beam), "solved": outcome.solved,
             "evals_per_cube": outcome.evals_per_cube, "mean_moves": outcome.mean_moves, "secs": outcome.secs, "objectives": objectives,
@@ -202,17 +234,18 @@ fn run() -> Result<(), String> {
         tuner.tell(values, objectives)?;
     }
 
-    let front: Vec<&Trial> = tuner.front().into_iter().filter(|t| t.objectives[0] >= min_solved as f64).collect();
-    println!("\nPareto front: {} settings, most solved first{}", front.len(), if validate { format!(", and on {cubes} new cubes (seed {})", seed + 1) } else { String::new() });
+    let front: Vec<&Trial> = tuner.front().into_iter().filter(|t| -t.objectives[1] < evals as f64).collect();
+    let best = if by_moves { "shortest" } else { "most solved" };
+    println!(
+        "\nPareto front: {} settings, {best} first{}",
+        front.len(),
+        if validate { format!(", and on {cubes} new cubes (seed {})", seed + 1) } else { String::new() }
+    );
     for trial in front {
         let beam = search(&trial.values);
-        let check = if validate {
-            let new = attempt(beam, &cubes_new);
-            format!(" · new cubes: solved {}/{cubes} · {:.1}k evals/cube · {:.1} moves", new.solved, new.evals_per_cube / 1e3, new.mean_moves)
-        } else {
-            String::new()
-        };
-        println!("  {}: solved {}/{cubes} · {:.1}k evals/cube{check}", describe(&beam), trial.objectives[0], -trial.objectives[1] / 1e3);
+        let tuned = attempt(beam, &cubes_tuned);
+        let check = if validate { format!(" · new cubes: {}", attempt(beam, &cubes_new).describe(cubes)) } else { String::new() };
+        println!("  {}: {}{check}", describe(&beam), tuned.describe(cubes));
     }
     Ok(())
 }
@@ -226,22 +259,28 @@ fn describe(beam: &BeamSearch) -> String {
     format!("width {} · {mix} · mass {:.2} · margin {margin}", beam.width, beam.mass)
 }
 
-/// Solves `tasks` with `search` on `threads` threads.
-fn solve(
-    service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
+/// Solves `tasks` with `search` on `threads` threads; `optimal` holds the optimal solution length
+/// of every cube, when known.
+fn solve<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
+    service: &InferenceService<NetEvaluator<I, P, 1>, I, P, 1>,
     search: BeamSearch,
-    tasks: &[BeamTask],
+    tasks: &[BeamTask<S>],
     threads: usize,
+    optimal: Option<&std::collections::HashMap<Vec<u8>, u8>>,
 ) -> Outcome {
     let t = std::time::Instant::now();
     // About 2^18 new cubes per step over all threads, so memory stays bounded.
-    let group = ((1 << 18) / (11 * search.width * threads)).max(1);
-    let (found, evaluations) = beam_solve_many(service.evaluator(), tasks, search, group, threads, None);
-    let moves: Vec<usize> = found.iter().filter_map(|(_, s)| s.as_ref().map(Vec::len)).collect();
+    let group = ((1 << 18) / ((P - 1) * search.width * threads)).max(1);
+    let (found, evaluations) = beam_solve_many::<C, _, S, I, P>(service.evaluator(), tasks, search, group, threads, None);
+    let solved: Vec<(usize, usize)> = found.iter().filter_map(|(i, s)| s.as_ref().map(|s| (*i, s.len()))).collect();
+    let moves: usize = solved.iter().map(|&(_, n)| n).sum();
+    let unsolved = tasks.len() - solved.len();
     Outcome {
-        solved: moves.len(),
+        solved: solved.len(),
         evals_per_cube: evaluations as f64 / tasks.len().max(1) as f64,
-        mean_moves: moves.iter().sum::<usize>() as f64 / moves.len().max(1) as f64,
+        mean_moves: moves as f64 / solved.len().max(1) as f64,
+        moves_or_budget: (moves + unsolved * tasks.first().map_or(0, |t| t.budget)) as f64 / tasks.len().max(1) as f64,
+        optimal: optimal.map(|d| solved.iter().filter(|&&(i, n)| usize::from(d[tasks[i].stickers.as_slice()]) == n).count()),
         secs: t.elapsed().as_secs_f64(),
     }
 }

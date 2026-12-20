@@ -206,7 +206,7 @@ impl LabTraining<{ CUBE_INPUT_SIZE }, { CUBE_POLICY_SIZE }, 1> for RubiksCube {
             settings.rounds.max_rounds,
             hp.eval_simulations()
         ));
-        Evaluation { arena: Vec::new(), rounds: Some(settings.evaluate(service, hp, seed)) }
+        Evaluation { arena: Vec::new(), rounds: Some(settings.evaluate::<RubiksCube, _, _, _, _>(service, hp, seed)) }
     }
 }
 

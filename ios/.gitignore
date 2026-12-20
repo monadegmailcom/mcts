@@ -1,6 +1,6 @@
 # Made by tools/make_model.sh from a checkpoint (see README.md).
 /generated/
-/CubeSolver/CubeSolver/CubeNet.mlpackage/
+/CubeSolver/CubeSolver/CubeNet*.mlpackage/
 # Xcode and SwiftPM output.
 .build/
 .swiftpm/

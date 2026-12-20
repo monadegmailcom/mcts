@@ -1,4 +1,5 @@
-//! Trains an AlphaZero network to solve the 3x3x3 Rubik's cube by playing the round game
+//! Trains an AlphaZero network to solve a cube (the 3x3x3 Rubik's cube, or with `cube=n` the
+//! n×n×n cube of [`mcts::games::ncube`]) by playing the round game
 //! ([`RoundGame`]): round `n` is a cube scrambled with `n` quarter turns; solving it within
 //! `2n + 10` moves (at most 100) leads to round `n + 1`, failing ends the game.
 //!
@@ -32,6 +33,8 @@
 //! `cargo run --release --features metal,tch --example train_rubiks -- minutes=60`
 //!
 //! Options (`key=value`, defaults from [`RubiksCube::hyperparams`] and [`RubiksSettings`]):
+//! - cube (command line only): `cube=3` (`2` to `5`); a run of another size than 3 is saved as
+//!   `cube<n>_rounds` by default, and the 2x2x2's rounds stop at 14 (its longest optimal solution)
 //! - run: `minutes=60` (training time, evaluation excluded), `iterations=0` (`0` = no cap),
 //!   `eval_every=1` (`0` = never), `snapshot_every=0`, `buffer_every=0` (`0` = never), `stop=0`,
 //!   `save=rubiks_rounds`, `init=` (checkpoint to start a new run from, with the replay buffer saved
@@ -84,13 +87,14 @@ use mcts::alphazero::{AlphaZeroGame, SelfPlayPool, SelfPlayResult, TrainingPosit
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many, solution_positions};
-use mcts::games::rubiks_cube::{
-    INPUT_SIZE, POLICY_SIZE, RoundGame, RoundStats, RubiksCube, RubiksSettings,
-    forget_failed_values,
-};
+use mcts::games::ncube::{Cube2, Cube4, Cube5, StickerCube};
+use mcts::games::rubiks_cube::{RoundGame, RoundStats, RubiksCube, RubiksSettings, forget_failed_values};
 use mcts::hyperparams::AlphaZeroHyperparams;
 use mcts::inference::{BatchEvaluator, InferenceService};
 use mcts::training::{AlphaZeroTrainer, ReplayBuffer, TrainMetrics};
+
+/// The inference service of a cube's network.
+type Service<const I: usize, const P: usize> = InferenceService<NetEvaluator<I, P, 1>, I, P, 1>;
 
 /// `key=value` options: the control file's first, then the command line's (the first one wins).
 #[derive(Clone, Default)]
@@ -130,7 +134,8 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 11] = [
+const FIXED: [&str; 12] = [
+    "cube",
     "backend",
     "device",
     "infer_batch",
@@ -204,21 +209,21 @@ impl BeamSettings {
     /// Solves `tasks` by beam search of `width` and this ranking, until `deadline` if there is one.
     /// A thread searches enough cubes at once for full network batches: each cube evaluates
     /// `width` times the moves its ranking evaluates per step.
-    fn solve(
+    fn solve<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
         &self,
-        service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
-        tasks: &[BeamTask],
+        service: &Service<I, P>,
+        tasks: &[BeamTask<S>],
         width: usize,
         deadline: Option<Instant>,
     ) -> (Vec<(usize, Option<Solution>)>, u64) {
         let evaluated_moves = match self.ranking {
             BeamRanking::Policy => 1,
             BeamRanking::Top(k) => k,
-            BeamRanking::Value | BeamRanking::Mix(_) => 11,
+            BeamRanking::Value | BeamRanking::Mix(_) => P - 1,
         };
         let group = self.batch.div_ceil(evaluated_moves * width).max(1);
         let search = BeamSearch { mass: self.mass, margin: self.margin, ..BeamSearch::new(width, self.ranking, self.batch) };
-        beam_solve_many(service.evaluator(), tasks, search, group, self.threads, deadline)
+        beam_solve_many::<C, _, S, I, P>(service.evaluator(), tasks, search, group, self.threads, deadline)
     }
 
     /// The scramble depths searched, from the last evaluation when `min_depth` is automatic.
@@ -295,26 +300,26 @@ impl BeamRecord {
 
 /// The beam search phase: solves new cubes at `beam.depths` until `beam.secs` are up and adds the
 /// positions of the solutions to `buffer`.
-fn beam_phase(
+fn beam_phase<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
     s: &Settings,
-    service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
+    service: &Service<I, P>,
     last_eval: Option<&RoundStats>,
     seed: u64,
-    buffer: &mut ReplayBuffer<INPUT_SIZE, POLICY_SIZE, 1>,
+    buffer: &mut ReplayBuffer<I, P, 1>,
 ) -> BeamRecord {
     let t = Instant::now();
     let (beam, rounds) = (s.beam, s.game.rounds);
     let depths: Vec<usize> = beam.depths(&rounds, last_eval).collect();
     // Far more cubes than the time allows, depths taken in turn, so every prefix is balanced.
     let mut rng = SmallRng::seed_from_u64(seed);
-    let cubes: Vec<(usize, BeamTask)> = (0..4096)
+    let cubes: Vec<(usize, BeamTask<S>)> = (0..4096)
         .map(|i| depths[i % depths.len()])
-        .map(|d| (d, BeamTask { stickers: rounds.round(d, &mut rng).state().stickers, budget: rounds.move_budget(d) as usize }))
+        .map(|d| (d, round_task::<C, S, I, P>(&rounds, d, &mut rng)))
         .collect();
     let mut positions = Vec::new();
-    let only: Vec<BeamTask> = cubes.iter().map(|(_, task)| *task).collect();
+    let only: Vec<BeamTask<S>> = cubes.iter().map(|(_, task)| *task).collect();
     let deadline = t + std::time::Duration::from_secs_f64(beam.secs);
-    let (found, evaluations) = beam.solve(service, &only, beam.width, Some(deadline));
+    let (found, evaluations) = beam.solve::<C, S, I, P>(service, &only, beam.width, Some(deadline));
     let mut record = BeamRecord {
         width: beam.width,
         ranking: beam.ranking.to_string(),
@@ -332,7 +337,7 @@ fn beam_phase(
         if let Some(moves) = solution {
             record.solved[k] += 1;
             record.solve_moves[k] += moves.len();
-            positions.extend(solution_positions(task.stickers, &moves, s.game.discount));
+            positions.extend(solution_positions::<C, S, I, P>(task.stickers, &moves, s.game.discount));
         }
     }
     record.positions = positions.len();
@@ -342,6 +347,11 @@ fn beam_phase(
         buffer.extend(&positions);
     }
     record
+}
+
+/// A cube of round `depth` as a beam search task with the round's move budget.
+fn round_task<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(rounds: &RoundGame, depth: usize, rng: &mut SmallRng) -> BeamTask<S> {
+    BeamTask { stickers: C::stickers(&rounds.round::<C, S, I, P>(depth, rng)), budget: rounds.move_budget(depth) as usize }
 }
 
 /// How much the network can still learn from a source's new positions, measured on them before
@@ -358,14 +368,14 @@ struct Signal {
 }
 
 impl Signal {
-    fn measure(
-        service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
-        positions: &[TrainingPosition<INPUT_SIZE, POLICY_SIZE, 1>],
+    fn measure<const I: usize, const P: usize>(
+        service: &Service<I, P>,
+        positions: &[TrainingPosition<I, P, 1>],
         secs: f64,
     ) -> Self {
         const CHUNK: usize = 512;
         let (mut kl, mut value, mut valued) = (0.0, 0.0, 0usize);
-        let (mut states, mut logits, mut values) = (Vec::new(), vec![[0.0; POLICY_SIZE]; CHUNK], vec![[0.0; 1]; CHUNK]);
+        let (mut states, mut logits, mut values) = (Vec::new(), vec![[0.0; P]; CHUNK], vec![[0.0; 1]; CHUNK]);
         for chunk in positions.chunks(CHUNK) {
             states.clear();
             states.extend(chunk.iter().map(|p| p.state));
@@ -407,11 +417,11 @@ impl Signal {
 /// The benchmark: the same random cubes, solved by beam search at each width. The cubes are
 /// those of `bench_rubiks scramble=<scramble> seed=<seed> cubes=<cubes>`, so the counts compare
 /// with its results and with `tune_train`'s.
-struct Bench {
+struct Bench<const S: usize> {
     widths: Vec<usize>,
     ranking: BeamRanking,
     scramble: usize,
-    tasks: Vec<BeamTask>,
+    tasks: Vec<BeamTask<S>>,
 }
 
 /// One benchmark, as recorded in an iteration's `bench`.
@@ -426,8 +436,8 @@ struct BenchRecord {
     secs: f64,
 }
 
-impl Bench {
-    fn parse(args: &Args) -> Result<Self, String> {
+impl<const S: usize> Bench<S> {
+    fn parse<C: StickerCube<S, I, P>, const I: usize, const P: usize>(args: &Args) -> Result<Self, String> {
         let widths = args
             .get("bench_widths", "8,16".to_string())?
             .split(',')
@@ -439,26 +449,19 @@ impl Bench {
             .sanitized()
             .rounds;
         let mut rng = SmallRng::seed_from_u64(seed);
-        let tasks = (0..cubes)
-            .map(|_| rounds.round(scramble, &mut rng))
-            .map(|g| BeamTask { stickers: g.state().stickers, budget: g.state().remaining_steps as usize })
-            .collect();
+        let tasks = (0..cubes).map(|_| round_task::<C, S, I, P>(&rounds, scramble, &mut rng)).collect();
         Ok(Self { widths, ranking: args.get("bench_ranking", BeamRanking::Mix(0.4))?, scramble, tasks })
     }
 
-    fn run(
-        &self,
-        s: &Settings,
-        service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
-    ) -> BenchRecord {
+    fn run<C: StickerCube<S, I, P>, const I: usize, const P: usize>(&self, s: &Settings, service: &Service<I, P>) -> BenchRecord {
         let t = Instant::now();
         let solved = self
             .widths
             .iter()
             .map(|&width| {
                 let search = BeamSearch::new(width, self.ranking, s.beam.batch);
-                let group = s.beam.batch.div_ceil(11 * width).max(1);
-                let (found, _) = beam_solve_many(service.evaluator(), &self.tasks, search, group, s.beam.threads, None);
+                let group = s.beam.batch.div_ceil((P - 1) * width).max(1);
+                let (found, _) = beam_solve_many::<C, _, S, I, P>(service.evaluator(), &self.tasks, search, group, s.beam.threads, None);
                 found.iter().filter(|(_, solution)| solution.is_some()).count()
             })
             .collect();
@@ -480,18 +483,16 @@ impl BenchRecord {
     }
 }
 
-fn beam_evaluate(
+fn beam_evaluate<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
     s: &Settings,
-    service: &InferenceService<NetEvaluator<INPUT_SIZE, POLICY_SIZE, 1>, INPUT_SIZE, POLICY_SIZE, 1>,
+    service: &Service<I, P>,
     seed: u64,
 ) -> RoundStats {
     let (rounds, depths) = (s.game.rounds, s.game.rounds.max_rounds as usize);
     let mut rng = SmallRng::seed_from_u64(seed);
-    let tasks: Vec<BeamTask> = (0..s.hp.eval_games * depths)
-        .map(|i| i % depths + 1)
-        .map(|d| BeamTask { stickers: rounds.round(d, &mut rng).state().stickers, budget: rounds.move_budget(d) as usize })
-        .collect();
-    let (found, _) = s.beam.solve(service, &tasks, s.eval_beam, None);
+    let tasks: Vec<BeamTask<S>> =
+        (0..s.hp.eval_games * depths).map(|i| round_task::<C, S, I, P>(&rounds, i % depths + 1, &mut rng)).collect();
+    let (found, _) = s.beam.solve::<C, S, I, P>(service, &tasks, s.eval_beam, None);
     let (mut reached, mut solved, mut solve_moves) = (vec![0; depths], vec![0; depths], vec![0; depths]);
     for (i, solution) in found {
         reached[i % depths] += 1;
@@ -504,7 +505,8 @@ fn beam_evaluate(
 }
 
 impl Settings {
-    fn parse(args: &Args) -> Result<Self, String> {
+    /// The settings for the `size`-cube: the 2×2×2's rounds stop at 14, its longest optimal solution.
+    fn parse(args: &Args, size: usize) -> Result<Self, String> {
         let mut hp = RubiksCube::hyperparams();
         hp.games_per_iteration = args.get("games", hp.games_per_iteration)?;
         hp.simulations_per_move = args.get("sims", hp.simulations_per_move)?;
@@ -521,7 +523,10 @@ impl Settings {
         hp.buffer_capacity = args.get::<usize>("buffer", hp.buffer_capacity)?.max(1);
         hp.eval_games = args.get("eval_games", hp.eval_games)?;
         hp.eval_sims = args.get("eval_sims", hp.eval_sims)?;
-        let defaults = RubiksSettings::default();
+        let mut defaults = RubiksSettings::default();
+        if size == 2 {
+            defaults.rounds.max_rounds = 14;
+        }
         let game = RubiksSettings {
             discount: args.get("discount", defaults.discount)?,
             solve: args.get::<u8>("solve", defaults.solve as u8)? != 0,
@@ -681,7 +686,19 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Args(std::env::args().skip(1).collect());
-    let save = checkpoints::sanitize_name(&cli.get("save", "rubiks_rounds".to_string())?).ok_or("invalid save name")?;
+    match cli.get("cube", 3)? {
+        2 => train::<Cube2, 24, 144, 6>(cli),
+        3 => train::<RubiksCube, 54, 324, 12>(cli),
+        4 => train::<Cube4, 96, 576, 18>(cli),
+        5 => train::<Cube5, 150, 900, 24>(cli),
+        n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
+    }
+}
+
+fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(cli: Args) -> Result<(), String> {
+    let size = C::SIZE;
+    let default_save = if size == 3 { "rubiks_rounds".to_string() } else { format!("cube{size}_rounds") };
+    let save = checkpoints::sanitize_name(&cli.get("save", default_save)?).ok_or("invalid save name")?;
     let files = RunFiles { save: save.trim_end_matches(checkpoints::EXTENSION).to_string() };
     let init: String = cli.get("init", String::new())?;
     let infer_batch: usize = cli.get("infer_batch", 512)?;
@@ -692,8 +709,8 @@ fn run() -> Result<(), String> {
         .ok_or("backend not available (tch needs --features tch)")?;
     let device = if cli.get("device", "gpu".to_string())? == "cpu" { NnDevice::cpu(backend) } else { NnDevice::best(backend) };
 
-    let mut s = Settings::parse(&cli)?;
-    let bench = Bench::parse(&cli)?;
+    let mut s = Settings::parse(&cli, size)?;
+    let bench = Bench::parse::<C, I, P>(&cli)?;
     let mut control_text = String::new();
     let mut records = files.read_records()?;
     let resume = !records.is_empty() && files.weights().exists();
@@ -701,19 +718,19 @@ fn run() -> Result<(), String> {
         records.clear();
     }
 
-    let net = RubiksCube::net_config();
+    let net = C::net_config();
     let err = |e: candle_core::Error| e.to_string();
-    let mut trainer = AlphaZeroTrainer::<INPUT_SIZE, POLICY_SIZE, 1>::new(net, s.hp.learning_rate, s.hp.weight_decay, device).map_err(err)?;
+    let mut trainer = AlphaZeroTrainer::<I, P, 1>::new(net, s.hp.learning_rate, s.hp.weight_decay, device).map_err(err)?;
     let start_from = if resume { files.weights() } else if init.is_empty() { PathBuf::new() } else { checkpoints::path(&init) };
     if !start_from.as_os_str().is_empty() {
-        let file_net = checkpoints::net_config::<RubiksCube, INPUT_SIZE, POLICY_SIZE, 1>(&start_from)?;
+        let file_net = checkpoints::net_config::<C, I, P, 1>(&start_from)?;
         if file_net != net {
             return Err(format!("{} holds a different network: {file_net:?}", start_from.display()));
         }
         trainer.load_checkpoint(&start_from).map_err(err)?;
     }
     let service = trainer.build_inference_service(infer_batch, &device.replicas(infer_workers)).map_err(err)?;
-    let mut buffer = ReplayBuffer::<INPUT_SIZE, POLICY_SIZE, 1>::new(s.hp.buffer_capacity);
+    let mut buffer = ReplayBuffer::<I, P, 1>::new(s.hp.buffer_capacity);
     if resume {
         let last = records.last().expect("a resumed run has records");
         println!("📦 Resuming {} at iteration {} ({:.1} train-min)", files.save, last.iteration, last.train_secs / 60.0);
@@ -728,12 +745,12 @@ fn run() -> Result<(), String> {
     let mut rng = SmallRng::seed_from_u64(7 + records.len() as u64);
 
     println!("{device} × {} inference worker(s) · batch {infer_batch} · {net:?}", device.replicas(infer_workers).len());
-    let mut apply_control = |s: &mut Settings, text: String, trainer: &mut AlphaZeroTrainer<INPUT_SIZE, POLICY_SIZE, 1>, buffer: &mut ReplayBuffer<INPUT_SIZE, POLICY_SIZE, 1>| {
+    let mut apply_control = |s: &mut Settings, text: String, trainer: &mut AlphaZeroTrainer<I, P, 1>, buffer: &mut ReplayBuffer<I, P, 1>| {
         if text == control_text {
             return;
         }
         control_text = text;
-        match Args::parse_control(&control_text).and_then(|c| Ok((Settings::parse(&cli.overridden_by(&c))?, c))) {
+        match Args::parse_control(&control_text).and_then(|c| Ok((Settings::parse(&cli.overridden_by(&c), size)?, c))) {
             Ok((next, control)) => {
                 let fixed: Vec<&str> = control.keys().filter(|k| FIXED.contains(k)).collect();
                 if !fixed.is_empty() {
@@ -755,7 +772,11 @@ fn run() -> Result<(), String> {
     let evaluate = |s: &Settings, iter: usize| {
         let t = Instant::now();
         let seed = if s.eval_seed > 0 { s.eval_seed } else { 900_000 + iter as u64 };
-        let stats = if s.eval_beam > 0 { beam_evaluate(s, &service, seed) } else { s.game.evaluate(&service, &s.hp, seed) };
+        let stats = if s.eval_beam > 0 {
+            beam_evaluate::<C, S, I, P>(s, &service, seed)
+        } else {
+            s.game.evaluate::<C, _, S, I, P>(&service, &s.hp, seed)
+        };
         println!(
             "   eval: score {:.2} ± {:.2} · best round {} · {:.0} s\n{}",
             stats.score,
@@ -773,7 +794,7 @@ fn run() -> Result<(), String> {
 
     let wall_start = Instant::now();
     let wall_before = records.last().map_or(0.0, |r| r.wall_secs);
-    let mut pool = SelfPlayPool::default();
+    let mut pool = SelfPlayPool::<C, I, P, 1>::default();
     let started_at = records.len();
     loop {
         // The control file, re-read before every iteration; a broken one changes nothing.
@@ -803,7 +824,7 @@ fn run() -> Result<(), String> {
         let batch_mean = service.batch_size_stats().mean();
         let self_play_signal = (sp.total_games > 0).then(|| Signal::measure(&service, &sp.positions, self_play_secs));
         buffer.add_games(&sp);
-        let beam = (s.beam.secs > 0.0).then(|| beam_phase(&s, &service, last_eval.as_ref(), 500_000 + iter as u64 * 7919, &mut buffer));
+        let beam = (s.beam.secs > 0.0).then(|| beam_phase::<C, S, I, P>(&s, &service, last_eval.as_ref(), 500_000 + iter as u64 * 7919, &mut buffer));
         let beam_secs = beam.as_ref().map_or(0.0, |b| b.secs);
         let t_sgd = Instant::now();
         let added = sp.positions.len()
@@ -889,7 +910,7 @@ fn run() -> Result<(), String> {
             last_eval = Some(stats);
         }
         if s.bench_every > 0 && iter.is_multiple_of(s.bench_every) {
-            let record = bench.run(&s, &service);
+            let record = bench.run::<C, I, P>(&s, &service);
             println!("   {}", record.line());
             records.last_mut().expect("just pushed").bench = Some(record);
         }
@@ -907,7 +928,7 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-fn save_buffer(buffer: &ReplayBuffer<INPUT_SIZE, POLICY_SIZE, 1>, files: &RunFiles) -> Result<(), String> {
+fn save_buffer<const I: usize, const P: usize>(buffer: &ReplayBuffer<I, P, 1>, files: &RunFiles) -> Result<(), String> {
     let t = Instant::now();
     let path = checkpoints::buffer_path(&files.weights());
     buffer.save(&path).map_err(|e| format!("{}: {e}", path.display()))?;

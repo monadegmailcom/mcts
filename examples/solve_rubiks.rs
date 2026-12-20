@@ -20,7 +20,7 @@ use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::game::PlayerIndex;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many};
-use mcts::games::rubiks_cube::{INPUT_SIZE, MOVE_NAMES, POLICY_SIZE, RubiksCube, RubiksGame, RubiksSettings, RubiksState};
+use mcts::games::rubiks_cube::{INPUT_SIZE, MOVE_NAMES, NUM_STICKERS, POLICY_SIZE, RubiksCube, RubiksGame, RubiksSettings, RubiksState};
 use mcts::training::AlphaZeroTrainer;
 
 /// `key=value` command-line options.
@@ -81,9 +81,9 @@ fn run() -> Result<(), String> {
                 let (width, ranking) = rest.split_once(':').unwrap_or((rest, "value"));
                 let width: usize = width.parse().map_err(|_| format!("bad step {step}"))?;
                 let ranking: BeamRanking = ranking.parse()?;
-                let tasks: Vec<BeamTask> = starts.iter().map(|s| BeamTask { stickers: s.stickers, budget: budget as usize }).collect();
+                let tasks: Vec<BeamTask<NUM_STICKERS>> = starts.iter().map(|s| BeamTask { stickers: s.stickers, budget: budget as usize }).collect();
                 let group = ((1 << 18) / (11 * width * threads)).max(1);
-                let (found, evaluations) = beam_solve_many(service.evaluator(), &tasks, BeamSearch::new(width, ranking, beam_batch), group, threads, None);
+                let (found, evaluations) = beam_solve_many::<RubiksCube, _, _, _, _>(service.evaluator(), &tasks, BeamSearch::new(width, ranking, beam_batch), group, threads, None);
                 let mut solutions = vec![None; cubes];
                 for (i, solution) in found {
                     solutions[i] = solution.map(Moves::Played);
