@@ -23,6 +23,10 @@
 //!
 //! The search space is the unit cube: each parameter is mapped linearly (or by its logarithm)
 //! onto `0..=1`, so one bandwidth fits all; integers are rounded only in the values handed out.
+//!
+//! [`Spsa`] tunes online instead, while something runs: simultaneous perturbation stochastic
+//! approximation, for settings whose effect can be measured often but noisily (as the self-play
+//! settings of a training run, `examples/train_rubiks.rs`).
 
 use std::fmt;
 use std::str::FromStr;
@@ -375,6 +379,104 @@ fn normal_quantile(p: f64) -> f64 {
     }
 }
 
+/// Online tuning by simultaneous perturbation stochastic approximation (SPSA, as chess engines
+/// tune their search): around a centre in the unit cube, each round tries pairs of settings
+/// `centre ± sigma × Δ`, `Δ` a random sign per parameter, measures each setting's yield (higher is
+/// better, e.g. solved cubes per simulation), and estimates the gradient from them. A pair's
+/// yields count as their relative difference `(y+ - y-) / (y+ + y-)`, so the rate does not depend
+/// on the yield's scale.
+///
+/// Noisy yields would make the centre wander at random, so it moves only on evidence: by `rate`
+/// times the mean gradient of the last [`Spsa::WINDOW`] rounds, in each parameter whose mean is
+/// more than twice its standard error away from 0.
+pub struct Spsa {
+    pub params: Vec<Param>,
+    center: Vec<f64>,
+    pub sigma: f64,
+    pub rate: f64,
+    /// The gradient estimates of the last rounds, newest last.
+    gradients: std::collections::VecDeque<Vec<f64>>,
+    rng: StdRng,
+}
+
+/// A setting to try: the parameter values (in [`Spsa::params`] order), and the perturbation it
+/// came from, `centre + sign × sigma × direction`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpsaArm {
+    pub values: Vec<f64>,
+    direction: Vec<f64>,
+    sign: f64,
+}
+
+impl Spsa {
+    /// Starts at `start` (one value per parameter).
+    pub fn new(params: Vec<Param>, start: &[f64], sigma: f64, rate: f64, seed: u64) -> Self {
+        assert_eq!(params.len(), start.len(), "a start value per parameter");
+        let center = params.iter().zip(start).map(|(p, &v)| p.unit(v)).collect();
+        Self { params, center, sigma, rate, gradients: Default::default(), rng: StdRng::seed_from_u64(seed) }
+    }
+
+    /// Rounds whose gradient estimates the centre's moves average.
+    pub const WINDOW: usize = 10;
+
+    /// The centre's parameter values.
+    pub fn center(&self) -> Vec<f64> {
+        self.params.iter().zip(&self.center).map(|(p, &u)| p.value(u)).collect()
+    }
+
+    /// Moves parameter `i`'s centre to `value`.
+    pub fn set_center(&mut self, i: usize, value: f64) {
+        self.center[i] = self.params[i].unit(value);
+    }
+
+    /// `pairs` pairs of settings to try, each pair's two next to each other.
+    pub fn arms(&mut self, pairs: usize) -> Vec<SpsaArm> {
+        let mut arms = Vec::with_capacity(2 * pairs);
+        for _ in 0..pairs {
+            let direction: Vec<f64> = self.center.iter().map(|_| if self.rng.random_bool(0.5) { 1.0 } else { -1.0 }).collect();
+            for sign in [1.0, -1.0] {
+                let values = (self.params.iter().zip(&self.center).zip(&direction))
+                    .map(|((p, &u), &d)| p.value(u + sign * self.sigma * d))
+                    .collect();
+                arms.push(SpsaArm { values, direction: direction.clone(), sign });
+            }
+        }
+        arms
+    }
+
+    /// Learns from `arms` (from [`Self::arms`]) having yielded `yields`, and moves the centre where
+    /// the evidence suffices; returns the step in the unit cube.
+    pub fn tell(&mut self, arms: &[SpsaArm], yields: &[f64]) -> Vec<f64> {
+        assert_eq!(arms.len(), yields.len(), "a yield per arm");
+        let mut gradient = vec![0.0; self.center.len()];
+        let pairs = arms.len() / 2;
+        for ([first, _], &[a, b]) in arms.as_chunks::<2>().0.iter().zip(yields.as_chunks::<2>().0) {
+            let (plus, minus) = if first.sign > 0.0 { (a, b) } else { (b, a) };
+            let difference = if plus + minus > 0.0 { (plus - minus) / (plus + minus) } else { 0.0 };
+            for (g, d) in gradient.iter_mut().zip(&first.direction) {
+                *g += difference * d / pairs as f64;
+            }
+        }
+        if self.gradients.len() == Self::WINDOW {
+            self.gradients.pop_front();
+        }
+        self.gradients.push_back(gradient);
+        let n = self.gradients.len() as f64;
+        let step: Vec<f64> = (0..self.center.len())
+            .map(|i| {
+                let mean = self.gradients.iter().map(|g| g[i]).sum::<f64>() / n;
+                let variance = self.gradients.iter().map(|g| (g[i] - mean).powi(2)).sum::<f64>() / (n - 1.0).max(1.0);
+                let significant = n >= 3.0 && mean.abs() > 2.0 * (variance / n).sqrt();
+                if significant { self.rate * mean } else { 0.0 }
+            })
+            .collect();
+        for (u, s) in self.center.iter_mut().zip(&step) {
+            *u = (*u + s).clamp(0.0, 1.0);
+        }
+        step
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,5 +612,42 @@ mod tests {
             self
         }
     }
-}
 
+    /// SPSA climbs a noisy yield to its peak, from far away, in each parameter at once.
+    #[test]
+    fn spsa_finds_the_peak_of_a_noisy_yield() {
+        let params: Vec<Param> = ["sims=16..1024:log:int", "c=0.5..4:log", "eps=0..0.5"].iter().map(|p| p.parse().unwrap()).collect();
+        let peak = [0.7, 0.3, 0.5];
+        let mut spsa = Spsa::new(params, &[16.0, 4.0, 0.0], 0.1, 0.3, 1);
+        let mut noise = StdRng::seed_from_u64(2);
+        for _ in 0..400 {
+            let arms = spsa.arms(2);
+            let yields: Vec<f64> = arms
+                .iter()
+                .map(|arm| {
+                    let distance: f64 = arm.values.iter().zip(&spsa.params).zip(peak).map(|((&v, p), c)| (p.unit(v) - c).powi(2)).sum();
+                    (1.0 - distance).max(0.0) * (1.0 + 0.2 * (noise.random::<f64>() - 0.5))
+                })
+                .collect();
+            spsa.tell(&arms, &yields);
+        }
+        for ((p, v), c) in spsa.params.iter().zip(spsa.center()).zip(peak) {
+            assert!((p.unit(v) - c).abs() < 0.1, "{} at {v}, peak at {:.0}", p.name, p.value(c));
+        }
+    }
+
+    /// With equal settings (sigma 0) the centre moves only by noise: an A/A check.
+    #[test]
+    fn spsa_does_not_drift_on_equal_settings() {
+        let params: Vec<Param> = vec!["c=0.5..4:log".parse().unwrap()];
+        let mut spsa = Spsa::new(params, &[1.5], 0.0, 0.3, 3);
+        let mut noise = StdRng::seed_from_u64(4);
+        for _ in 0..400 {
+            let arms = spsa.arms(2);
+            assert!(arms.iter().all(|a| a.values == spsa.center()), "equal settings");
+            let yields: Vec<f64> = arms.iter().map(|_| 1.0 + 0.2 * (noise.random::<f64>() - 0.5)).collect();
+            spsa.tell(&arms, &yields);
+        }
+        assert!((spsa.center()[0] / 1.5).ln().abs() < 0.25, "drifted to {}", spsa.center()[0]);
+    }
+}

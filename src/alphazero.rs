@@ -40,7 +40,7 @@ use crate::training::Symmetry;
 use crate::inference::{BatchEvaluator, InferenceClient, InferenceService};
 use crate::matchup::{PollableSlot, run_parallel_games};
 use crate::mcts::{
-    Backup, Fpu, LeafEvaluator, MctsPayload, MctsSearch, Puct, QScale, assign_masked_softmax_priors,
+    Backup, Distance, Fpu, LeafEvaluator, MctsPayload, MctsSearch, Puct, QScale, assign_masked_softmax_priors,
 };
 use crate::player::Player;
 use crate::root_parallel::{
@@ -571,11 +571,12 @@ pub struct SelfPlayConfig {
     pub value_q_weight: f32,
     /// How `value_q_weight` varies over the positions of a game (default: constant).
     pub value_q_schedule: ValueQSchedule,
-    /// Per-move discount `γ` (default `1.0`: none). The search discounts backed-up values by `γ`
-    /// per move, and a position `k` moves before the end of its episode gets `γ^k × outcome` as
-    /// value target. For puzzles (solved `1`, failed `0`) the network then learns
-    /// `γ^(moves to solved)`, an estimate of the distance to the solution.
-    pub discount: f32,
+    /// How values change per move (default: no discount). The search backs up values this way,
+    /// and a position `k` moves before the end of its episode gets `distance.back(outcome, k)` as
+    /// value target. For puzzles (solved `1`, failed `0`) the network then learns the distance to
+    /// the solution: `γ^(moves to solved)` under a discount `γ` ([`Self::with_discount`]), or
+    /// `1 − (moves to solved) / H` with a linear horizon `H`.
+    pub distance: Distance,
     /// How the search backs up values (default [`Backup::Mean`]; [`Backup::Max`] for puzzles).
     pub backup: Backup,
     /// The scale on which PUCT weighs `Q` against exploration (default [`QScale::Payoff`]).
@@ -613,7 +614,7 @@ impl SelfPlayConfig {
             arena_capacity: 0,
             value_q_weight: 0.0,
             value_q_schedule: ValueQSchedule::Constant,
-            discount: 1.0,
+            distance: Distance::Discount(1.0),
             backup: Backup::Mean,
             q_scale: QScale::Payoff,
             q_min_max: false,
@@ -625,7 +626,12 @@ impl SelfPlayConfig {
     }
 
     pub const fn with_discount(mut self, discount: f32) -> Self {
-        self.discount = discount;
+        self.distance = Distance::Discount(discount);
+        self
+    }
+
+    pub const fn with_distance(mut self, distance: Distance) -> Self {
+        self.distance = distance;
         self
     }
 
@@ -863,7 +869,7 @@ where
     opening_moves: usize,
     value_q_weight: f32,
     value_q_schedule: ValueQSchedule,
-    discount: f32,
+    distance: Distance,
     /// See [`SelfPlayConfig::give_up_unsolved`].
     give_up_unsolved: bool,
     /// Starts the next episode of a chained game (`None`: every game is a single episode).
@@ -896,7 +902,7 @@ where
             config.resolved_arena_capacity(),
             slot_seed,
         )
-        .with_discount(config.discount)
+        .with_distance(config.distance)
         .with_backup(config.backup)
         .with_stop_at_solution(config.stop_at_solution);
         let evaluator = NnEvaluator::new(service, slot_seed ^ 0xBF58_476D_1CE4_E5B9)
@@ -910,7 +916,7 @@ where
             opening_moves: config.opening_moves,
             value_q_weight: if N <= 2 { config.value_q_weight.clamp(0.0, 1.0) } else { 0.0 },
             value_q_schedule: config.value_q_schedule,
-            discount: config.discount,
+            distance: config.distance,
             give_up_unsolved: config.stop_at_solution && config.give_up_unsolved && N == 1,
             next_episode,
             pause,
@@ -934,17 +940,18 @@ where
     }
 
     /// Labels the positions of the finished episode with its outcome `payoffs`: a position `k`
-    /// moves before the end gets `γ^k × payoffs`, blended with the search value by `value_q_weight`.
+    /// moves before the end gets `payoffs` taken back `k` moves ([`SelfPlayConfig::distance`]),
+    /// blended with the search value by `value_q_weight`.
     fn finish_episode(&mut self, payoffs: [f32; N]) {
         let record = &mut self.record;
         let len = record.pending_turns.len();
-        let (max_w, schedule, discount) = (self.value_q_weight, self.value_q_schedule, self.discount);
+        let (max_w, schedule, distance) = (self.value_q_weight, self.value_q_schedule, self.distance);
         record.positions.extend(record.pending_turns.drain(..).enumerate().map(|(index, turn)| {
-            let mut value = absolute_to_relative_values(turn.actor, &payoffs).map(|v| v * discount.powi((len - index) as i32));
+            let mut value = absolute_to_relative_values(turn.actor, &payoffs).map(|v| distance.back(v, (len - index) as u32));
             let w = schedule.weight(max_w, index, len);
             if w > 0.0 {
                 // `root_q` is the value of the positions one move later.
-                let q = discount * turn.root_q;
+                let q = distance.back(turn.root_q, 1);
                 for (k, v) in value.iter_mut().enumerate() {
                     *v = (1.0 - w) * *v + w * if k == 0 { q } else { -q };
                 }

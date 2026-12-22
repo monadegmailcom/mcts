@@ -201,6 +201,71 @@ pub enum Backup {
     Max,
 }
 
+/// How a value changes per move up the tree, and so how a puzzle's value encodes the moves to
+/// its goal (solved `1`, failed `0`).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Distance {
+    /// A value `k` moves earlier is `γ^k` times as large: a puzzle's value is `γ^(moves to goal)`
+    /// (`1.0`: no discount, as in two-player games). Near the goal a move changes the value much
+    /// more than far from it, where values shrink toward `0`.
+    Discount(f32),
+    /// A value `k` moves earlier is `k / H` smaller, down to `0`: a puzzle's value is
+    /// `1 − (moves to goal) / H`, every move worth the same. `H`, the horizon, is the distance
+    /// that counts as far as failing.
+    Linear { horizon: f32 },
+}
+
+impl Default for Distance {
+    fn default() -> Self {
+        Self::Discount(1.0)
+    }
+}
+
+impl Distance {
+    /// Values at or below this count as this small for [`Self::moves`] under a discount (131 moves at `γ = 0.9`).
+    const MIN_VALUE: f32 = 1e-6;
+
+    /// The value `moves` earlier of a value `value`.
+    #[inline]
+    pub fn back(self, value: f32, moves: u32) -> f32 {
+        match self {
+            Self::Discount(gamma) => value * gamma.powi(moves as i32),
+            Self::Linear { horizon } if value > 0.0 => (value - moves as f32 / horizon).max(0.0),
+            Self::Linear { .. } => value,
+        }
+    }
+
+    /// The value of a puzzle `moves` from its goal.
+    #[inline]
+    pub fn value(self, moves: u32) -> f32 {
+        self.back(1.0, moves)
+    }
+
+    /// The moves to the goal a puzzle's `value` stands for (the inverse of [`Self::value`]).
+    #[inline]
+    pub fn moves(self, value: f32) -> f32 {
+        match self {
+            Self::Discount(gamma) => value.max(Self::MIN_VALUE).ln() / gamma.ln(),
+            Self::Linear { horizon } => (1.0 - value.min(1.0)) * horizon,
+        }
+    }
+
+    /// Whether values say how far the goal is (any discount below `1`, or linear).
+    pub fn measures_moves(self) -> bool {
+        !matches!(self, Self::Discount(gamma) if gamma >= 1.0)
+    }
+}
+
+impl std::fmt::Display for Distance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Discount(gamma) => write!(f, "γ {gamma}"),
+            Self::Linear { horizon } => write!(f, "linear over {horizon} moves"),
+        }
+    }
+}
+
 /// The scale on which [`Puct`] compares `Q` with the exploration bonus.
 #[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,12 +273,12 @@ pub enum QScale {
     /// `Q` as backed up, a payoff in `[-1, 1]`.
     #[default]
     Payoff,
-    /// For puzzles whose values are `γ^(moves to solved)` ([`MctsSearch::with_discount`], `γ < 1`):
-    /// `log_γ`-scaled, `Q` becomes minus the estimated moves to solved. One move closer is then
-    /// worth `+1` at any distance, where on the payoff scale it shrinks with the distance (by
-    /// `0.03` at 13 moves with `γ = 0.9`) until the exploration bonus drowns it. `c_init` and a
-    /// relative [`Fpu`] are then measured in moves.
-    Moves { discount: f32 },
+    /// For puzzles whose values measure the moves to solved ([`MctsSearch::with_distance`]): `Q`
+    /// becomes minus the estimated moves to solved. One move closer is then worth `+1` at any
+    /// distance, where on the payoff scale of a discount it shrinks with the distance (by `0.03`
+    /// at 13 moves with `γ = 0.9`) until the exploration bonus drowns it. `c_init` and a relative
+    /// [`Fpu`] are then measured in moves.
+    Moves { distance: Distance },
 }
 
 /// The smallest and largest `Q` backed up into the nodes of a tree during the current search
@@ -242,14 +307,11 @@ impl Default for QBounds {
 }
 
 impl QScale {
-    /// Payoffs at or below this count as this small on the [`Self::Moves`] scale (131 moves at `γ = 0.9`).
-    const MIN_PAYOFF: f32 = 1e-6;
-
     #[inline]
     fn apply(self, q: f32) -> f32 {
         match self {
             Self::Payoff => q,
-            Self::Moves { discount } => q.max(Self::MIN_PAYOFF).ln() / -discount.ln(),
+            Self::Moves { distance } => -distance.moves(q),
         }
     }
 }
@@ -488,8 +550,8 @@ pub struct MctsSearch<R: GameRules<N>, const N: usize, S: SelectionPolicy> {
     path_buf: Vec<(NodeId, PlayerIndex<N>)>,
     /// Reusable buffer for bulk move generation during leaf expansion.
     move_buf: Vec<R::Move>,
-    /// Per-move discount `γ` of backed-up values (see [`Self::with_discount`]).
-    discount: f32,
+    /// How backed-up values change per move (see [`Self::with_distance`]).
+    distance: Distance,
     /// How values update the nodes of a path (see [`Self::with_backup`]).
     backup: Backup,
     /// Whether the search stops at a solution (see [`Self::with_stop_at_solution`]).
@@ -521,7 +583,7 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
             pending_leaf: None,
             path_buf: Vec::with_capacity(64),
             move_buf: Vec::with_capacity(32),
-            discount: 1.0,
+            distance: Distance::Discount(1.0),
             backup: Backup::Mean,
             stop_at_solution: false,
             solution: VecDeque::new(),
@@ -534,7 +596,14 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
     /// where solved is worth `1` and failure `0`, the value of a position then becomes
     /// `γ^(moves to solved)`.
     pub const fn with_discount(mut self, discount: f32) -> Self {
-        self.discount = discount;
+        self.distance = Distance::Discount(discount);
+        self
+    }
+
+    /// How backed-up values change per move (default: no discount): a payoff reached `k` moves
+    /// below a node counts as `distance.back(payoff, k)` there ([`Self::with_discount`] for `γ`).
+    pub const fn with_distance(mut self, distance: Distance) -> Self {
+        self.distance = distance;
         self
     }
 
@@ -643,20 +712,19 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
     }
 
     /// Backpropagates `payoffs` (`[f32; N]`, the value of the leaf) along the active root-to-leaf
-    /// path recorded by [`Self::select_to_leaf`], discounted by `γ` per move above the leaf.
+    /// path recorded by [`Self::select_to_leaf`], changed per move above the leaf as
+    /// [`Self::with_distance`] says.
     #[inline]
     pub fn backpropagate(&mut self, payoffs: [f32; N]) {
         let arena = self.tree.active_mut();
         arena.get_mut(NodeId::ROOT).payload.visits += 1;
         match self.backup {
             Backup::Mean => {
-                let mut factor = 1.0;
-                for &(node_id, acting_player) in self.path_buf.iter().rev() {
+                for (k, &(node_id, acting_player)) in self.path_buf.iter().rev().enumerate() {
                     let payload = &mut arena.get_mut(node_id).payload;
                     payload.visits += 1;
-                    payload.value_sum += factor * payoffs[acting_player.index()];
+                    payload.value_sum += self.distance.back(payoffs[acting_player.index()], k as u32);
                     self.q_bounds.include(payload.q_value());
-                    factor *= self.discount;
                 }
             }
             Backup::Max => {
@@ -665,7 +733,7 @@ impl<R: GameRules<N>, const N: usize, S: SelectionPolicy> MctsSearch<R, N, S> {
                         payoffs[acting_player.index()]
                     } else {
                         let best = arena.children(node_id).iter().filter(|c| c.payload.visits > 0).map(|c| c.payload.q_value());
-                        self.discount * best.fold(f32::NEG_INFINITY, f32::max)
+                        self.distance.back(best.fold(f32::NEG_INFINITY, f32::max), 1)
                     };
                     let payload = &mut arena.get_mut(node_id).payload;
                     payload.visits += 1;
@@ -1118,6 +1186,31 @@ mod tests {
         assert_eq!(tree.get(first_id).payload.value_sum, 0.5 * solve.payload.visits as f32);
     }
 
+    #[test]
+    fn linear_distance_takes_a_fixed_step_per_move() {
+        let linear = Distance::Linear { horizon: 20.0 };
+        assert_eq!(linear.value(0), 1.0);
+        assert!((linear.value(5) - 0.75).abs() < 1e-6);
+        assert_eq!(linear.value(25), 0.0, "beyond the horizon counts as failing");
+        assert_eq!(linear.back(0.0, 3), 0.0, "a failure stays a failure");
+        assert!((linear.moves(linear.value(7)) - 7.0).abs() < 1e-4);
+        let gamma = Distance::Discount(0.9);
+        assert!((gamma.value(13) - 0.9f32.powi(13)).abs() < 1e-7);
+        assert!((gamma.moves(gamma.value(13)) - 13.0).abs() < 1e-3);
+        assert!(!Distance::Discount(1.0).measures_moves() && linear.measures_moves());
+
+        use crate::games::rubiks_cube::{NO_MOVE, RubiksGame, inverse_move};
+        let mut search = MctsSearch::new(two_move_cube(), NO_MOVE, Uct::new(1.4), 4096, 3).with_distance(Distance::Linear { horizon: 4.0 });
+        let mut zero = FnEvaluator(|_: &RubiksGame, _: &mut [Node<u8, MctsPayload>]| [0.0]);
+        search.run_simulations(400, &mut zero);
+        let tree = search.tree().active();
+        let (first_id, _) = tree.children_with_ids(NodeId::ROOT).find(|(_, c)| c.mv == inverse_move(6)).unwrap();
+        let (_, solve) = tree.children_with_ids(first_id).find(|(_, c)| c.mv == inverse_move(0)).unwrap();
+        // The solved cube is worth 1 where it is reached and 1 − 1/4 one move earlier.
+        assert_eq!(solve.payload.value_sum, solve.payload.visits as f32);
+        assert_eq!(tree.get(first_id).payload.value_sum, 0.75 * solve.payload.visits as f32);
+    }
+
     /// The cube scrambled `U R` with a 2-move budget: the only solution is `R' U'`.
     fn two_move_cube() -> crate::games::rubiks_cube::RubiksGame {
         use crate::games::rubiks_cube::{NO_MOVE, RubiksGame, RubiksState, apply_move_stickers};
@@ -1194,7 +1287,7 @@ mod tests {
 
     #[test]
     fn moves_scale_measures_q_in_moves_to_solved() {
-        let scale = QScale::Moves { discount: 0.9 };
+        let scale = QScale::Moves { distance: Distance::Discount(0.9) };
         assert!((scale.apply(0.9f32.powi(13)) + 13.0).abs() < 1e-3);
         assert!((scale.apply(0.9f32.powi(12)) - scale.apply(0.9f32.powi(13)) - 1.0).abs() < 1e-3);
         assert_eq!(QScale::Payoff.apply(0.3), 0.3);
@@ -1207,7 +1300,7 @@ mod tests {
             root,
             [(0u8, payload(1, q(10), 0.5)), (1u8, payload(3, 3.0 * q(14), 0.25)), (2u8, payload(0, 0.0, 0.25))],
         );
-        assert!((Fpu::Absolute(0.0).unvisited_q(children, scale) - scale.apply(QScale::MIN_PAYOFF)).abs() < 1e-3);
+        assert!((Fpu::Absolute(0.0).unvisited_q(children, scale) - scale.apply(1e-6)).abs() < 1e-3);
         let relative = Fpu::Relative(2.0).unvisited_q(children, scale);
         assert!((relative - (-(10.0 + 3.0 * 14.0) / 4.0 - 2.0 * 0.75f32.sqrt())).abs() < 1e-3);
     }

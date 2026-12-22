@@ -16,7 +16,7 @@
 //!   that follows the network's skill (trained by `examples/train_rubiks.rs`).
 //!
 //! Solving the cube pays `1`; running out of moves pays `0` (not `-1`), so that with a discounted
-//! search ([`RubiksSettings::discount`]) the value of a cube is `γ^(moves to solved)` and an
+//! search ([`RubiksSettings::distance`]) the value of a cube is `γ^(moves to solved)` and an
 //! unsolved cube is simply worth nothing.
 
 use std::fmt;
@@ -29,7 +29,7 @@ use crate::alphazero::{
 };
 use crate::hyperparams::AlphaZeroHyperparams;
 use crate::inference::{BatchEvaluator, InferenceService};
-use crate::mcts::Fpu;
+use crate::mcts::{Distance, Fpu};
 use crate::game::{Game, GameRules, GameStatus, PlayerIndex};
 use crate::games::ncube::StickerCube;
 use crate::minimax::HeuristicEvaluator;
@@ -625,6 +625,13 @@ pub struct RubiksSettings {
     /// ([`crate::alphazero::SelfPlayConfig::discount`]): the network learns `γ^(moves to solved)`,
     /// so `0.9` values a cube solved in 5 moves at `0.59` and one solved in 20 moves at `0.12`.
     pub discount: f32,
+    /// `0` (the default): values are `γ^(moves to solved)` by [`Self::discount`]. Otherwise they
+    /// fall linearly over this many moves, `1 − (moves to solved) / horizon`, every move worth the
+    /// same at any distance ([`Distance::Linear`]); the discount is then not used.
+    pub horizon: f32,
+    /// PUCT maps `Q` to `[0, 1]` by the values seen in the tree ([`crate::mcts::Puct::with_min_max`]),
+    /// so that exploration meets value differences of the same size whatever the value scale.
+    pub min_max: bool,
     /// Solve each round in one search: the search runs until its tree reaches the solved cube,
     /// which it then plays out, or until it has run its simulations (`sims` / `eval_sims` are
     /// then per round, not per move), which fails the round. The MCTS plans the whole solution
@@ -638,17 +645,24 @@ pub struct RubiksSettings {
 
 impl Default for RubiksSettings {
     fn default() -> Self {
-        Self { discount: 0.9, solve: false, rounds: RoundGame::default() }
+        Self { discount: 0.9, horizon: 0.0, min_max: false, solve: false, rounds: RoundGame::default() }
     }
 }
 
 impl RubiksSettings {
+    /// How the values of search and network measure the moves to solved ([`Self::horizon`]).
+    pub fn distance(&self) -> Distance {
+        if self.horizon > 0.0 { Distance::Linear { horizon: self.horizon } } else { Distance::Discount(self.discount) }
+    }
+
     /// Clamps the settings to sane ranges.
     pub fn sanitized(self) -> Self {
         let r = self.rounds;
         let max_rounds = r.max_rounds.clamp(1, 40);
         Self {
             discount: self.discount.clamp(0.5, 1.0),
+            horizon: self.horizon.max(0.0),
+            min_max: self.min_max,
             solve: self.solve,
             rounds: RoundGame {
                 first_round: r.first_round.min(max_rounds),
@@ -671,7 +685,7 @@ impl RubiksSettings {
     }
 
     /// The self-play games of one iteration: [`Self::rounds`] with `hp`'s search settings, root
-    /// noise and this discount. Games paused in `pool` continue first (see [`SelfPlayPool`]).
+    /// noise and [`Self::distance`]. Games paused in `pool` continue first (see [`SelfPlayPool`]).
     pub fn self_play<C, E, const S: usize, const I: usize, const P: usize>(
         &self,
         service: &InferenceService<E, I, P, 1>,
@@ -684,7 +698,7 @@ impl RubiksSettings {
         E: BatchEvaluator<I, P, 1> + 'static,
     {
         let rounds = self.rounds;
-        let config = self.puzzle_search(hp.self_play_config(seed).with_discount(self.discount));
+        let config = self.puzzle_search(hp.self_play_config(seed).with_distance(self.distance()));
         pool.play_chained(service, &config, &|played, rng| rounds.next_round::<C, S, I, P>(played, rng))
     }
 
@@ -717,13 +731,13 @@ impl RubiksSettings {
                 .with_puct(hp.c_base, hp.c_init)
                 .with_fpu(hp.fpu)
                 .with_dirichlet(0.3, 0.0)
-                .with_discount(self.discount),
+                .with_distance(self.distance()),
         )
     }
 
-    /// `config` searching as [`Self::solve`] says.
+    /// `config` searching as [`Self::solve`] and [`Self::min_max`] say.
     fn puzzle_search(&self, config: SelfPlayConfig) -> SelfPlayConfig {
-        config.with_stop_at_solution(self.solve).with_give_up_unsolved(self.solve)
+        config.with_stop_at_solution(self.solve).with_give_up_unsolved(self.solve).with_q_min_max(self.min_max)
     }
 
     /// [`Self::evaluate`] on given cubes, cube `i` at depth `i % max_rounds + 1` (as

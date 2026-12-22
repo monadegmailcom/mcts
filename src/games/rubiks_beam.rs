@@ -22,6 +22,7 @@ use std::time::Instant;
 use super::ncube::StickerCube;
 use crate::alphazero::TrainingPosition;
 use crate::inference::BatchEvaluator;
+use crate::mcts::Distance;
 
 /// A cube to solve: its stickers and the most moves a solution may take.
 #[derive(Clone, Copy, Debug)]
@@ -131,8 +132,10 @@ impl fmt::Display for BeamRanking {
 ///   (over the moves allowed there) adds up to `mass`, at least one: few moves where the network
 ///   is sure, many where it is not.
 /// - A finite `margin` keeps only the cubes whose score is within `margin` of the step's best, in
-///   log units (`ln value` for [`BeamRanking::Value`] and [`BeamRanking::Top`]): a narrow beam
-///   where one cube stands out, up to `width` where many look alike.
+///   the units of [`Self::value_score`]: a narrow beam where one cube stands out, up to `width`
+///   where many look alike.
+///
+/// `distance` is how the network's values measure the moves to solved (as in its training).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BeamSearch {
     pub width: usize,
@@ -141,22 +144,42 @@ pub struct BeamSearch {
     pub mass: f32,
     pub margin: f32,
     pub max_evaluations: u64,
+    pub distance: Distance,
 }
 
 impl BeamSearch {
-    /// `width` cubes per step by `ranking`, every move expanded, no margin, no evaluation limit.
+    /// `width` cubes per step by `ranking`, every move expanded, no margin, no evaluation limit,
+    /// for a network trained on values `0.9^(moves to solved)` (the cube's default).
     pub const fn new(width: usize, ranking: BeamRanking, max_batch: usize) -> Self {
-        Self { width, ranking, max_batch, mass: 1.0, margin: f32::INFINITY, max_evaluations: u64::MAX }
+        Self {
+            width,
+            ranking,
+            max_batch,
+            mass: 1.0,
+            margin: f32::INFINITY,
+            max_evaluations: u64::MAX,
+            distance: Distance::Discount(0.9),
+        }
+    }
+
+    /// A network value as the beam weighs it against log-probabilities and margins: `ln value`
+    /// for values `γ^(moves to solved)` (so `ln γ` per move), minus the moves to solved for a
+    /// linear distance (so `1` per move).
+    fn value_score(&self, value: f32) -> f32 {
+        match self.distance {
+            Distance::Discount(_) => value.max(1e-6).ln(),
+            Distance::Linear { .. } => -self.distance.moves(value),
+        }
     }
 
     fn uses_priors(&self) -> bool {
         self.ranking.uses_policy() || self.mass < 1.0
     }
 
-    /// A ranking score in log units, for the margin.
+    /// A ranking score in the units of [`Self::value_score`], for the margin.
     fn log_score(&self, score: f32) -> f32 {
         match self.ranking {
-            BeamRanking::Value | BeamRanking::Top(_) => score.max(1e-6).ln(),
+            BeamRanking::Value | BeamRanking::Top(_) => self.value_score(score),
             BeamRanking::Policy | BeamRanking::Mix(_) => score,
         }
     }
@@ -278,7 +301,7 @@ where
     E: BatchEvaluator<I, P, 1>,
 {
     let solved_stickers = C::solved();
-    let BeamSearch { width, ranking, max_batch, mass, margin, max_evaluations } = search;
+    let BeamSearch { width, ranking, max_batch, mass, margin, max_evaluations, .. } = search;
     let width = width.max(1);
     let mut net = Net::<C, E, I, P> {
         cube: std::marker::PhantomData,
@@ -373,7 +396,7 @@ where
             net.evaluate(children.iter().map(|c| c.stickers), &mut values, &mut priors);
             scores.clear();
             scores.extend(children.iter().zip(&values).map(|(c, &v)| match ranking {
-                BeamRanking::Mix(weight) => v.max(1e-6).ln() + weight * c.log_p,
+                BeamRanking::Mix(weight) => search.value_score(v) + weight * c.log_p,
                 _ => v,
             }));
         }
@@ -478,12 +501,13 @@ where
 }
 
 /// Training positions along `solution` from the cube `stickers`, labelled like a solved round of
-/// self-play: the policy target is the solution's move, the value target `discount^k` for a cube
-/// `k` moves before the end (the self-play label of a round solved in the same moves).
+/// self-play: the policy target is the solution's move, the value target `distance.value(k)`
+/// (e.g. `γ^k`) for a cube `k` moves before the end (the self-play label of a round solved in the
+/// same moves).
 pub fn solution_positions<C, const S: usize, const I: usize, const P: usize>(
     stickers: [u8; S],
     solution: &[u8],
-    discount: f32,
+    distance: Distance,
 ) -> Vec<TrainingPosition<I, P, 1>>
 where
     C: StickerCube<S, I, P>,
@@ -495,8 +519,8 @@ where
         C::encode_stickers(&cube, &mut state);
         let mut policy = [0.0; P];
         policy[mv as usize] = 1.0;
-        let to_go = (solution.len() - i) as i32;
-        positions.push(TrainingPosition { state, policy, value: [discount.powi(to_go)] });
+        let to_go = (solution.len() - i) as u32;
+        positions.push(TrainingPosition { state, policy, value: [distance.value(to_go)] });
         cube = C::turn(&cube, mv);
     }
     debug_assert_eq!(cube, C::solved(), "the solution does not solve the cube");
@@ -689,7 +713,7 @@ mod tests {
         let scramble = [0, 2, 5];
         let stickers = replay(SOLVED_STICKERS, &scramble);
         let solution: Vec<RubiksMove> = scramble.iter().rev().map(|&mv| inverse_move(mv)).collect();
-        let positions = solution_positions::<RubiksCube, _, _, _>(stickers, &solution, 0.9);
+        let positions = solution_positions::<RubiksCube, _, _, _>(stickers, &solution, Distance::Discount(0.9));
         assert_eq!(positions.len(), 3);
         let mut first = [0.0; INPUT_SIZE];
         encode_one_hot(&RubiksState { stickers, remaining_steps: 1, last_move: NO_MOVE }, &mut first);

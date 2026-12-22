@@ -1642,7 +1642,7 @@ impl TelemetryHub {
         if game == Some(LabGame::Rubiks) {
             let req: CubePlayRequest = serde_json::from_str(body).map_err(bad)?;
             let ctx = rubiks.ok_or_else(missing)?;
-            let response = play_cube::respond(&req, settings.discount, |ckpt| ctx.play_network::<RubiksCube>(ckpt))?;
+            let response = play_cube::respond(&req, settings.distance(), |ckpt| ctx.play_network::<RubiksCube>(ckpt))?;
             return serde_json::to_string(&response).map_err(|e| e.to_string());
         }
         let req: PlayRequest = serde_json::from_str(body).map_err(bad)?;

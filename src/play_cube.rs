@@ -21,7 +21,7 @@ use crate::games::rubiks_cube::{
     move_axis, sticker_geometry,
 };
 use crate::inference::{BatchEvaluator, InferenceService};
-use crate::mcts::{MctsSearch, Puct};
+use crate::mcts::{Distance, MctsSearch, Puct};
 use crate::tree::NodeId;
 use crate::opponents::OpponentSpec;
 
@@ -142,11 +142,11 @@ pub struct CubeMoveStat {
     pub distance: Option<f32>,
 }
 
-/// Answers a Play-tab request. `discount` is the cube's training discount (the network's values
-/// are `γ^(moves to solved)`); `network` provides the network of a checkpoint (`"live"`: the live one).
+/// Answers a Play-tab request. `distance` is how the cube's training values measure the moves to
+/// solved (e.g. `γ^(moves to solved)`); `network` provides the network of a checkpoint (`"live"`: the live one).
 pub fn respond(
     req: &CubePlayRequest,
-    discount: f32,
+    distance: Distance,
     network: impl FnOnce(&str) -> Result<Arc<CubeService>, String>,
 ) -> Result<CubeResponse, String> {
     if let Some(&bad) = req.moves.iter().find(|&&mv| mv >= NUM_MOVES) {
@@ -161,11 +161,12 @@ pub fn respond(
                 let search = BeamSearch {
                     mass: b.mass.clamp(f32::MIN_POSITIVE, 1.0),
                     margin: b.margin.map_or(f32::INFINITY, |m| m.max(0.0)),
+                    distance,
                     ..BeamSearch::new(b.width.clamp(1, MAX_BEAM_WIDTH), ranking, 8192)
                 };
                 beam = Some(solve(state, network(checkpoint)?.evaluator(), search, checkpoint));
             }
-            None => analysis = Some(analyse(state, network(checkpoint)?.as_ref(), *sims, discount, req.seed, checkpoint)),
+            None => analysis = Some(analyse(state, network(checkpoint)?.as_ref(), *sims, distance, req.seed, checkpoint)),
         },
         Some(OpponentSpec::AlphaZero { .. }) | None => {}
         Some(other) => return Err(format!("{} cannot solve the cube; use an AlphaZero network", other.label())),
@@ -197,7 +198,7 @@ fn analyse<E>(
     state: RubiksState,
     service: &InferenceService<E, INPUT_SIZE, POLICY_SIZE, 1>,
     sims: usize,
-    discount: f32,
+    distance: Distance,
     seed: u64,
     checkpoint: &str,
 ) -> CubeAnalysis
@@ -209,7 +210,7 @@ where
     let puct = Puct::new(hp.c_base, hp.c_init).with_fpu(hp.fpu);
     let sims = sims.clamp(1, 100_000);
     let mut search = MctsSearch::new(RubiksGame::new(PlayerIndex::P0, state), NO_MOVE, puct, (sims * 16).max(256), seed)
-        .with_discount(discount);
+        .with_distance(distance);
     let mut evaluator = NnEvaluator::new(service, seed).with_dirichlet(0.3, 0.0);
     search.run_simulations(sims, &mut evaluator);
 
@@ -220,16 +221,16 @@ where
         .iter()
         .map(|c| {
             let q = c.payload.q_value();
-            // `q = γ^d` after the move, so the move itself makes it `d + 1`.
-            let distance = (q > 0.0 && discount < 1.0).then(|| q.ln() / discount.ln() + 1.0);
-            CubeMoveStat { mv: c.mv, prior: c.payload.prior, visits: c.payload.visits as u64, q, distance }
+            // `q` measures the moves after the move, so the move itself adds one.
+            let moves = (q > 0.0 && distance.measures_moves()).then(|| distance.moves(q) + 1.0);
+            CubeMoveStat { mv: c.mv, prior: c.payload.prior, visits: c.payload.visits as u64, q, distance: moves }
         })
         .collect();
     moves.sort_by(|a, b| b.visits.cmp(&a.visits).then(b.q.total_cmp(&a.q)));
     let chosen = search.best_root_child().1;
     let best = moves.iter().find(|m| m.mv == chosen);
-    // The cube is worth `γ ×` what it is worth after its best move.
-    let value = best.map_or(0.0, |m| (discount * m.q).max(0.0));
+    // The cube is worth one move more than what it is worth after its best move.
+    let value = best.map_or(0.0, |m| distance.back(m.q, 1).max(0.0));
     let distance = best.and_then(|m| m.distance);
     CubeAnalysis {
         engine: format!("AlphaZero {} @{sims}", if checkpoint.is_empty() { "live" } else { checkpoint }),
@@ -264,7 +265,7 @@ mod tests {
         };
         let state = RubiksState::after_moves(&req.moves, req.moves_left);
         assert!(!state.is_solved());
-        let analysis = analyse(state, &service, 400, 0.9, req.seed, "live");
+        let analysis = analyse(state, &service, 400, Distance::Discount(0.9), req.seed, "live");
         assert_eq!(analysis.chosen, 1, "U' undoes the last turn");
         // Solved two moves later: `γ² = 0.81`, a little less after averaging over the detours.
         assert!(analysis.value > 0.6 && analysis.value <= 0.81, "value {}", analysis.value);
@@ -274,9 +275,9 @@ mod tests {
         let geometry = Geometry::new();
         assert_eq!(geometry.stickers.len(), 54);
         assert_eq!(geometry.moves[0], ("U", [0, 1, 0]));
-        let solved = respond(&CubePlayRequest { moves: vec![6, 7], moves_left: 5, engine: None, seed: 0, beam: None }, 0.9, |_| unreachable!()).unwrap();
+        let solved = respond(&CubePlayRequest { moves: vec![6, 7], moves_left: 5, engine: None, seed: 0, beam: None }, Distance::Discount(0.9), |_| unreachable!()).unwrap();
         assert!(solved.solved && solved.analysis.is_none());
-        assert!(respond(&CubePlayRequest { moves: vec![12], moves_left: 5, engine: None, seed: 0, beam: None }, 0.9, |_| unreachable!()).is_err());
+        assert!(respond(&CubePlayRequest { moves: vec![12], moves_left: 5, engine: None, seed: 0, beam: None }, Distance::Discount(0.9), |_| unreachable!()).is_err());
 
         // The beam returns the whole solution, `U' R'`; even blind, a wide beam keeps every cube.
         let search = BeamSearch::new(64, BeamRanking::Mix(0.4), 256);
@@ -285,6 +286,6 @@ mod tests {
         assert!(beam.evaluations > 0);
         let engine = Some(OpponentSpec::AlphaZero { checkpoint: "live".into(), sims: 1 });
         let req = CubePlayRequest { moves: vec![6, 0], moves_left: 2, engine, seed: 0, beam: Some(BeamRequest { width: 64, ranking: "best".into(), mass: 1.0, margin: None }) };
-        assert!(respond(&req, 0.9, |_| unreachable!()).is_err());
+        assert!(respond(&req, Distance::Discount(0.9), |_| unreachable!()).is_err());
     }
 }

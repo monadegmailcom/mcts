@@ -61,7 +61,7 @@ use mcts::games::rubiks_cube::{INPUT_SIZE, NO_MOVE, NUM_STICKERS, POLICY_SIZE, R
 use mcts::hyperparams::AlphaZeroHyperparams;
 use mcts::inference::{BatchEvaluator, InferenceService};
 use mcts::matchup::{PollableSlot, run_parallel_games};
-use mcts::mcts::{Backup, Fpu, MctsSearch, Puct, QScale};
+use mcts::mcts::{Backup, Distance, Fpu, MctsSearch, Puct, QScale};
 use mcts::training::AlphaZeroTrainer;
 
 const DEFAULT_PLAN: &str = "mcts:100,mcts:400,mcts:1600,beam:1,beam:16,beam:256,beam:2048,mcts:6400";
@@ -164,8 +164,8 @@ impl MctsStep {
         if self.max { Backup::Max } else { Backup::Mean }
     }
 
-    fn q_scale(self, discount: f32) -> QScale {
-        if self.log { QScale::Moves { discount } } else { QScale::Payoff }
+    fn q_scale(self, distance: Distance) -> QScale {
+        if self.log { QScale::Moves { distance } } else { QScale::Payoff }
     }
 }
 
@@ -316,7 +316,7 @@ fn run() -> Result<(), String> {
                     .eval_config(&mcts.hyperparams(cubes), seed * 1_000_003 + i as u64)
                     .with_games_in_flight(in_flight)
                     .with_backup(mcts.backup())
-                    .with_q_scale(mcts.q_scale(settings.discount))
+                    .with_q_scale(mcts.q_scale(settings.distance()))
                     .with_q_min_max(mcts.min_max)
                     .with_stop_at_solution(mcts.stop)
                     .with_policy_temperature(mcts.policy_temperature.unwrap_or(1.0));
@@ -423,7 +423,7 @@ fn solve_with_mcts<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static>(
     let hp = step.hyperparams(0);
     let puct = Puct::new(hp.c_base, hp.c_init)
         .with_fpu(hp.fpu)
-        .with_q_scale(step.q_scale(settings.discount))
+        .with_q_scale(step.q_scale(settings.distance()))
         .with_min_max(step.min_max);
     // Simulations expand one cube each, into at most 12 nodes; at most `20 × sims` run (most end
     // in terminal cubes, which expand nothing), and nothing is reused.
@@ -438,7 +438,7 @@ fn solve_with_mcts<E: BatchEvaluator<INPUT_SIZE, POLICY_SIZE, 1> + 'static>(
         |_, _, cube| {
             let mut slot = SolveSlot {
                 search: MctsSearch::new(cubes[cube], NO_MOVE, puct, arena, seed ^ cube as u64)
-                    .with_discount(settings.discount)
+                    .with_distance(settings.distance())
                     .with_backup(step.backup())
                     .with_stop_at_solution(true),
                 evaluator: NnEvaluator::new(service, seed ^ (cube as u64).rotate_left(32))

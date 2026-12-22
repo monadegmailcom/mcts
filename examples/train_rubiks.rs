@@ -26,6 +26,16 @@
 //! and its solutions become training positions (policy: the solution's move; value: `γ^moves to
 //! go`): expert iteration, so the network learns from the cubes its own search fails.
 //!
+//! With `tune=...` the run tunes its own self-play search while it trains ([`Spsa`]): every
+//! iteration splits the self-play games among pairs of perturbed settings around a centre, played
+//! side by side, each with its own games; it measures each setting's yield, the scramble depths of
+//! the rounds it solved per thousand simulations, and moves the centre where the yields differ
+//! consistently. Each setting stays within its range, because the yield is greedy: it pays for
+//! solves now, not for what the network learns from them. The centre and the settings tried are
+//! recorded (`tuning`), and a resumed run continues from the last centre. The beam phase reports
+//! its yield in the same unit, but its share of the time is not tuned: its solutions train the
+//! policy on one move each, the search's on visit counts, so equal yields need not teach alike.
+//!
 //! Started again with the same `save`, a run continues where it stopped: its weights, iteration
 //! count, training time and replay buffer (`init` is then ignored). `minutes` is the run's total.
 //!
@@ -43,7 +53,9 @@
 //!   `budget_max` (`2`, `10`, `100`); `first_round=0`: self-play starts there (`0`: automatic,
 //!   from the last evaluation)
 //! - self-play: `games=512` (`0`: no self-play, the beam search alone makes the training data),
-//!   `sims=200`, `discount=0.9`, `alpha=0.5`, `eps=0.25`, `c_init=1.25`
+//!   `sims=200`, `discount=0.9` (values `γ^(moves to solved)`), `horizon=0` (`> 0`: values fall
+//!   linearly instead, `1 − (moves to solved) / horizon`, see [`RubiksSettings::horizon`]; fixed
+//!   for a run), `min_max=0` (`1`: PUCT normalises `Q` by the tree's values), `alpha=0.5`, `eps=0.25`, `c_init=1.25`
 //!   (PUCT exploration, also of the evaluation), `q_weight=0` (value targets blend in the search's
 //!   own value estimate by this weight, see `value_q_weight`), `threads=0`,
 //!   `in_flight=0` (`0` = auto), `fail_values=1` (`0`: the positions of failed rounds train the
@@ -71,12 +83,19 @@
 //!   counted as training time, recorded as `bench`); command line only: `bench_widths=8,16` (one
 //!   beam search per width), `bench_ranking=mix0.4`, `bench_cubes=300`, `bench_scramble=100`
 //!   (quarter turns per cube), `bench_seed=2`
+//! - tuning (off by default): `tune=sims,c_init,eps` (from `sims`, `c_init`, `eps` and `alpha`,
+//!   each `name` or `name=low..high[:log][:int]`; default ranges `32..800:log:int`, `0.5..4:log`,
+//!   `0.05..0.5`, `0.1..2:log`; their values in the options above are the start), `tune_pairs=2`
+//!   (pairs of settings per iteration, each setting plays `games / (2 × pairs)` games),
+//!   `tune_sigma=0.1` (the perturbation, as a share of each range), `tune_rate=0.2` (see
+//!   [`Spsa`]). A value a control file sets for a tuned setting moves its centre there.
 //! - compute (command line only): `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512`,
 //!   `infer_workers=1`
 //!
 //! At the end it prints a `summary:` line with the throughput averaged over the iterations after
 //! the first (warm-up), for engine sweeps (`vertex/sweep.sh`).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -89,9 +108,11 @@ use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many, solution_positions};
 use mcts::games::ncube::{Cube2, Cube4, Cube5, StickerCube};
 use mcts::games::rubiks_cube::{RoundGame, RoundStats, RubiksCube, RubiksSettings, forget_failed_values};
-use mcts::hyperparams::AlphaZeroHyperparams;
+use mcts::hyperparams::{AlphaZeroHyperparams, resolve_threads};
 use mcts::inference::{BatchEvaluator, InferenceService};
+use mcts::mcts::Distance;
 use mcts::training::{AlphaZeroTrainer, ReplayBuffer, TrainMetrics};
+use mcts::tuning::{Param, Spsa};
 
 /// The inference service of a cube's network.
 type Service<const I: usize, const P: usize> = InferenceService<NetEvaluator<I, P, 1>, I, P, 1>;
@@ -134,8 +155,9 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 12] = [
+const FIXED: [&str; 13] = [
     "cube",
+    "horizon",
     "backend",
     "device",
     "infer_batch",
@@ -186,10 +208,12 @@ struct BeamSettings {
     copies: usize,
     threads: usize,
     batch: usize,
+    /// How the network's values measure the moves to solved ([`RubiksSettings::distance`]).
+    distance: Distance,
 }
 
 impl BeamSettings {
-    fn parse(args: &Args) -> Result<Self, String> {
+    fn parse(args: &Args, distance: Distance) -> Result<Self, String> {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let threads: usize = args.get("beam_threads", 0)?;
         Ok(Self {
@@ -203,6 +227,7 @@ impl BeamSettings {
             copies: args.get("beam_copies", 1)?,
             threads: if threads == 0 { cores } else { threads },
             batch: args.get::<usize>("beam_batch", 8192)?.max(1),
+            distance,
         })
     }
 
@@ -222,7 +247,12 @@ impl BeamSettings {
             BeamRanking::Value | BeamRanking::Mix(_) => P - 1,
         };
         let group = self.batch.div_ceil(evaluated_moves * width).max(1);
-        let search = BeamSearch { mass: self.mass, margin: self.margin, ..BeamSearch::new(width, self.ranking, self.batch) };
+        let search = BeamSearch {
+            mass: self.mass,
+            margin: self.margin,
+            distance: self.distance,
+            ..BeamSearch::new(width, self.ranking, self.batch)
+        };
         beam_solve_many::<C, _, S, I, P>(service.evaluator(), tasks, search, group, self.threads, deadline)
     }
 
@@ -276,6 +306,12 @@ struct BeamRecord {
 }
 
 impl BeamRecord {
+    /// The scramble depths of the cubes solved per thousand evaluations, as [`ArmRecord::yield_`].
+    fn yield_(&self) -> f64 {
+        let depths: usize = self.solved.iter().enumerate().map(|(i, &n)| n * (self.first_depth + i)).sum();
+        depths as f64 * 1000.0 / self.evaluations.max(1) as f64
+    }
+
     fn line(&self) -> String {
         let (cubes, solved): (usize, usize) = (self.reached.iter().sum(), self.solved.iter().sum());
         let per_depth: Vec<String> = self
@@ -285,7 +321,7 @@ impl BeamRecord {
             .map(|(&r, &s)| if r == 0 { "-".into() } else { format!("{:.0}", 100.0 * s as f64 / r as f64) })
             .collect();
         format!(
-            "beam w{} {} depths {}–{}: {solved}/{cubes} solved (% per depth {}) · {} positions · {:.0} s · {:.0}k evals/s",
+            "beam w{} {} depths {}–{}: {solved}/{cubes} solved (% per depth {}) · {} positions · {:.0} s · {:.0}k evals/s · yield {:.2}",
             self.width,
             self.ranking,
             self.first_depth,
@@ -293,7 +329,8 @@ impl BeamRecord {
             per_depth.join(" "),
             self.positions,
             self.secs,
-            self.evaluations as f64 / self.secs.max(1e-6) / 1000.0
+            self.evaluations as f64 / self.secs.max(1e-6) / 1000.0,
+            self.yield_()
         )
     }
 }
@@ -337,7 +374,7 @@ fn beam_phase<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: 
         if let Some(moves) = solution {
             record.solved[k] += 1;
             record.solve_moves[k] += moves.len();
-            positions.extend(solution_positions::<C, S, I, P>(task.stickers, &moves, s.game.discount));
+            positions.extend(solution_positions::<C, S, I, P>(task.stickers, &moves, s.game.distance()));
         }
     }
     record.positions = positions.len();
@@ -352,6 +389,210 @@ fn beam_phase<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: 
 /// A cube of round `depth` as a beam search task with the round's move budget.
 fn round_task<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(rounds: &RoundGame, depth: usize, rng: &mut SmallRng) -> BeamTask<S> {
     BeamTask { stickers: C::stickers(&rounds.round::<C, S, I, P>(depth, rng)), budget: rounds.move_budget(depth) as usize }
+}
+
+/// The self-play settings `tune=` may tune, with their default ranges.
+const TUNABLE: [(&str, &str); 4] = [("sims", "32..800:log:int"), ("c_init", "0.5..4:log"), ("eps", "0.05..0.5"), ("alpha", "0.1..2:log")];
+
+/// How the run tunes its self-play search (see the module docs).
+#[derive(Clone, Debug, PartialEq)]
+struct TuneSettings {
+    params: Vec<Param>,
+    pairs: usize,
+    sigma: f64,
+    rate: f64,
+}
+
+impl TuneSettings {
+    /// `None` without `tune=`.
+    fn parse(args: &Args) -> Result<Option<Self>, String> {
+        let list: String = args.get("tune", String::new())?;
+        if list.trim().is_empty() {
+            return Ok(None);
+        }
+        let params = list
+            .split(',')
+            .map(|item| {
+                let (name, range) = item.trim().split_once('=').unwrap_or((item.trim(), ""));
+                let default = TUNABLE.iter().find(|(n, _)| *n == name).map(|(_, r)| *r);
+                let default = default.ok_or_else(|| format!("tune: {name} is not one of sims, c_init, eps, alpha"))?;
+                Param::parse(name, if range.is_empty() { default } else { range })
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Some(Self {
+            params,
+            pairs: args.get::<usize>("tune_pairs", 2)?.max(1),
+            sigma: args.get::<f64>("tune_sigma", 0.1)?.clamp(0.0, 0.5),
+            rate: args.get::<f64>("tune_rate", 0.2)?.max(0.0),
+        }))
+    }
+
+    fn describe(&self) -> String {
+        let params: Vec<String> = self.params.iter().map(Param::to_string).collect();
+        format!(" · tuning {} by {} pairs, sigma {}, rate {}", params.join(" "), self.pairs, self.sigma, self.rate)
+    }
+}
+
+/// A tunable self-play setting's value in `hp`.
+fn hp_value(hp: &AlphaZeroHyperparams, name: &str) -> f64 {
+    match name {
+        "sims" => hp.simulations_per_move as f64,
+        "c_init" => f64::from(hp.c_init),
+        "eps" => f64::from(hp.dirichlet_epsilon),
+        "alpha" => f64::from(hp.dirichlet_alpha),
+        _ => unreachable!("not a tunable setting: {name}"),
+    }
+}
+
+fn set_hp_value(hp: &mut AlphaZeroHyperparams, name: &str, value: f64) {
+    match name {
+        "sims" => hp.simulations_per_move = value.round() as usize,
+        "c_init" => hp.c_init = value as f32,
+        "eps" => hp.dirichlet_epsilon = value as f32,
+        "alpha" => hp.dirichlet_alpha = value as f32,
+        _ => unreachable!("not a tunable setting: {name}"),
+    }
+}
+
+/// The tuner of a run: the SPSA state and the settings' values it last saw in the options, so
+/// that a control file's new value moves the centre.
+struct SelfPlayTuner {
+    spsa: Spsa,
+    seen: Vec<f64>,
+}
+
+impl SelfPlayTuner {
+    /// The tuner for `tune` (`None`: no tuning), kept from `old` where it tunes the same
+    /// settings; a new centre starts at `resumed` (a resumed run's last centre) or the options.
+    fn update(old: Option<Self>, tune: Option<&TuneSettings>, hp: &AlphaZeroHyperparams, resumed: Option<&BTreeMap<String, f64>>, seed: u64) -> Option<Self> {
+        let tune = tune?;
+        let mut tuner = match old {
+            Some(old) if old.spsa.params == tune.params => old,
+            old => {
+                let start: Vec<f64> = tune
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let kept = old.as_ref().and_then(|o| o.spsa.params.iter().position(|q| q.name == p.name).map(|i| o.spsa.center()[i]));
+                        kept.or_else(|| resumed.and_then(|r| r.get(&p.name).copied())).unwrap_or_else(|| hp_value(hp, &p.name))
+                    })
+                    .collect();
+                let seen = tune.params.iter().map(|p| hp_value(hp, &p.name)).collect();
+                Self { spsa: Spsa::new(tune.params.clone(), &start, tune.sigma, tune.rate, seed), seen }
+            }
+        };
+        tuner.spsa.sigma = tune.sigma;
+        tuner.spsa.rate = tune.rate;
+        for i in 0..tune.params.len() {
+            let value = hp_value(hp, &tune.params[i].name);
+            if value != tuner.seen[i] {
+                tuner.spsa.set_center(i, value);
+                tuner.seen[i] = value;
+            }
+        }
+        Some(tuner)
+    }
+
+    fn center(&self) -> BTreeMap<String, f64> {
+        self.spsa.params.iter().map(|p| p.name.clone()).zip(self.spsa.center()).collect()
+    }
+}
+
+/// An iteration of the self-play tuning, in [`IterationRecord::tuning`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct TuningRecord {
+    /// The centre after the iteration.
+    center: BTreeMap<String, f64>,
+    arms: Vec<ArmRecord>,
+}
+
+/// A setting tried in an iteration, and how its games went.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ArmRecord {
+    values: BTreeMap<String, f64>,
+    games: usize,
+    /// The scramble depths of the rounds solved, added up.
+    solved_depth: usize,
+    simulations: usize,
+    /// `solved_depth` per thousand simulations.
+    #[serde(rename = "yield")]
+    yield_: f64,
+}
+
+impl TuningRecord {
+    fn line(&self) -> String {
+        let center: Vec<String> = self.center.iter().map(|(k, v)| format!("{k} {}", short(*v))).collect();
+        let arms: Vec<String> = self.arms.iter().map(|a| format!("{:.2}", a.yield_)).collect();
+        format!("tuning: centre {} | yields {}", center.join(" · "), arms.join(" "))
+    }
+}
+
+fn short(v: f64) -> String {
+    if v.fract() == 0.0 { format!("{v:.0}") } else { format!("{v:.3}") }
+}
+
+/// Self-play split among the tuner's pairs of settings, played side by side (each with its own
+/// pool, so a game counts for the settings it was played with); moves the tuner's centre.
+/// Returns the games of all settings together, the record, and the simulations searched.
+fn tuned_self_play<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
+    settings: &RubiksSettings,
+    hp: &AlphaZeroHyperparams,
+    service: &Service<I, P>,
+    tuner: &mut SelfPlayTuner,
+    pairs: usize,
+    pools: &mut Vec<SelfPlayPool<C, I, P, 1>>,
+    seed: u64,
+) -> (SelfPlayResult<I, P, 1>, TuningRecord, usize) {
+    let arms = tuner.spsa.arms(pairs);
+    pools.resize_with(arms.len(), Default::default);
+    let games = hp.games_per_iteration.div_ceil(arms.len());
+    let threads = (resolve_threads(hp.self_play_threads) / arms.len()).max(1);
+    let names: Vec<String> = tuner.spsa.params.iter().map(|p| p.name.clone()).collect();
+    let played: Vec<(SelfPlayResult<I, P, 1>, usize)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = arms
+            .iter()
+            .zip(pools.iter_mut())
+            .enumerate()
+            .map(|(k, (arm, pool))| {
+                let mut hp = *hp;
+                for (name, &value) in names.iter().zip(&arm.values) {
+                    set_hp_value(&mut hp, name, value);
+                }
+                hp.games_per_iteration = games;
+                hp.self_play_threads = threads;
+                scope.spawn(move || {
+                    (settings.self_play::<C, _, S, I, P>(service, &hp, seed + 7919 * k as u64, pool), hp.simulations_per_move)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("a self-play thread panicked")).collect()
+    });
+
+    let mut all = SelfPlayResult::empty();
+    let mut records = Vec::with_capacity(arms.len());
+    let mut simulations = 0;
+    for ((result, sims), arm) in played.into_iter().zip(&arms) {
+        let stats = RoundStats::new(&settings.rounds, &result.episodes);
+        let solved_depth: usize = stats.solved.iter().enumerate().map(|(i, &n)| n * (i + 1)).sum();
+        let arm_simulations = result.searched_moves * sims;
+        simulations += arm_simulations;
+        records.push(ArmRecord {
+            values: names.iter().cloned().zip(arm.values.iter().copied()).collect(),
+            games: result.total_games,
+            solved_depth,
+            simulations: arm_simulations,
+            yield_: solved_depth as f64 * 1000.0 / arm_simulations.max(1) as f64,
+        });
+        all.positions.extend(result.positions);
+        all.episodes.extend(result.episodes);
+        all.wins[0] += result.wins[0];
+        all.draws += result.draws;
+        all.total_games += result.total_games;
+        all.searched_moves += result.searched_moves;
+    }
+    let yields: Vec<f64> = records.iter().map(|r| r.yield_).collect();
+    tuner.spsa.tell(&arms, &yields);
+    (all, TuningRecord { center: tuner.center(), arms: records }, simulations)
 }
 
 /// How much the network can still learn from a source's new positions, measured on them before
@@ -459,7 +700,7 @@ impl<const S: usize> Bench<S> {
             .widths
             .iter()
             .map(|&width| {
-                let search = BeamSearch::new(width, self.ranking, s.beam.batch);
+                let search = BeamSearch { distance: s.beam.distance, ..BeamSearch::new(width, self.ranking, s.beam.batch) };
                 let group = s.beam.batch.div_ceil((P - 1) * width).max(1);
                 let (found, _) = beam_solve_many::<C, _, S, I, P>(service.evaluator(), &self.tasks, search, group, s.beam.threads, None);
                 found.iter().filter(|(_, solution)| solution.is_some()).count()
@@ -529,6 +770,8 @@ impl Settings {
         }
         let game = RubiksSettings {
             discount: args.get("discount", defaults.discount)?,
+            horizon: args.get("horizon", defaults.horizon)?,
+            min_max: args.get::<u8>("min_max", defaults.min_max as u8)? != 0,
             solve: args.get::<u8>("solve", defaults.solve as u8)? != 0,
             rounds: RoundGame {
                 first_round: args.get("first_round", defaults.rounds.first_round)?,
@@ -539,6 +782,7 @@ impl Settings {
             },
         }
         .sanitized();
+        let beam = BeamSettings::parse(args, game.distance())?;
         Ok(Self {
             hp,
             game,
@@ -553,7 +797,7 @@ impl Settings {
             eval_beam: args.get("eval_beam", 0)?,
             eval_seed: args.get("eval_seed", 0)?,
             bench_every: args.get("bench_every", 0)?,
-            beam: BeamSettings::parse(args)?,
+            beam,
         })
     }
 
@@ -572,8 +816,9 @@ impl Settings {
             format!("{} sims", hp.eval_simulations())
         };
         format!(
-            "{self_play} (γ {}) · {steps} × {} (lr {}) · eval every {} on {} cubes per depth × {search} · {} min",
-            self.game.discount,
+            "{self_play} ({}{}) · {steps} × {} (lr {}) · eval every {} on {} cubes per depth × {search} · {} min",
+            self.game.distance(),
+            if self.game.min_max { ", min-max Q" } else { "" },
             hp.batch_size,
             hp.learning_rate,
             self.eval_every,
@@ -625,6 +870,9 @@ struct IterationRecord {
     /// The benchmark after this iteration, if there was one.
     #[serde(default)]
     bench: Option<BenchRecord>,
+    /// The self-play tuning of this iteration, if the run tunes (see [`TuningRecord`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tuning: Option<TuningRecord>,
 }
 
 /// The files of run `save` in the checkpoint folder.
@@ -745,13 +993,19 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let mut rng = SmallRng::seed_from_u64(7 + records.len() as u64);
 
     println!("{device} × {} inference worker(s) · batch {infer_batch} · {net:?}", device.replicas(infer_workers).len());
-    let mut apply_control = |s: &mut Settings, text: String, trainer: &mut AlphaZeroTrainer<I, P, 1>, buffer: &mut ReplayBuffer<I, P, 1>| {
+    let mut tune = TuneSettings::parse(&cli)?;
+    let mut apply_control = |s: &mut Settings, tune: &mut Option<TuneSettings>, text: String, trainer: &mut AlphaZeroTrainer<I, P, 1>, buffer: &mut ReplayBuffer<I, P, 1>| {
         if text == control_text {
             return;
         }
         control_text = text;
-        match Args::parse_control(&control_text).and_then(|c| Ok((Settings::parse(&cli.overridden_by(&c), size)?, c))) {
-            Ok((next, control)) => {
+        let parse = |c: &Args| Ok::<_, String>((Settings::parse(&cli.overridden_by(c), size)?, TuneSettings::parse(&cli.overridden_by(c))?));
+        match Args::parse_control(&control_text).and_then(|c| Ok((parse(&c)?, c))) {
+            Ok(((next, next_tune), control)) => {
+                if next_tune != *tune {
+                    *tune = next_tune;
+                    println!("🎛️  control file applied: {}", tune.as_ref().map_or(" · no tuning".into(), TuneSettings::describe));
+                }
                 let fixed: Vec<&str> = control.keys().filter(|k| FIXED.contains(k)).collect();
                 if !fixed.is_empty() {
                     println!("⚠️  control file: {} only take effect on the command line", fixed.join(", "));
@@ -767,8 +1021,8 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             Err(e) => println!("⚠️  control file ignored: {e}"),
         }
     };
-    apply_control(&mut s, files.read_control().unwrap_or_default(), &mut trainer, &mut buffer);
-    println!("{}", s.describe());
+    apply_control(&mut s, &mut tune, files.read_control().unwrap_or_default(), &mut trainer, &mut buffer);
+    println!("{}{}", s.describe(), tune.as_ref().map_or(String::new(), TuneSettings::describe));
     let evaluate = |s: &Settings, iter: usize| {
         let t = Instant::now();
         let seed = if s.eval_seed > 0 { s.eval_seed } else { 900_000 + iter as u64 };
@@ -795,11 +1049,14 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let wall_start = Instant::now();
     let wall_before = records.last().map_or(0.0, |r| r.wall_secs);
     let mut pool = SelfPlayPool::<C, I, P, 1>::default();
+    let mut arm_pools: Vec<SelfPlayPool<C, I, P, 1>> = Vec::new();
+    let resumed_center = records.last().and_then(|r| r.tuning.as_ref()).map(|t| t.center.clone());
+    let mut tuner: Option<SelfPlayTuner> = None;
     let started_at = records.len();
     loop {
         // The control file, re-read before every iteration; a broken one changes nothing.
         let before = s;
-        apply_control(&mut s, files.read_control().unwrap_or_default(), &mut trainer, &mut buffer);
+        apply_control(&mut s, &mut tune, files.read_control().unwrap_or_default(), &mut trainer, &mut buffer);
         if s != before {
             println!("   {}", s.describe());
         }
@@ -812,10 +1069,19 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         let t = Instant::now();
         service.reset_stats();
         let sp_settings = s.game.resolved(last_eval.as_ref());
-        let mut sp = if s.hp.games_per_iteration == 0 {
-            SelfPlayResult::empty()
-        } else {
-            sp_settings.self_play(&service, &s.hp, 1000 + iter as u64 * 131, &mut pool)
+        tuner = SelfPlayTuner::update(tuner.take(), tune.as_ref(), &s.hp, resumed_center.as_ref(), iter as u64);
+        let seed = 1000 + iter as u64 * 131;
+        let (mut sp, tuning, simulations) = match (&mut tuner, &tune) {
+            _ if s.hp.games_per_iteration == 0 => (SelfPlayResult::empty(), None, 0),
+            (Some(tuner), Some(tune)) => {
+                let (sp, record, simulations) = tuned_self_play(&sp_settings, &s.hp, &service, tuner, tune.pairs, &mut arm_pools, seed);
+                (sp, Some(record), simulations)
+            }
+            _ => {
+                let sp = sp_settings.self_play(&service, &s.hp, seed, &mut pool);
+                let simulations = sp.searched_moves * s.hp.simulations_per_move;
+                (sp, None, simulations)
+            }
         };
         if !s.fail_values {
             forget_failed_values(&mut sp);
@@ -856,7 +1122,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             self_play_secs,
             sgd_secs,
             sgd_steps,
-            sims_per_sec: (sp.searched_moves * s.hp.simulations_per_move) as f64 / self_play_secs.max(1e-6),
+            sims_per_sec: simulations as f64 / self_play_secs.max(1e-6),
             batch_mean,
             learning_rate: s.hp.learning_rate,
             policy_kl: m.policy_kl,
@@ -864,6 +1130,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             buffer: buffer.len(),
             eval: None,
             bench: None,
+            tuning,
             beam,
             self_play,
             self_play_signal,
@@ -890,6 +1157,9 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             m.value_loss,
             record.buffer
         );
+        if let Some(t) = &record.tuning {
+            println!("          {}", t.line());
+        }
         if let Some(b) = &record.beam {
             println!("          {}", b.line());
         }
