@@ -550,6 +550,10 @@ impl AlphaZeroGame<INPUT_SIZE, POLICY_SIZE, 1> for RubiksCube {
         }
     }
 
+    fn net_presets() -> Vec<(&'static str, AlphaZeroNetConfig)> {
+        vec![("default", Self::net_config()), ("bricks", AlphaZeroNetConfig::bricks(3))]
+    }
+
     /// Settings for the [`RoundGame`] (the cube-specific ones are in [`RubiksSettings`]):
     /// - search: 200 simulations per move, no temperature moves (a wrong move only costs moves)
     ///   and root noise for exploration;

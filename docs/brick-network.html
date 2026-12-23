@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Brick Network</title>
+<style>
+:root {
+  --bg: #fbfbf9; --fg: #1d1f23; --muted: #5d636e; --line: #d9dbe0; --surface: #ffffff;
+  --code-bg: #f1f2f4; --accent: #0a63c2; --accent-soft: #e3effc; --warn: #a15c00; --warn-soft: #fdf1df;
+  --ok: #1d7a46; --ok-soft: #e2f4ea;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #15171a; --fg: #e4e6ea; --muted: #a0a6b0; --line: #353a42; --surface: #1d2025;
+    --code-bg: #24282e; --accent: #6cb1ff; --accent-soft: #1b3150; --warn: #f0b45c; --warn-soft: #3a2c16;
+    --ok: #6fd49b; --ok-soft: #173326;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #15171a; --fg: #e4e6ea; --muted: #a0a6b0; --line: #353a42; --surface: #1d2025;
+  --code-bg: #24282e; --accent: #6cb1ff; --accent-soft: #1b3150; --warn: #f0b45c; --warn-soft: #3a2c16;
+  --ok: #6fd49b; --ok-soft: #173326;
+}
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0; background: var(--bg); color: var(--fg);
+  font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+}
+main { max-width: 940px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 2rem; line-height: 1.2; margin: 0 0 8px; letter-spacing: -0.01em; }
+h2 { font-size: 1.45rem; margin: 56px 0 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+h3 { font-size: 1.1rem; margin: 32px 0 8px; }
+h4 { font-size: 1rem; margin: 22px 0 6px; }
+p, ul, ol { margin: 0 0 14px; }
+li { margin: 3px 0; }
+a { color: var(--accent); }
+code { font: 0.86em/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--code-bg); padding: 1px 4px; border-radius: 4px; overflow-wrap: anywhere; }
+pre { background: var(--code-bg); padding: 12px 14px; border-radius: 8px; overflow-x: auto; font-size: 0.85rem; line-height: 1.45; margin: 0 0 16px; }
+pre code { background: none; padding: 0; font-size: inherit; overflow-wrap: normal; }
+.lede { font-size: 1.08rem; color: var(--muted); margin-bottom: 20px; }
+.meta { font-size: 0.85rem; color: var(--muted); }
+.box { border: 1px solid var(--line); background: var(--surface); border-radius: 10px; padding: 14px 18px; margin: 18px 0; }
+.box > :last-child { margin-bottom: 0; }
+.note { border-left: 4px solid var(--accent); background: var(--accent-soft); border-radius: 6px; padding: 10px 14px; margin: 16px 0; }
+.note > :last-child { margin-bottom: 0; }
+.caveat { border-left: 4px solid var(--warn); background: var(--warn-soft); border-radius: 6px; padding: 10px 14px; margin: 16px 0; }
+.caveat > :last-child { margin-bottom: 0; }
+.table-wrap { overflow-x: auto; margin: 0 0 18px; }
+table { border-collapse: collapse; width: 100%; font-size: 0.9rem; }
+th, td { text-align: left; vertical-align: top; padding: 7px 10px; border-bottom: 1px solid var(--line); }
+th { font-weight: 600; background: var(--code-bg); }
+td.num, th.num { text-align: right; white-space: nowrap; }
+nav.toc { columns: 2; column-gap: 32px; font-size: 0.93rem; }
+nav.toc ol { margin: 0; padding-left: 22px; }
+nav.toc li { break-inside: avoid; }
+@media (max-width: 640px) { nav.toc { columns: 1; } h1 { font-size: 1.6rem; } }
+figure { margin: 22px 0 26px; }
+figure svg { display: block; width: 100%; height: auto; max-width: 100%; color: var(--fg); }
+figcaption { font-size: 0.87rem; color: var(--muted); margin-top: 8px; }
+.file { font-size: 0.85rem; color: var(--muted); margin: -4px 0 10px; }
+/* Diagram styling: page CSS applies to inline SVG. */
+svg.d text { fill: currentColor; font: 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif; }
+svg.d text.m { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11.5px; }
+svg.d text.s { font-size: 10.5px; fill: var(--muted); }
+svg.d text.h { font-weight: 600; font-size: 12.5px; }
+svg.d .bx { fill: var(--surface); stroke: currentColor; stroke-width: 1.2; }
+svg.d .bx2 { fill: var(--code-bg); stroke: var(--line); stroke-width: 1; }
+svg.d .ac { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.5; }
+svg.d .wn { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1.3; }
+svg.d .okb { fill: var(--ok-soft); stroke: var(--ok); stroke-width: 1.3; }
+svg.d .ln { stroke: currentColor; stroke-width: 1.3; fill: none; }
+svg.d .lna { stroke: var(--accent); stroke-width: 1.8; fill: none; }
+svg.d .lnd { stroke: var(--muted); stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+svg.d .grid { stroke: var(--line); stroke-width: 1; fill: none; }
+svg.d text.at { fill: var(--accent); }
+svg.d text.wt { fill: var(--warn); }
+.defs { position: absolute; width: 0; height: 0; overflow: hidden; color: var(--fg); }
+.defs .mk { fill: currentColor; }
+.defs .mka { fill: var(--accent); }
+.defs .mkm { fill: var(--muted); }
+.pill { display: inline-block; font-size: 0.75rem; padding: 1px 8px; border-radius: 99px; background: var(--accent-soft); color: var(--accent); font-weight: 600; vertical-align: 1px; }
+</style>
+</head>
+<body>
+<svg class="defs" aria-hidden="true" focusable="false">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mk" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mka" d="M0,0 L10,5 L0,10 z"/></marker>
+    <marker id="arrm" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path class="mkm" d="M0,0 L10,5 L0,10 z"/></marker>
+  </defs>
+</svg>
+<main>
+
+<header>
+  <h1>The Brick Network</h1>
+  <p class="lede">An add-on to <a href="rubiks-cube.html">the Rubik's cube page</a>. A policy-value network that sees a cube as bricks with a place and an orientation, and whose weights fit a cube of any size. It is meant for climbing from small cubes to big ones: what was learned on the n-cube is the starting point for the next.</p>
+  <p class="meta">Describes branch <code>cube-brick-input</code> (December 23, 2026). Selected with <code>train_rubiks net=bricks</code>; the default network is still the residual MLP.</p>
+</header>
+
+<div class="box">
+  <p><strong>In five points.</strong></p>
+  <ol>
+    <li><strong>Same input, other reading.</strong> The network receives the same one-hot stickers as the residual MLP. It groups them into bricks itself, with fixed geometry.</li>
+    <li><strong>A brick is described by properties, not by a number:</strong> which colour faces which side, and how many layers it sits from each end of the cube.</li>
+    <li><strong>Weights come from positions.</strong> Where the MLP has one learned weight per sticker and per move, this network computes those weights from where a brick or layer is.</li>
+    <li><strong>Nothing learned depends on n.</strong> A network trained on the 2×2×2 loads into the 3×3×3, 4×4×4 and 5×5×5 unchanged.</li>
+    <li><strong>On the 3×3×3 it beats the MLP at equal training time,</strong> also an MLP of its own size: 72% of random cubes solved against 41%. Starting from a 2×2×2 network did not help there. Larger cubes are untested (<a href="#results">§8</a>).</li>
+  </ol>
+</div>
+
+<nav class="toc" aria-label="Contents">
+<ol>
+  <li><a href="#idea">The idea</a></li>
+  <li><a href="#token">A brick as a token</a></li>
+  <li><a href="#position">Positions that mean the same at every size</a></li>
+  <li><a href="#network">The network</a></li>
+  <li><a href="#weights">Weights computed from positions</a></li>
+  <li><a href="#moves">Moves</a></li>
+  <li><a href="#sizes">One set of weights for all sizes</a></li>
+  <li><a href="#results">What was measured</a></li>
+  <li><a href="#rejected">What did not work</a></li>
+  <li><a href="#limits">Limits and open questions</a></li>
+  <li><a href="#codemap">Code map</a></li>
+</ol>
+</nav>
+
+<!-- ============================================================ -->
+<h2 id="idea">1. The idea</h2>
+
+<p>The residual MLP reads a cube as a flat list: "position 17 is red" is one input with its own weights. That ties it to one cube size, for two reasons. The number of inputs grows with n, and position 17 is a different place on every cube. It also has to learn from data that the three stickers of a corner always travel together.</p>
+<p>A real cube is built from bricks. A turn moves the bricks of one layer; each keeps its colours and changes only its place and orientation. The visible bricks of an n-cube are:</p>
+<div class="table-wrap"><table>
+<tr><th>Brick</th><th class="num">Colours</th><th class="num">Count</th><th class="num">2³</th><th class="num">3³</th><th class="num">4³</th><th class="num">5³</th></tr>
+<tr><td>Corner</td><td class="num">3</td><td class="num">8</td><td class="num">8</td><td class="num">8</td><td class="num">8</td><td class="num">8</td></tr>
+<tr><td>Edge</td><td class="num">2</td><td class="num">12 (n − 2)</td><td class="num">0</td><td class="num">12</td><td class="num">24</td><td class="num">36</td></tr>
+<tr><td>Centre</td><td class="num">1</td><td class="num">6 (n − 2)²</td><td class="num">0</td><td class="num">6</td><td class="num">24</td><td class="num">54</td></tr>
+<tr><td><strong>All</strong></td><td class="num"></td><td class="num">n³ − (n − 2)³</td><td class="num"><strong>8</strong></td><td class="num"><strong>26</strong></td><td class="num"><strong>56</strong></td><td class="num"><strong>98</strong></td></tr>
+</table></div>
+
+<div class="note"><p><strong>Is this prior knowledge?</strong> Only of the puzzle's rules: which stickers sit on one brick and which bricks a turn moves. The network gets no strategy, no stages and no known move sequences.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="token">2. A brick as a token</h2>
+
+<p class="file"><code>CubeLayout</code> in <code>src/games/ncube.rs</code></p>
+<p>Each brick becomes one token of 87 numbers: a table of 6 sides × 6 colours, and its position. A side on which the brick has no sticker leaves its row empty.</p>
+<figure>
+<svg class="d" viewBox="0 0 900 262" role="img" aria-label="The token of the corner brick with the colours of U, R and F, sitting in its own corner. At home, each colour faces its own side, so the three ones lie on the diagonal of the side by colour table. Twisted in place, the ones leave the diagonal while the position part of the token stays the same."><text class="h" x="128" y="26" text-anchor="middle">home</text><text class="m" x="76" y="54" text-anchor="middle">U</text><text class="m" x="48" y="77" text-anchor="middle">U</text><rect class="ac" x="64" y="62" width="22" height="22" rx="3"/><text class="m" x="75" y="77" text-anchor="middle">1</text><rect class="bx2" x="88" y="62" width="22" height="22" rx="3"/><rect class="bx2" x="112" y="62" width="22" height="22" rx="3"/><rect class="bx2" x="136" y="62" width="22" height="22" rx="3"/><rect class="bx2" x="160" y="62" width="22" height="22" rx="3"/><rect class="bx2" x="184" y="62" width="22" height="22" rx="3"/><text class="m" x="100" y="54" text-anchor="middle">D</text><text class="m" x="48" y="101" text-anchor="middle">D</text><rect class="bx2" x="64" y="86" width="22" height="22" rx="3"/><rect class="okb" x="88" y="86" width="22" height="22" rx="3"/><rect class="bx2" x="112" y="86" width="22" height="22" rx="3"/><rect class="bx2" x="136" y="86" width="22" height="22" rx="3"/><rect class="bx2" x="160" y="86" width="22" height="22" rx="3"/><rect class="bx2" x="184" y="86" width="22" height="22" rx="3"/><text class="m" x="124" y="54" text-anchor="middle">L</text><text class="m" x="48" y="125" text-anchor="middle">L</text><rect class="bx2" x="64" y="110" width="22" height="22" rx="3"/><rect class="bx2" x="88" y="110" width="22" height="22" rx="3"/><rect class="okb" x="112" y="110" width="22" height="22" rx="3"/><rect class="bx2" x="136" y="110" width="22" height="22" rx="3"/><rect class="bx2" x="160" y="110" width="22" height="22" rx="3"/><rect class="bx2" x="184" y="110" width="22" height="22" rx="3"/><text class="m" x="148" y="54" text-anchor="middle">R</text><text class="m" x="48" y="149" text-anchor="middle">R</text><rect class="bx2" x="64" y="134" width="22" height="22" rx="3"/><rect class="bx2" x="88" y="134" width="22" height="22" rx="3"/><rect class="bx2" x="112" y="134" width="22" height="22" rx="3"/><rect class="ac" x="136" y="134" width="22" height="22" rx="3"/><text class="m" x="147" y="149" text-anchor="middle">1</text><rect class="bx2" x="160" y="134" width="22" height="22" rx="3"/><rect class="bx2" x="184" y="134" width="22" height="22" rx="3"/><text class="m" x="172" y="54" text-anchor="middle">F</text><text class="m" x="48" y="173" text-anchor="middle">F</text><rect class="bx2" x="64" y="158" width="22" height="22" rx="3"/><rect class="bx2" x="88" y="158" width="22" height="22" rx="3"/><rect class="bx2" x="112" y="158" width="22" height="22" rx="3"/><rect class="bx2" x="136" y="158" width="22" height="22" rx="3"/><rect class="ac" x="160" y="158" width="22" height="22" rx="3"/><text class="m" x="171" y="173" text-anchor="middle">1</text><rect class="bx2" x="184" y="158" width="22" height="22" rx="3"/><text class="m" x="196" y="54" text-anchor="middle">B</text><text class="m" x="48" y="197" text-anchor="middle">B</text><rect class="bx2" x="64" y="182" width="22" height="22" rx="3"/><rect class="bx2" x="88" y="182" width="22" height="22" rx="3"/><rect class="bx2" x="112" y="182" width="22" height="22" rx="3"/><rect class="bx2" x="136" y="182" width="22" height="22" rx="3"/><rect class="bx2" x="160" y="182" width="22" height="22" rx="3"/><rect class="okb" x="184" y="182" width="22" height="22" rx="3"/><text class="s" x="136" y="40" text-anchor="middle">colour</text><text class="s" x="34" y="136" text-anchor="middle" transform="rotate(-90 34 136)">side it faces</text><text class="h" x="378" y="26" text-anchor="middle">twisted in place</text><text class="m" x="326" y="54" text-anchor="middle">U</text><text class="m" x="298" y="77" text-anchor="middle">U</text><rect class="okb" x="314" y="62" width="22" height="22" rx="3"/><rect class="bx2" x="338" y="62" width="22" height="22" rx="3"/><rect class="bx2" x="362" y="62" width="22" height="22" rx="3"/><rect class="bx2" x="386" y="62" width="22" height="22" rx="3"/><rect class="ac" x="410" y="62" width="22" height="22" rx="3"/><text class="m" x="421" y="77" text-anchor="middle">1</text><rect class="bx2" x="434" y="62" width="22" height="22" rx="3"/><text class="m" x="350" y="54" text-anchor="middle">D</text><text class="m" x="298" y="101" text-anchor="middle">D</text><rect class="bx2" x="314" y="86" width="22" height="22" rx="3"/><rect class="okb" x="338" y="86" width="22" height="22" rx="3"/><rect class="bx2" x="362" y="86" width="22" height="22" rx="3"/><rect class="bx2" x="386" y="86" width="22" height="22" rx="3"/><rect class="bx2" x="410" y="86" width="22" height="22" rx="3"/><rect class="bx2" x="434" y="86" width="22" height="22" rx="3"/><text class="m" x="374" y="54" text-anchor="middle">L</text><text class="m" x="298" y="125" text-anchor="middle">L</text><rect class="bx2" x="314" y="110" width="22" height="22" rx="3"/><rect class="bx2" x="338" y="110" width="22" height="22" rx="3"/><rect class="okb" x="362" y="110" width="22" height="22" rx="3"/><rect class="bx2" x="386" y="110" width="22" height="22" rx="3"/><rect class="bx2" x="410" y="110" width="22" height="22" rx="3"/><rect class="bx2" x="434" y="110" width="22" height="22" rx="3"/><text class="m" x="398" y="54" text-anchor="middle">R</text><text class="m" x="298" y="149" text-anchor="middle">R</text><rect class="ac" x="314" y="134" width="22" height="22" rx="3"/><text class="m" x="325" y="149" text-anchor="middle">1</text><rect class="bx2" x="338" y="134" width="22" height="22" rx="3"/><rect class="bx2" x="362" y="134" width="22" height="22" rx="3"/><rect class="okb" x="386" y="134" width="22" height="22" rx="3"/><rect class="bx2" x="410" y="134" width="22" height="22" rx="3"/><rect class="bx2" x="434" y="134" width="22" height="22" rx="3"/><text class="m" x="422" y="54" text-anchor="middle">F</text><text class="m" x="298" y="173" text-anchor="middle">F</text><rect class="bx2" x="314" y="158" width="22" height="22" rx="3"/><rect class="bx2" x="338" y="158" width="22" height="22" rx="3"/><rect class="bx2" x="362" y="158" width="22" height="22" rx="3"/><rect class="ac" x="386" y="158" width="22" height="22" rx="3"/><text class="m" x="397" y="173" text-anchor="middle">1</text><rect class="okb" x="410" y="158" width="22" height="22" rx="3"/><rect class="bx2" x="434" y="158" width="22" height="22" rx="3"/><text class="m" x="446" y="54" text-anchor="middle">B</text><text class="m" x="298" y="197" text-anchor="middle">B</text><rect class="bx2" x="314" y="182" width="22" height="22" rx="3"/><rect class="bx2" x="338" y="182" width="22" height="22" rx="3"/><rect class="bx2" x="362" y="182" width="22" height="22" rx="3"/><rect class="bx2" x="386" y="182" width="22" height="22" rx="3"/><rect class="bx2" x="410" y="182" width="22" height="22" rx="3"/><rect class="okb" x="434" y="182" width="22" height="22" rx="3"/><text class="s" x="386" y="40" text-anchor="middle">colour</text><text class="s" x="284" y="136" text-anchor="middle" transform="rotate(-90 284 136)">side it faces</text><text class="h" x="560" y="26" text-anchor="start">position: the same for both</text><text class="s" x="560" y="56" text-anchor="start">x (L to R)</text><rect class="bx2" x="560" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="578" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="596" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="614" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="632" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="650" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="668" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="686" y="64" width="16" height="16" rx="2"/><text class="s" x="560" y="94" text-anchor="start">low end, depth 0 to 7</text><rect class="ac" x="716" y="64" width="16" height="16" rx="2"/><text class="m" x="724" y="76" text-anchor="middle">1</text><rect class="bx2" x="734" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="752" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="770" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="788" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="806" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="824" y="64" width="16" height="16" rx="2"/><rect class="bx2" x="842" y="64" width="16" height="16" rx="2"/><text class="s" x="716" y="94" text-anchor="start">high end, depth 0 to 7</text><rect class="bx2" x="872" y="64" width="16" height="16" rx="2"/><text class="s" x="880" y="94" text-anchor="middle">mid</text><text class="s" x="560" y="114" text-anchor="start">y (D to U)</text><rect class="bx2" x="560" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="578" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="596" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="614" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="632" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="650" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="668" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="686" y="122" width="16" height="16" rx="2"/><text class="s" x="560" y="152" text-anchor="start">low end, depth 0 to 7</text><rect class="ac" x="716" y="122" width="16" height="16" rx="2"/><text class="m" x="724" y="134" text-anchor="middle">1</text><rect class="bx2" x="734" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="752" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="770" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="788" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="806" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="824" y="122" width="16" height="16" rx="2"/><rect class="bx2" x="842" y="122" width="16" height="16" rx="2"/><text class="s" x="716" y="152" text-anchor="start">high end, depth 0 to 7</text><rect class="bx2" x="872" y="122" width="16" height="16" rx="2"/><text class="s" x="880" y="152" text-anchor="middle">mid</text><text class="s" x="560" y="172" text-anchor="start">z (B to F)</text><rect class="bx2" x="560" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="578" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="596" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="614" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="632" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="650" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="668" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="686" y="180" width="16" height="16" rx="2"/><text class="s" x="560" y="210" text-anchor="start">low end, depth 0 to 7</text><rect class="ac" x="716" y="180" width="16" height="16" rx="2"/><text class="m" x="724" y="192" text-anchor="middle">1</text><rect class="bx2" x="734" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="752" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="770" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="788" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="806" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="824" y="180" width="16" height="16" rx="2"/><rect class="bx2" x="842" y="180" width="16" height="16" rx="2"/><text class="s" x="716" y="210" text-anchor="start">high end, depth 0 to 7</text><rect class="bx2" x="872" y="180" width="16" height="16" rx="2"/><text class="s" x="880" y="210" text-anchor="middle">mid</text><text class="s" x="50" y="240" text-anchor="start">Green diagonal: the colour faces its own side.</text><text class="s" x="560" y="240" text-anchor="start">36 numbers for the colours, 51 for the position.</text></svg>
+<figcaption>Figure 1. The corner brick with the colours of <code>U</code>, <code>R</code> and <code>F</code>, in its own corner. Its orientation shows in the colour table, its place in the position part.</figcaption>
+</figure>
+<ul>
+  <li><strong>"This colour faces its own side" is a single input,</strong> the diagonal of the table, and it means the same on every cube. A cube is solved exactly when every sticker lies on the diagonal.</li>
+  <li><strong>Bricks have no identity number.</strong> Corners and edges don't need one, since their colours and orientation tell them apart. Even the two same-coloured edge bricks of a 4×4×4 edge are not interchangeable: in the other's place, each shows its colours the wrong way round.</li>
+  <li><strong>Centre bricks of one colour really are interchangeable</strong> from n = 4 on. Without identities the network treats them as such by construction. The test <code>only_centre_bricks_are_interchangeable</code> checks both statements for n = 2 to 7.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="position">3. Positions that mean the same at every size</h2>
+
+<p>A brick's position is its layer on each of the three axes. A layer is named by its depth from the <em>nearer</em> end, and the middle layer of an odd cube is simply "the middle". So the outside and the middle of the cube have the same names at every size.</p>
+<figure>
+<svg class="d" viewBox="0 0 900 214" role="img" aria-label="Layers along one axis for the 2, 3, 4 and 5 cube. Each layer is named by its depth from the nearer end: low 0, low 1, high 1, high 0. The outermost layers are called low 0 and high 0 on every cube. The middle layer of the 3 and 5 cube is called middle."><text class="h" x="18" y="50" text-anchor="start">2³</text><rect class="ac" x="247.0" y="30" width="112" height="30" rx="6"/><text class="m" x="303.0" y="49" text-anchor="middle">low 0</text><rect class="ac" x="365.0" y="30" width="112" height="30" rx="6"/><text class="m" x="421.0" y="49" text-anchor="middle">high 0</text><text class="h" x="18" y="94" text-anchor="start">3³</text><rect class="ac" x="188.0" y="74" width="112" height="30" rx="6"/><text class="m" x="244.0" y="93" text-anchor="middle">low 0</text><rect class="wn" x="306.0" y="74" width="112" height="30" rx="6"/><text class="m" x="362.0" y="93" text-anchor="middle">middle</text><rect class="ac" x="424.0" y="74" width="112" height="30" rx="6"/><text class="m" x="480.0" y="93" text-anchor="middle">high 0</text><text class="h" x="18" y="138" text-anchor="start">4³</text><rect class="ac" x="129.0" y="118" width="112" height="30" rx="6"/><text class="m" x="185.0" y="137" text-anchor="middle">low 0</text><rect class="bx" x="247.0" y="118" width="112" height="30" rx="6"/><text class="m" x="303.0" y="137" text-anchor="middle">low 1</text><rect class="bx" x="365.0" y="118" width="112" height="30" rx="6"/><text class="m" x="421.0" y="137" text-anchor="middle">high 1</text><rect class="ac" x="483.0" y="118" width="112" height="30" rx="6"/><text class="m" x="539.0" y="137" text-anchor="middle">high 0</text><text class="h" x="18" y="182" text-anchor="start">5³</text><rect class="ac" x="70.0" y="162" width="112" height="30" rx="6"/><text class="m" x="126.0" y="181" text-anchor="middle">low 0</text><rect class="bx" x="188.0" y="162" width="112" height="30" rx="6"/><text class="m" x="244.0" y="181" text-anchor="middle">low 1</text><rect class="wn" x="306.0" y="162" width="112" height="30" rx="6"/><text class="m" x="362.0" y="181" text-anchor="middle">middle</text><rect class="bx" x="424.0" y="162" width="112" height="30" rx="6"/><text class="m" x="480.0" y="181" text-anchor="middle">high 1</text><rect class="ac" x="542.0" y="162" width="112" height="30" rx="6"/><text class="m" x="598.0" y="181" text-anchor="middle">high 0</text><text class="s" x="690" y="49" text-anchor="start">outermost layers: same name</text><text class="s" x="690" y="64" text-anchor="start">at every size</text><text class="s" x="690" y="93" text-anchor="start">middle layer: same on odd cubes</text><text class="s" x="690" y="137" text-anchor="start">inner layers (n ≥ 4)</text></svg>
+<figcaption>Figure 2. The layers along one axis. Per axis there are 8 depths for each end, enough up to n = 17, and one input for the middle: 3 × (8 + 8 + 1) = 51 position features (<code>POSITION_FEATURES</code>).</figcaption>
+</figure>
+<p>A corner is therefore "depth 0 on all three axes" on every cube. Every place of the 3×3×3 also exists on the 5×5×5, under the same name.</p>
+<div class="note"><p>Until December 23 the middle layer had no name of its own but both of its depths: "low 1 and high 1" on the 3×3×3, "low 2 and high 2" on the 5×5×5. The 2×2×2 and 3×3×3 results in <a href="#results">§8</a> come from that version. On these two cubes both versions can express exactly the same. The new name alone is no transfer: the network trained on the 3×3×3 is as weak on the 5×5×5 with it as before.</p></div>
+
+<!-- ============================================================ -->
+<h2 id="network">4. The network</h2>
+
+<p class="file"><code>AlphaZeroNetConfig::BrickNet</code> in <code>src/nn.rs</code> (candle) and <code>src/nn_tch.rs</code> (libtorch), with the same parameter names and shapes</p>
+<p>The network turns the table of brick tokens into two answers: how promising each move is, and how near the cube is to solved. It does so in five steps. The figure shows what the data looks like after each one, with the 3×3×3 as the example.</p>
+<figure>
+<svg class="d" viewBox="0 0 900 330" role="img" aria-label="The data after each step, for the 3 by 3 by 3. A table of 26 bricks with 87 numbers each. Step 1 translates each row into 64 numbers, row by row. Step 2 mixes all 26 rows into 32 mixtures of 64 numbers. Step 3 condenses the mixtures into one list of 512 numbers. Step 4 refines this list four times. Step 5 reads two answers from it: a score for each of the 12 moves, and one number for the distance."><rect class="bx2" x="40" y="62" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="75" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="88" width="112" height="11" rx="2"/><rect class="ac" x="40" y="101" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="114" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="127" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="140" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="153" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="166" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="179" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="192" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="205" width="112" height="11" rx="2"/><rect class="bx2" x="40" y="218" width="112" height="11" rx="2"/><text class="h" x="96" y="36" text-anchor="middle">brick tokens</text><text class="s" x="96" y="52" text-anchor="middle">87 numbers per brick</text><text class="s" x="28" y="146" text-anchor="middle" transform="rotate(-90 28 146)">26 bricks</text><line class="lna" x1="156" y1="106" x2="238" y2="106" marker-end="url(#arra)"/><circle class="ac" cx="197" cy="134" r="11"/><text class="h" x="197" y="138" text-anchor="middle">1</text><text class="s" x="197" y="162" text-anchor="middle">translate</text><text class="s" x="197" y="175" text-anchor="middle">each brick</text><rect class="bx2" x="242" y="62" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="75" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="88" width="84" height="11" rx="2"/><rect class="ac" x="242" y="101" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="114" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="127" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="140" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="153" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="166" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="179" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="192" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="205" width="84" height="11" rx="2"/><rect class="bx2" x="242" y="218" width="84" height="11" rx="2"/><text class="h" x="284" y="36" text-anchor="middle">translated bricks</text><text class="s" x="284" y="52" text-anchor="middle">64 numbers per brick</text><line class="lna" style="stroke-width:.9" x1="328" y1="67" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="80" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="93" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="106" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="119" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="132" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="145" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="158" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="171" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="184" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="197" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="210" x2="418" y2="137"/><line class="lna" style="stroke-width:.9" x1="328" y1="223" x2="418" y2="137"/><circle class="ac" cx="372" cy="254" r="11"/><text class="h" x="372" y="258" text-anchor="middle">2</text><text class="s" x="372" y="282" text-anchor="middle">mix all bricks</text><text class="s" x="372" y="295" text-anchor="middle">32 different ways</text><rect class="bx2" x="422" y="56" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="67" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="78" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="89" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="100" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="111" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="122" width="84" height="9" rx="2"/><rect class="ac" x="422" y="133" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="144" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="155" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="166" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="177" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="188" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="199" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="210" width="84" height="9" rx="2"/><rect class="bx2" x="422" y="221" width="84" height="9" rx="2"/><text class="h" x="464" y="36" text-anchor="middle">mixtures</text><text class="s" x="518" y="144" text-anchor="middle" transform="rotate(90 518 144)">32 mixtures, 64 numbers each</text><line class="ln" x1="530" y1="144" x2="592" y2="144" marker-end="url(#arr)"/><circle class="ac" cx="560" cy="166" r="11"/><text class="h" x="560" y="170" text-anchor="middle">3</text><text class="s" x="560" y="194" text-anchor="middle">condense</text><rect class="ac" x="596" y="56" width="26" height="176" rx="4"/><text class="h" x="609" y="36" text-anchor="middle">the whole cube</text><text class="s" x="609" y="50" text-anchor="middle">512 numbers</text><path class="ln" d="M598,238 C580,276 638,276 621,240" marker-end="url(#arr)"/><circle class="ac" cx="609" cy="284" r="11"/><text class="h" x="609" y="288" text-anchor="middle">4</text><text class="s" x="609" y="312" text-anchor="middle">refine, 4 times</text><line class="ln" x1="626" y1="102" x2="722" y2="78" marker-end="url(#arr)"/><line class="ln" x1="626" y1="186" x2="722" y2="208" marker-end="url(#arr)"/><circle class="ac" cx="676" cy="136" r="11"/><text class="h" x="676" y="140" text-anchor="middle">5</text><text class="s" x="676" y="164" text-anchor="middle">answer</text><rect class="okb" x="726" y="52" width="160" height="54" rx="6"/><text class="h" x="806" y="73" text-anchor="middle">12 scores</text><text class="s" x="806" y="90" text-anchor="middle">one per move</text><rect class="okb" x="726" y="182" width="160" height="54" rx="6"/><text class="h" x="806" y="203" text-anchor="middle">1 number</text><text class="s" x="806" y="220" text-anchor="middle">how near is solved?</text></svg>
+<figcaption>Figure 3. The brick network on the 3×3×3. Blue marks one brick through step 1, and one mixture made from all bricks in step 2. The drawing shows fewer rows than there are.</figcaption>
+</figure>
+
+<h3>What the numbers in the figure are</h3>
+<p>Some follow from the cube. The others are sizes we chose: they say how much room the network gets to write something down. More room can hold more knowledge but costs time. None of them has a deeper meaning, and other values would work too.</p>
+<div class="table-wrap"><table>
+<tr><th>Number</th><th>Where it comes from</th></tr>
+<tr><td>26</td><td>the bricks of the 3×3×3 (8 on the 2×2×2, 56 on the 4×4×4)</td></tr>
+<tr><td>87</td><td>one token: 36 for the colours + 51 for the position</td></tr>
+<tr><td>12</td><td>the moves of the 3×3×3</td></tr>
+<tr><td><strong>64</strong></td><td>chosen: how many numbers describe one brick inside the network</td></tr>
+<tr><td><strong>32</strong></td><td>chosen: how many different mixtures of the bricks are made</td></tr>
+<tr><td><strong>512</strong> and <strong>4</strong></td><td>chosen: how many numbers describe the whole cube, and how often they are refined; the same as in the small sticker network</td></tr>
+<tr><td><strong>128</strong></td><td>chosen: size of the intermediate step before each answer</td></tr>
+</table></div>
+
+<h3>Step 1: translate each brick (87 → 64)</h3>
+<p>A token is a plain description: mostly zeros and a few ones. The network translates it into 64 numbers of its own. Each of the 64 is a weighted sum of the 87 inputs, and negative results are set to 0. What the 64 numbers mean is not laid down anywhere; training finds what is useful. One of them might, for example, become large when a brick shows the right colour on top.</p>
+<p>Every brick goes through the <em>same</em> translation. The rows don't influence each other yet, and it doesn't matter how many there are.</p>
+
+<h3>Step 2: mix the bricks (26 rows → 32 rows)</h3>
+<p>Now the bricks come together. A mixture is a weighted sum of all 26 rows: some bricks count a lot, others hardly, and some are subtracted. There are 32 mixtures, each with its own weighting. One could look mainly at the top layer, another mainly at a single corner.</p>
+<p>How much a brick counts depends only on <em>where it sits</em>. A small helper network decides that: it gets the 51 position numbers of a place and returns 32 weights, one per mixture. <a href="#weights">§5</a> explains why this is the key to working at every size.</p>
+<p>After this step the table always has 32 rows, whether the cube has 8 bricks or 56. From here on, the cube's size no longer matters.</p>
+
+<h3>Step 3: condense (32 × 64 = 2048 → 512)</h3>
+<p>The 32 rows are written one after the other, which gives 2048 numbers. Weighted sums turn them into 512. This list describes the whole cube at once and no longer belongs to single bricks.</p>
+
+<h3>Step 4: refine (4 times, 512 → 512)</h3>
+<p>Most of the thinking happens here. Each of the four blocks looks at the 512 numbers, computes a correction and adds it. Adding instead of replacing keeps what was already known. This part is built exactly like the middle of the sticker network (<code>ResMlp</code>).</p>
+
+<h3>Step 5: two answers</h3>
+<ul>
+  <li><strong>How near is solved?</strong> 512 → 128 → 1 number. The higher, the fewer moves are left.</li>
+  <li><strong>Which move?</strong> The 512 numbers become 128, which describe what kind of turn is wanted now. A second small helper network describes every possible turn with 128 numbers as well, from the position of its layer and its direction. The better the two lists match, the higher the score of that move. (To compare, they are multiplied number by number and added up.)</li>
+</ul>
+<p>So the moves need no fixed list either: a new layer on a bigger cube has a position, and from that the helper network can describe its turns.</p>
+
+<h3>All learned parts</h3>
+<div class="table-wrap"><table>
+<tr><th>Step</th><th>Layer in the code</th><th>Shape</th><th class="num">Parameters</th></tr>
+<tr><td>1</td><td><code>colors_fc</code> + <code>position_fc</code>, added, then <code>brick_norm</code>, ReLU</td><td>36 → 64 and 51 → 64, per brick</td><td class="num">5,824</td></tr>
+<tr><td>2</td><td><code>filter_fc1</code>, ReLU, <code>filter_fc2</code> (first helper network)</td><td>51 → 64 → 32, per brick position</td><td class="num">5,408</td></tr>
+<tr><td>3</td><td><code>input_fc</code> + <code>input_norm</code>, ReLU</td><td>2048 → 512</td><td class="num">1,050,112</td></tr>
+<tr><td>4</td><td>4 × residual block (as in <code>ResMlp</code>)</td><td>512 → 512 → 512</td><td class="num">4 × 527,360</td></tr>
+<tr><td>5, move</td><td><code>policy_fc1</code>, ReLU</td><td>512 → 128</td><td class="num">65,664</td></tr>
+<tr><td>5, move</td><td><code>layer_fc1</code>, ReLU, <code>layer_fc2</code> (second helper network, zero-initialized)</td><td>51 → 64 → 2 × 128, per layer position</td><td class="num">19,968</td></tr>
+<tr><td>5, distance</td><td><code>value_fc1</code>, ReLU, <code>value_fc2</code> (zero-initialized), <code>tanh</code></td><td>512 → 128 → 1</td><td class="num">65,793</td></tr>
+<tr><td><strong>Total</strong></td><td></td><td>the same at every n</td><td class="num"><strong>3,322,209</strong></td></tr>
+</table></div>
+
+<p>No shape in this table contains the number of bricks or moves. That is why the weights fit every cube size. The 64 inside the two helper networks (<code>POSITION_HIDDEN</code>) is a size of its own and only happens to equal the 64 of step 1. The preset <code>AlphaZeroNetConfig::bricks(n)</code> has the same sizes for every n on purpose; otherwise weights could not move between cubes.</p>
+
+<!-- ============================================================ -->
+<h2 id="weights">5. Weights computed from positions</h2>
+
+<p>This is the core of the design. It answers two questions: how much does each brick count in a mixture (step 2), and how does a turn get its score (step 5)?</p>
+
+<h3>The problem: a table has no entry for new places</h3>
+<p>Every network multiplies its inputs by learned <em>weights</em>: numbers that say how much an input counts. The sticker network stores them in a table, one row per place:</p>
+<pre><code>place on the cube      weight
+sticker 17              0.8
+sticker 18             −0.3
+…
+sticker 53              1.1
+sticker 54              ?      the 3×3×3 ends at sticker 53: a bigger cube finds no entry</code></pre>
+<p>On a bigger cube there are places the table doesn't have. And even "sticker 17" is somewhere else there, so the entries it does have are wrong too.</p>
+
+<h3>The idea: a formula instead of a table</h3>
+<p>The brick network doesn't store the weights. It stores a small <em>helper network</em> that computes them. You give it a place and it answers with the weight:</p>
+<pre><code>helper("right end, high end, front end")   →  weight of a brick in that corner
+helper("right end, middle, front end")     →  weight of a brick on that edge
+helper("right end, 2nd layer, front end")  →  weight of a place that only bigger cubes have</code></pre>
+<p>What is learned is the formula, not the single weights. A formula can be asked about any place, including one it has never seen.</p>
+
+<h3>One place, step by step</h3>
+<p>Take the brick in the middle of the top front edge of the 3×3×3.</p>
+<ol>
+  <li><strong>Its place as numbers.</strong> The 51 position numbers from <a href="#position">§3</a>: three of them are 1 ("middle" from left to right, "high end, depth 0" from bottom to top, "high end, depth 0" from back to front), the rest are 0.</li>
+  <li><strong>The helper network computes.</strong> 51 → 64 → 32: it first forms 64 intermediate numbers, sets negative ones to 0, and turns them into 32. The intermediate step lets it treat combinations differently: a corner isn't just "top" plus "front" plus "right".</li>
+  <li><strong>The answer: 32 weights,</strong> one for each of the 32 mixtures. For mixture number 27 of our trained network it is 2.8: this brick counts a lot there.</li>
+</ol>
+<p>This is repeated for all 26 places. Then the mixtures can be made. Each is a sum over the bricks, always "weight of the place × the 64 numbers of the brick that sits there now":</p>
+<pre><code>mixture 27  =  (  2.8 × brick now at the top front edge
+                1.4 × brick now at the top left edge
+               −1.2 × brick now at the top back right corner
+                 …  )  /  √26</code></pre>
+<p>The weights belong to the <em>places</em> and are the same for every scramble. The bricks change places, and so the result changes. (Dividing by the square root of the number of bricks keeps the result at a similar size on every cube.)</p>
+
+<figure>
+<svg class="d" viewBox="0 0 900 400" role="img" aria-label="The weights of one mixture. On the 3 by 3 by 3, drawn layer by layer, every brick has a weight between about minus one and plus three. Below, the weights the same helper network gives for the 4 by 4 by 4."><text class="h" x="20" y="22" text-anchor="start">3×3×3: learned from training on it</text><text class="s" x="83.0" y="48" text-anchor="middle">top</text><rect class="bx2" x="20" y="56" width="40" height="40" rx="3"/><rect x="20" y="56" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.30"/><text class="m" x="40.0" y="80.0" text-anchor="middle">−1.1</text><rect class="bx2" x="62" y="56" width="40" height="40" rx="3"/><rect x="62" y="56" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.02"/><text class="m" x="82.0" y="80.0" text-anchor="middle">+0.1</text><rect class="bx2" x="104" y="56" width="40" height="40" rx="3"/><rect x="104" y="56" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.32"/><text class="m" x="124.0" y="80.0" text-anchor="middle">−1.2</text><rect class="bx2" x="20" y="98" width="40" height="40" rx="3"/><rect x="20" y="98" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.37"/><text class="m" x="40.0" y="122.0" text-anchor="middle">+1.4</text><rect class="bx2" x="62" y="98" width="40" height="40" rx="3"/><rect x="62" y="98" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.10"/><text class="m" x="82.0" y="122.0" text-anchor="middle">−0.4</text><rect class="bx2" x="104" y="98" width="40" height="40" rx="3"/><rect x="104" y="98" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.11"/><text class="m" x="124.0" y="122.0" text-anchor="middle">−0.4</text><rect class="bx2" x="20" y="140" width="40" height="40" rx="3"/><rect x="20" y="140" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.17"/><text class="m" x="40.0" y="164.0" text-anchor="middle">−0.6</text><rect class="bx2" x="62" y="140" width="40" height="40" rx="3"/><rect x="62" y="140" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.75"/><text class="m" x="82.0" y="164.0" text-anchor="middle">+2.8</text><rect class="bx2" x="104" y="140" width="40" height="40" rx="3"/><rect x="104" y="140" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.24"/><text class="m" x="124.0" y="164.0" text-anchor="middle">−0.9</text><text class="s" x="235.0" y="48" text-anchor="middle">middle</text><rect class="bx2" x="172" y="56" width="40" height="40" rx="3"/><rect x="172" y="56" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.10"/><text class="m" x="192.0" y="80.0" text-anchor="middle">−0.4</text><rect class="bx2" x="214" y="56" width="40" height="40" rx="3"/><rect x="214" y="56" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.00"/><text class="m" x="234.0" y="80.0" text-anchor="middle">0.0</text><rect class="bx2" x="256" y="56" width="40" height="40" rx="3"/><rect x="256" y="56" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.03"/><text class="m" x="276.0" y="80.0" text-anchor="middle">−0.1</text><rect class="bx2" x="172" y="98" width="40" height="40" rx="3"/><rect x="172" y="98" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.00"/><text class="m" x="192.0" y="122.0" text-anchor="middle">0.0</text><rect x="214" y="98" width="40" height="40" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect class="bx2" x="256" y="98" width="40" height="40" rx="3"/><rect x="256" y="98" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.03"/><text class="m" x="276.0" y="122.0" text-anchor="middle">−0.1</text><rect class="bx2" x="172" y="140" width="40" height="40" rx="3"/><rect x="172" y="140" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.13"/><text class="m" x="192.0" y="164.0" text-anchor="middle">−0.5</text><rect class="bx2" x="214" y="140" width="40" height="40" rx="3"/><rect x="214" y="140" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.04"/><text class="m" x="234.0" y="164.0" text-anchor="middle">−0.1</text><rect class="bx2" x="256" y="140" width="40" height="40" rx="3"/><rect x="256" y="140" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.09"/><text class="m" x="276.0" y="164.0" text-anchor="middle">+0.3</text><text class="s" x="387.0" y="48" text-anchor="middle">bottom</text><rect class="bx2" x="324" y="56" width="40" height="40" rx="3"/><rect x="324" y="56" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.29"/><text class="m" x="344.0" y="80.0" text-anchor="middle">−1.1</text><rect class="bx2" x="366" y="56" width="40" height="40" rx="3"/><rect x="366" y="56" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.10"/><text class="m" x="386.0" y="80.0" text-anchor="middle">−0.4</text><rect class="bx2" x="408" y="56" width="40" height="40" rx="3"/><rect x="408" y="56" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.10"/><text class="m" x="428.0" y="80.0" text-anchor="middle">+0.4</text><rect class="bx2" x="324" y="98" width="40" height="40" rx="3"/><rect x="324" y="98" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.26"/><text class="m" x="344.0" y="122.0" text-anchor="middle">+1.0</text><rect class="bx2" x="366" y="98" width="40" height="40" rx="3"/><rect x="366" y="98" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.14"/><text class="m" x="386.0" y="122.0" text-anchor="middle">−0.5</text><rect class="bx2" x="408" y="98" width="40" height="40" rx="3"/><rect x="408" y="98" width="40" height="40" rx="3" style="fill:var(--warn);fill-opacity:0.00"/><text class="m" x="428.0" y="122.0" text-anchor="middle">0.0</text><rect class="bx2" x="324" y="140" width="40" height="40" rx="3"/><rect x="324" y="140" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.18"/><text class="m" x="344.0" y="164.0" text-anchor="middle">+0.7</text><rect class="bx2" x="366" y="140" width="40" height="40" rx="3"/><rect x="366" y="140" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.09"/><text class="m" x="386.0" y="164.0" text-anchor="middle">+0.3</text><rect class="bx2" x="408" y="140" width="40" height="40" rx="3"/><rect x="408" y="140" width="40" height="40" rx="3" style="fill:var(--accent);fill-opacity:0.20"/><text class="m" x="428.0" y="164.0" text-anchor="middle">+0.8</text><text class="h" x="20" y="222" text-anchor="start">4×4×4: what the same helper network answers, without any 4×4×4 training</text><text class="s" x="88.0" y="248" text-anchor="middle">top</text><rect class="bx2" x="20" y="256" width="32" height="32" rx="3"/><rect x="20" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.30"/><text class="m" x="36.0" y="276.0" text-anchor="middle">−1.1</text><rect class="bx2" x="54" y="256" width="32" height="32" rx="3"/><rect x="54" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.09"/><text class="m" x="70.0" y="276.0" text-anchor="middle">−0.3</text><rect class="bx2" x="88" y="256" width="32" height="32" rx="3"/><rect x="88" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.10"/><text class="m" x="104.0" y="276.0" text-anchor="middle">−0.4</text><rect class="bx2" x="122" y="256" width="32" height="32" rx="3"/><rect x="122" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.32"/><text class="m" x="138.0" y="276.0" text-anchor="middle">−1.2</text><rect class="bx2" x="20" y="290" width="32" height="32" rx="3"/><rect x="20" y="290" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.12"/><text class="m" x="36.0" y="310.0" text-anchor="middle">+0.4</text><rect class="bx2" x="54" y="290" width="32" height="32" rx="3"/><rect x="54" y="290" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.08"/><text class="m" x="70.0" y="310.0" text-anchor="middle">+0.3</text><rect class="bx2" x="88" y="290" width="32" height="32" rx="3"/><rect x="88" y="290" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.02"/><text class="m" x="104.0" y="310.0" text-anchor="middle">+0.1</text><rect class="bx2" x="122" y="290" width="32" height="32" rx="3"/><rect x="122" y="290" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.17"/><text class="m" x="138.0" y="310.0" text-anchor="middle">−0.6</text><rect class="bx2" x="20" y="324" width="32" height="32" rx="3"/><rect x="20" y="324" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.17"/><text class="m" x="36.0" y="344.0" text-anchor="middle">+0.6</text><rect class="bx2" x="54" y="324" width="32" height="32" rx="3"/><rect x="54" y="324" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.13"/><text class="m" x="70.0" y="344.0" text-anchor="middle">+0.5</text><rect class="bx2" x="88" y="324" width="32" height="32" rx="3"/><rect x="88" y="324" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.05"/><text class="m" x="104.0" y="344.0" text-anchor="middle">+0.2</text><rect class="bx2" x="122" y="324" width="32" height="32" rx="3"/><rect x="122" y="324" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.20"/><text class="m" x="138.0" y="344.0" text-anchor="middle">−0.7</text><rect class="bx2" x="20" y="358" width="32" height="32" rx="3"/><rect x="20" y="358" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.17"/><text class="m" x="36.0" y="378.0" text-anchor="middle">−0.6</text><rect class="bx2" x="54" y="358" width="32" height="32" rx="3"/><rect x="54" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.46"/><text class="m" x="70.0" y="378.0" text-anchor="middle">+1.7</text><rect class="bx2" x="88" y="358" width="32" height="32" rx="3"/><rect x="88" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.40"/><text class="m" x="104.0" y="378.0" text-anchor="middle">+1.5</text><rect class="bx2" x="122" y="358" width="32" height="32" rx="3"/><rect x="122" y="358" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.24"/><text class="m" x="138.0" y="378.0" text-anchor="middle">−0.9</text><text class="s" x="250.0" y="248" text-anchor="middle">layer 2</text><rect class="bx2" x="182" y="256" width="32" height="32" rx="3"/><rect x="182" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.24"/><text class="m" x="198.0" y="276.0" text-anchor="middle">−0.9</text><rect class="bx2" x="216" y="256" width="32" height="32" rx="3"/><rect x="216" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.00"/><text class="m" x="232.0" y="276.0" text-anchor="middle">0.0</text><rect class="bx2" x="250" y="256" width="32" height="32" rx="3"/><rect x="250" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.10"/><text class="m" x="266.0" y="276.0" text-anchor="middle">−0.4</text><rect class="bx2" x="284" y="256" width="32" height="32" rx="3"/><rect x="284" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.07"/><text class="m" x="300.0" y="276.0" text-anchor="middle">−0.3</text><rect class="bx2" x="182" y="290" width="32" height="32" rx="3"/><rect x="182" y="290" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.05"/><text class="m" x="198.0" y="310.0" text-anchor="middle">+0.2</text><rect x="216" y="290" width="32" height="32" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect x="250" y="290" width="32" height="32" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect class="bx2" x="284" y="290" width="32" height="32" rx="3"/><rect x="284" y="290" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.02"/><text class="m" x="300.0" y="310.0" text-anchor="middle">−0.1</text><rect class="bx2" x="182" y="324" width="32" height="32" rx="3"/><rect x="182" y="324" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.01"/><text class="m" x="198.0" y="344.0" text-anchor="middle">0.0</text><rect x="216" y="324" width="32" height="32" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect x="250" y="324" width="32" height="32" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect class="bx2" x="284" y="324" width="32" height="32" rx="3"/><rect x="284" y="324" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.08"/><text class="m" x="300.0" y="344.0" text-anchor="middle">−0.3</text><rect class="bx2" x="182" y="358" width="32" height="32" rx="3"/><rect x="182" y="358" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.08"/><text class="m" x="198.0" y="378.0" text-anchor="middle">−0.3</text><rect class="bx2" x="216" y="358" width="32" height="32" rx="3"/><rect x="216" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.02"/><text class="m" x="232.0" y="378.0" text-anchor="middle">+0.1</text><rect class="bx2" x="250" y="358" width="32" height="32" rx="3"/><rect x="250" y="358" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.04"/><text class="m" x="266.0" y="378.0" text-anchor="middle">−0.2</text><rect class="bx2" x="284" y="358" width="32" height="32" rx="3"/><rect x="284" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.05"/><text class="m" x="300.0" y="378.0" text-anchor="middle">+0.2</text><text class="s" x="412.0" y="248" text-anchor="middle">layer 3</text><rect class="bx2" x="344" y="256" width="32" height="32" rx="3"/><rect x="344" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.14"/><text class="m" x="360.0" y="276.0" text-anchor="middle">−0.5</text><rect class="bx2" x="378" y="256" width="32" height="32" rx="3"/><rect x="378" y="256" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.04"/><text class="m" x="394.0" y="276.0" text-anchor="middle">+0.1</text><rect class="bx2" x="412" y="256" width="32" height="32" rx="3"/><rect x="412" y="256" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.02"/><text class="m" x="428.0" y="276.0" text-anchor="middle">+0.1</text><rect class="bx2" x="446" y="256" width="32" height="32" rx="3"/><rect x="446" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.01"/><text class="m" x="462.0" y="276.0" text-anchor="middle">0.0</text><rect class="bx2" x="344" y="290" width="32" height="32" rx="3"/><rect x="344" y="290" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.00"/><text class="m" x="360.0" y="310.0" text-anchor="middle">0.0</text><rect x="378" y="290" width="32" height="32" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect x="412" y="290" width="32" height="32" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect class="bx2" x="446" y="290" width="32" height="32" rx="3"/><rect x="446" y="290" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.03"/><text class="m" x="462.0" y="310.0" text-anchor="middle">−0.1</text><rect class="bx2" x="344" y="324" width="32" height="32" rx="3"/><rect x="344" y="324" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.06"/><text class="m" x="360.0" y="344.0" text-anchor="middle">−0.2</text><rect x="378" y="324" width="32" height="32" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect x="412" y="324" width="32" height="32" rx="3" fill="none" stroke="var(--line)" stroke-dasharray="3 3"/><rect class="bx2" x="446" y="324" width="32" height="32" rx="3"/><rect x="446" y="324" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.01"/><text class="m" x="462.0" y="344.0" text-anchor="middle">0.0</text><rect class="bx2" x="344" y="358" width="32" height="32" rx="3"/><rect x="344" y="358" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.06"/><text class="m" x="360.0" y="378.0" text-anchor="middle">−0.2</text><rect class="bx2" x="378" y="358" width="32" height="32" rx="3"/><rect x="378" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.12"/><text class="m" x="394.0" y="378.0" text-anchor="middle">+0.4</text><rect class="bx2" x="412" y="358" width="32" height="32" rx="3"/><rect x="412" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.04"/><text class="m" x="428.0" y="378.0" text-anchor="middle">+0.1</text><rect class="bx2" x="446" y="358" width="32" height="32" rx="3"/><rect x="446" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.09"/><text class="m" x="462.0" y="378.0" text-anchor="middle">+0.3</text><text class="s" x="574.0" y="248" text-anchor="middle">bottom</text><rect class="bx2" x="506" y="256" width="32" height="32" rx="3"/><rect x="506" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.29"/><text class="m" x="522.0" y="276.0" text-anchor="middle">−1.1</text><rect class="bx2" x="540" y="256" width="32" height="32" rx="3"/><rect x="540" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.09"/><text class="m" x="556.0" y="276.0" text-anchor="middle">−0.3</text><rect class="bx2" x="574" y="256" width="32" height="32" rx="3"/><rect x="574" y="256" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.09"/><text class="m" x="590.0" y="276.0" text-anchor="middle">−0.3</text><rect class="bx2" x="608" y="256" width="32" height="32" rx="3"/><rect x="608" y="256" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.10"/><text class="m" x="624.0" y="276.0" text-anchor="middle">+0.4</text><rect class="bx2" x="506" y="290" width="32" height="32" rx="3"/><rect x="506" y="290" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.17"/><text class="m" x="522.0" y="310.0" text-anchor="middle">+0.6</text><rect class="bx2" x="540" y="290" width="32" height="32" rx="3"/><rect x="540" y="290" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.00"/><text class="m" x="556.0" y="310.0" text-anchor="middle">0.0</text><rect class="bx2" x="574" y="290" width="32" height="32" rx="3"/><rect x="574" y="290" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.03"/><text class="m" x="590.0" y="310.0" text-anchor="middle">+0.1</text><rect class="bx2" x="608" y="290" width="32" height="32" rx="3"/><rect x="608" y="290" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.01"/><text class="m" x="624.0" y="310.0" text-anchor="middle">0.0</text><rect class="bx2" x="506" y="324" width="32" height="32" rx="3"/><rect x="506" y="324" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.16"/><text class="m" x="522.0" y="344.0" text-anchor="middle">+0.6</text><rect class="bx2" x="540" y="324" width="32" height="32" rx="3"/><rect x="540" y="324" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.05"/><text class="m" x="556.0" y="344.0" text-anchor="middle">−0.2</text><rect class="bx2" x="574" y="324" width="32" height="32" rx="3"/><rect x="574" y="324" width="32" height="32" rx="3" style="fill:var(--warn);fill-opacity:0.00"/><text class="m" x="590.0" y="344.0" text-anchor="middle">0.0</text><rect class="bx2" x="608" y="324" width="32" height="32" rx="3"/><rect x="608" y="324" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.08"/><text class="m" x="624.0" y="344.0" text-anchor="middle">+0.3</text><rect class="bx2" x="506" y="358" width="32" height="32" rx="3"/><rect x="506" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.18"/><text class="m" x="522.0" y="378.0" text-anchor="middle">+0.7</text><rect class="bx2" x="540" y="358" width="32" height="32" rx="3"/><rect x="540" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.09"/><text class="m" x="556.0" y="378.0" text-anchor="middle">+0.3</text><rect class="bx2" x="574" y="358" width="32" height="32" rx="3"/><rect x="574" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.18"/><text class="m" x="590.0" y="378.0" text-anchor="middle">+0.7</text><rect class="bx2" x="608" y="358" width="32" height="32" rx="3"/><rect x="608" y="358" width="32" height="32" rx="3" style="fill:var(--accent);fill-opacity:0.20"/><text class="m" x="624.0" y="378.0" text-anchor="middle">+0.8</text><text class="s" x="520" y="80" text-anchor="start">Each table is one layer, seen from above;</text><text class="s" x="520" y="96" text-anchor="start">the bottom row is the front.</text><text class="s" x="520" y="118" text-anchor="start">Blue: the brick is added. Orange: it is subtracted.</text><text class="s" x="520" y="134" text-anchor="start">Pale: it hardly counts.</text></svg>
+<figcaption>Figure 4. The weights of one real mixture from the network trained on the 3×3×3 for an hour. The dashed places are inside the cube and have no brick.</figcaption>
+</figure>
+<p>The pattern has no simple meaning such as "the top layer", and that is normal: training looks for mixtures that are useful together, not for ones we can read. The lower half shows what matters here. The helper network gives an answer for every place of the 4×4×4 without having seen one.</p>
+
+<h3>The same for the moves</h3>
+<p>The sticker network has a fixed row of weights per move, so a bigger cube's new moves have none. Here a second helper network computes them. It is asked about a <em>layer</em> and answers with 128 numbers for each of its two directions:</p>
+<pre><code>score of a turn  =  (128 numbers: what the cube needs now)  ×  (128 numbers: what this turn is like)
+                     from the 512 numbers of step 4              from the position of the layer</code></pre>
+<p>"×" means: multiply number by number and add everything up. If both lists are large in the same places, the score is high.</p>
+
+<h3>How the helper networks learn</h3>
+<p>They have no training of their own. When the whole network errs, the correction is passed back through all steps, including the weights, to the formula that computed them. That has a consequence that a table doesn't have: <strong>correcting the formula for one place also changes its answers for similar places.</strong></p>
+<ul>
+  <li>This is the reason to hope for transfer. What is learned at the outer layers of one cube is there at once for the outer layers of all cubes.</li>
+  <li>It is also the reason for forgetting. If the network then trains only on a bigger cube, the formula is bent to fit that one, and the answers for the smaller cube change with it.</li>
+</ul>
+
+<div class="note"><p><strong>What it doesn't guarantee.</strong> The formula gives an answer for every new place, but not necessarily a good one. With layers of a kind it never trained on, it is guessing. How well that works has to be measured (<a href="#results">§8</a>).</p></div>
+
+<h3>Two practical points</h3>
+<ul>
+  <li><strong>It costs almost nothing.</strong> The weights depend on the cube's size, not on the scramble, so they are computed once for a whole batch of positions.</li>
+  <li><strong>Why not simply average over the bricks?</strong> The first version did, and it was clearly worse. An average says what kinds of bricks there are but blurs which one is where, and on a cube that is what matters (<a href="#rejected">§9</a>).</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="moves">6. Moves</h2>
+
+<p>A move turns one layer by a quarter turn. An n-cube has n layers on each of its 3 axes, and each turns in 2 directions: 3 × n × 2 = <strong>6 n turns</strong>.</p>
+<h3>Every size describes a turn in the same way</h3>
+<p>The network doesn't know moves by their number in a list. It gets the position of the layer (<a href="#position">§3</a>) and the direction. "The top layer, clockwise" is the same description on the 2×2×2 and on the 15×15×15, and gets its score from the same formula (<a href="#weights">§5</a>). The sizes differ only in <em>which</em> turns are on offer:</p>
+<div class="table-wrap"><table>
+<tr><th>Cube</th><th class="num">Turns that exist (6 n)</th><th class="num">Turns on offer</th><th>Left out</th></tr>
+<tr><td>2³</td><td class="num">12</td><td class="num">6</td><td><code>D</code>, <code>L</code>, <code>B</code>: they do the same as <code>U</code>, <code>R</code>, <code>F</code></td></tr>
+<tr><td>3³</td><td class="num">18</td><td class="num">12</td><td>the 3 middle layers: customary, each equals two face turns (all 18 with <code>slices=1</code>)</td></tr>
+<tr><td>n ≥ 4</td><td class="num">6 n</td><td class="num">6 n</td><td>nothing</td></tr>
+</table></div>
+
+<ul>
+  <li><strong>2×2×2:</strong> turn the bottom layer, then turn the whole cube back in your hand. Now the bottom is where it was and the top has turned instead. So <code>D</code> and <code>U</code> give the same cube, and 6 of the 12 turns are duplicates.</li>
+  <li><strong>3×3×3:</strong> a middle layer is a real turn of its own, but people count it as two, because turning both outer layers the other way gives the same cube. A network trained that way never practises middle layers, and the next cube that has one is the 5×5×5. So there is a second version with all 18 turns, <code>SliceCube3</code>, in which a middle turn is one move. Mixed training always uses it (<a href="#sizes">§7</a>). Solution lengths and scores of the two versions can't be compared.</li>
+</ul>
+<h3>Turning the whole cube doesn't count</h3>
+<p>A solved cube held upside down is still solved. To keep that from being a second solved position, the program holds one layer per axis still: the middle layer on odd cubes, <code>D</code>, <code>L</code> and <code>B</code> on even ones. From n = 4 on, these layers can be turned too. The program then turns all <em>other</em> layers on the axis the other way, which is the same cube seen from another side. It counts as one move.</p>
+<h3>Showing a solution to a person</h3>
+<p>Whoever turns a held layer in their hand sees a cube that is rotated compared with the program's. The letters of all following moves would then point at the wrong layers. So these turns must be shown as what the program does, in the official (WCA) notation, where <code>3Uw</code> turns the three upper layers together:</p>
+<div class="table-wrap"><table>
+<tr><th>Cube</th><th>Program</th><th>Shown as</th></tr>
+<tr><td>3³</td><td><code>2U</code></td><td><code>U' D</code></td></tr>
+<tr><td>4³</td><td><code>D</code></td><td><code>3Uw</code></td></tr>
+<tr><td>5³</td><td><code>3U</code></td><td><code>Uw' Dw</code></td></tr>
+</table></div>
+
+<p>All other turns keep their names. This translation isn't built yet: the app only offers the 2×2×2 and the 12-turn 3×3×3, whose solutions have no such turns.</p>
+
+<!-- ============================================================ -->
+<h2 id="sizes">7. One set of weights for all sizes</h2>
+
+<p>The checkpoint records the size it was trained on. <code>AlphaZeroNetConfig::for_cube(n)</code> turns that configuration into the one for another size, and the weights load as they are. The test <code>brick_net_weights_fit_every_cube_size</code> trains on the 2×2×2, loads the result into the sizes 2 to 5 and compares both backends.</p>
+<pre><code># learn the 2x2x2, then continue on the 3x3x3 from there
+cargo run --release --features metal,tch --example train_rubiks -- cube=2 net=bricks save=cube2_bricks minutes=10
+cargo run --release --features metal,tch --example train_rubiks -- cube=3 net=bricks save=cube3_from2 \
+    init=cube2_bricks.safetensors minutes=60</code></pre>
+<p>Loading only means that the weights fit. Whether they help is a question for experiments.</p>
+<h3>Practising several sizes at once</h3>
+<p>Trained on one size only, the network forgets the others. With <code>mix=</code> it practises them alongside: each size gets its share of the self-play games, the training steps and the replay buffer. It stays one network with one optimizer. Every training step uses positions of one size, drawn at random by the shares, so the sizes are shuffled finely.</p>
+<pre><code># 4x4x4, with 15% practice each on the 2x2x2 and 3x3x3
+cargo run --release --features metal,tch --example train_rubiks -- cube=4 net=bricks mix=2:0.15,3:0.15 \
+    save=cube4_mix init=cube3_mix.safetensors minutes=60</code></pre>
+<p>Each size has its own replay buffer file (<code>name.cube2.buffer</code>), and a run started from another network takes over the buffers of the sizes it shares with it. Mixed training needs libtorch.</p>
+<h3>What a bigger cube shares with a smaller one</h3>
+<ul>
+  <li><strong>A 4×4×4 turned only in pairs of layers is a 2×2×2.</strong> <code>U 2U</code>, <code>R 2R</code> and <code>F 2F</code> move blocks of 2×2×2 bricks as units.</li>
+  <li><strong>A 4×4×4 turned only by its outer <code>U</code>, <code>R</code> and <code>F</code> is a 3×3×3</strong> with a thick middle, scrambled by the same turns.</li>
+</ul>
+<p>Cubes scrambled this way are a direct test of transfer: a network that has only seen smaller cubes should already solve some of them.</p>
+
+<!-- ============================================================ -->
+<h2 id="results">8. What was measured</h2>
+
+<h3>Self-play on the 2×2×2</h3>
+<p>Four runs each from scratch, 12 iterations with the same settings. Every snapshot solved the same 1,000 random cubes with a beam ranked by value alone. The table gives the share solved in the fewest possible moves, from the exact distance table.</p>
+<div class="table-wrap"><table>
+<tr><th>After iteration</th><th class="num">Width 8: stickers</th><th class="num">Width 8: bricks</th><th class="num">Width 64: stickers</th><th class="num">Width 64: bricks</th></tr>
+<tr><td>3</td><td class="num">15.9%</td><td class="num">16.2%</td><td class="num">42.5%</td><td class="num">45.1%</td></tr>
+<tr><td>6</td><td class="num">23.3%</td><td class="num">25.9%</td><td class="num">64.4%</td><td class="num">71.3%</td></tr>
+<tr><td>9</td><td class="num">29.9%</td><td class="num"><strong>36.7%</strong></td><td class="num">74.8%</td><td class="num"><strong>81.8%</strong></td></tr>
+<tr><td>12</td><td class="num">38.1%</td><td class="num"><strong>42.9%</strong></td><td class="num">82.5%</td><td class="num"><strong>86.0%</strong></td></tr>
+</table></div>
+
+<p>After 9 and 12 iterations every brick run beats every sticker run, at both widths. A run takes 10 minutes instead of 5.4, so at equal time the sticker network is ahead on this cube.</p>
+<h3>Speed</h3>
+<p>Network evaluations per second on the Mac's GPU (libtorch, batches of 300):</p>
+<div class="table-wrap"><table>
+<tr><th>Cube</th><th class="num">Default residual MLP</th><th class="num">Brick network</th></tr>
+<tr><td>2³</td><td class="num">152k (4 × 512)</td><td class="num">125k</td></tr>
+<tr><td>3³</td><td class="num">71k (6 × 1024)</td><td class="num">133k</td></tr>
+<tr><td>4³</td><td class="num">69k (6 × 1024)</td><td class="num">120k</td></tr>
+</table></div>
+
+<p>The default network for n ≥ 3 is the larger one. Sized 6 × 1024 as well, the brick network reaches 61k on the 3×3×3 and 56k on the 4×4×4. Its cost barely grows with n, because only the token and filter steps see more bricks.</p>
+<h3>Self-play on the 3×3×3</h3>
+<p>One run per network, 60 minutes of training each, alone on the Mac's GPU. The small sticker network has the brick network's tower (4 × 512) and separates the effect of the bricks from that of the size. Random cubes are solved with beam width 64 and ranking <code>mix0.4</code>; every network gets the same cubes.</p>
+<div class="table-wrap"><table>
+<tr><th></th><th class="num">Stickers, 6 × 1024 (default)</th><th class="num">Stickers, 4 × 512</th><th class="num">Bricks</th><th class="num">Bricks, started from the 2³</th></tr>
+<tr><td>Training rounds in 60 min</td><td class="num">56</td><td class="num">169</td><td class="num">115</td><td class="num">118</td></tr>
+<tr><td>Random cubes solved after 20 min (of 100)</td><td class="num">23</td><td class="num">25</td><td class="num">37</td><td class="num">30</td></tr>
+<tr><td>… after 40 min</td><td class="num">29</td><td class="num">46</td><td class="num">63</td><td class="num">62</td></tr>
+<tr><td>… after 60 min</td><td class="num">27</td><td class="num">44</td><td class="num">63</td><td class="num">62</td></tr>
+<tr><td><strong>After 60 min, 300 other cubes</strong></td><td class="num">43%</td><td class="num">41%</td><td class="num"><strong>72%</strong></td><td class="num">66%</td></tr>
+<tr><td>Cubes scrambled with 14 moves, width 16 (of 300)</td><td class="num">39</td><td class="num">39</td><td class="num">46</td><td class="num">47</td></tr>
+<tr><td>MCTS score (± 0.16)</td><td class="num">10.7</td><td class="num">10.7</td><td class="num">11.1</td><td class="num">10.7</td></tr>
+</table></div>
+
+<ul>
+  <li><strong>The bricks make the difference, not the size.</strong> The small sticker network had 1.5 times as many training rounds as the brick network and still solves far fewer random cubes. It is no better than the default network.</li>
+  <li><strong>It also holds at equal solving time.</strong> The small sticker network searches faster. With a beam 1.5 times as wide (96), which takes about as long as the brick network's 64, it solves 57%.</li>
+  <li><strong>Deep cubes gain most.</strong> The lead is clear on random cubes and small on 14-move scrambles and in MCTS.</li>
+  <li><strong>The 2×2×2 start did not help.</strong> In self-play it was slightly behind for most of the hour, and it ended level or slightly behind. The 2×2×2 has no edges and no centres.</li>
+</ul>
+<div class="caveat"><p><strong>Limits of these numbers.</strong> One run per network, so small differences mean nothing (such as 72% against 66%).</p></div>
+<h3>Self-play on the 4×4×4</h3>
+<p>Again 60 minutes and one run per network. All 24 turns count as one move each. Random 4×4×4 cubes are far out of reach after an hour, so the test cubes are scrambled with 12 and 14 moves and solved with beam width 32.</p>
+<div class="table-wrap"><table>
+<tr><th></th><th class="num">Stickers, 4 × 512</th><th class="num">Bricks</th><th class="num">Bricks, started from the 3³</th></tr>
+<tr><td>Training rounds in 60 min</td><td class="num">163</td><td class="num">98</td><td class="num">111</td></tr>
+<tr><td>12 moves, solved after 20 min (of 200)</td><td class="num">52</td><td class="num">50</td><td class="num">26</td></tr>
+<tr><td>… after 40 min</td><td class="num">70</td><td class="num">62</td><td class="num">35</td></tr>
+<tr><td>… after 60 min</td><td class="num"><strong>80</strong></td><td class="num">68</td><td class="num">46</td></tr>
+<tr><td>14 moves, after 60 min (of 200)</td><td class="num">34</td><td class="num">33</td><td class="num">22</td></tr>
+<tr><td>MCTS score after 60 min</td><td class="num">9.4</td><td class="num">9.3</td><td class="num">8.4</td></tr>
+</table></div>
+
+<ul>
+  <li><strong>Stickers and bricks are level.</strong> 80 against 68 of 200 is within the noise of one run, and the brick run lost about 6 of its 60 minutes to other work on the GPU. The clear lead of the bricks on the 3×3×3 did not repeat here. On the 3×3×3 it was clear on random cubes only, and those can't be tested on the 4×4×4 yet.</li>
+  <li><strong>Starting from the 3×3×3 network hurts,</strong> although that network can already solve some 4×4×4 scrambles without any training on it. It stays behind for the whole hour.</li>
+</ul>
+<h3>Transfer without training, and forgetting</h3>
+<p>Easy cubes, 100 per test, beam width 16. "3³, then 4³" is the network above after its first 20 minutes on the 4×4×4.</p>
+<div class="table-wrap"><table>
+<tr><th>Trained on</th><th class="num">2³, random</th><th class="num">3³, 8 moves</th><th class="num">5³, 3 moves</th><th class="num">5³, 5 moves</th></tr>
+<tr><td>nothing</td><td class="num"></td><td class="num"></td><td class="num">21</td><td class="num">1</td></tr>
+<tr><td>2³ only</td><td class="num"><strong>100</strong></td><td class="num">0</td><td class="num"></td><td class="num"></td></tr>
+<tr><td>3³ only</td><td class="num">0</td><td class="num"><strong>99</strong></td><td class="num">9</td><td class="num">1</td></tr>
+<tr><td>2³, then 3³</td><td class="num">18</td><td class="num"></td><td class="num"></td><td class="num"></td></tr>
+<tr><td>4³ only</td><td class="num">32</td><td class="num">3</td><td class="num"><strong>56</strong></td><td class="num"><strong>17</strong></td></tr>
+<tr><td>3³, then 4³</td><td class="num">0</td><td class="num">74</td><td class="num">36</td><td class="num">8</td></tr>
+</table></div>
+
+<ul>
+  <li><strong>A network forgets the size it no longer practises.</strong> This is why several sizes are practised together (<a href="#sizes">§7</a>).</li>
+  <li><strong>The nearest size helps most.</strong> For the 5×5×5 the 4×4×4 is a better teacher than the 3×3×3, although the 3×3×3 is odd as well.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="rejected">9. What did not work</h2>
+
+<p><code>examples/fit_cube2.rs</code> trains a network directly on the exact 2×2×2 distances, without self-play, so one variant takes about a minute. It reports how often the likeliest move shortens the distance on held-out cubes. Guessing is right in 47.7%.</p>
+<div class="table-wrap"><table>
+<tr><th>Variant, after 2,000 steps</th><th class="num">Right moves</th><th class="num">Runs</th></tr>
+<tr><td>Residual MLP on stickers</td><td class="num">61.0%</td><td class="num">4</td></tr>
+<tr><td><strong>Brick network as described here</strong></td><td class="num"><strong>61.9%</strong></td><td class="num">6</td></tr>
+<tr><td>… with one attention block between bricks added</td><td class="num">58.1%</td><td class="num">1</td></tr>
+<tr><td>… with two</td><td class="num">57.4%</td><td class="num">1</td></tr>
+<tr><td>First version: 4 attention blocks, averages over bricks and layers</td><td class="num">55.5%</td><td class="num">3</td></tr>
+<tr><td>First version, twice as wide / twice as deep</td><td class="num">56.1% / 55.9%</td><td class="num">1 each</td></tr>
+<tr><td>First version, learning rate 0.0003 / 0.003</td><td class="num">55.5% / 54.7%</td><td class="num">1 each</td></tr>
+<tr><td>First version, bricks read out one by one (fixed n)</td><td class="num">59.5%</td><td class="num">1</td></tr>
+</table></div>
+
+<ul>
+  <li><strong>The cause was the averaging,</strong> not the size or the learning rate: reading the bricks out one by one closed most of the gap.</li>
+  <li><strong>Attention between bricks</strong> learned more slowly and cost more: 2.5 times slower than the MLP on the 2×2×2 and 5.5 times on the 4×4×4.</li>
+  <li><strong>Bricks as fixed codes</strong> (<code>train_rubiks input=bricks</code>: one input per brick and placement, fed to the residual MLP) lost to stickers in self-play, 32.0% against 38.1% optimal at width 8. Two placements that share a side look unrelated to the network, so nothing learned about one helps with the other.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="limits">10. Limits and open questions</h2>
+
+<ul>
+  <li><strong>32 mixtures for more and more bricks.</strong> On the 2×2×2 and 3×3×3 there are at least as many mixtures as bricks (8 and 26), so every place can be kept apart. The 4×4×4 has 56 bricks and must share. Whether that costs strength is open; the number of mixtures is the first thing to raise.</li>
+  <li><strong>New depths start untrained.</strong> The 4×4×4 is the first cube with a layer at depth 1, the 6×6×6 the first with one at depth 2. The helper networks can only guess there at first.</li>
+  <li><strong>Transfer gives a better start, not a higher ceiling.</strong> Self-play finds few solutions for deep scrambles whatever the network, and big cubes need long solutions.</li>
+  <li><strong>The iOS app and its Core ML conversion</strong> support only the residual MLP.</li>
+</ul>
+
+<!-- ============================================================ -->
+<h2 id="codemap">11. Code map</h2>
+<div class="table-wrap"><table>
+<tr><th>Item</th><th>Where</th><th>Role</th></tr>
+<tr><td><code>CubeLayout</code>, <code>POSITION_FEATURES</code></td><td><code>src/games/ncube.rs</code></td><td>Stickers per brick, brick and layer positions, moves per layer and direction</td></tr>
+<tr><td><code>CubeTables</code>, <code>move_count</code></td><td><code>src/games/ncube.rs</code></td><td>Moves of the n-cube, including the combined ones</td></tr>
+<tr><td><code>AlphaZeroNetConfig::BrickNet</code>, <code>bricks</code>, <code>for_cube</code></td><td><code>src/nn.rs</code></td><td>Configuration, preset and change of size</td></tr>
+<tr><td><code>BrickGeometry</code>, <code>build_inference_service_for_cube</code></td><td><code>src/nn_tch.rs</code>, <code>src/training.rs</code></td><td>One network for several sizes at once</td></tr>
+<tr><td><code>BrickTrunk</code> / <code>Trunk::Brick</code></td><td><code>src/nn.rs</code> / <code>src/nn_tch.rs</code></td><td>The network in candle and libtorch</td></tr>
+<tr><td><code>net_presets</code></td><td><code>src/games/ncube.rs</code>, <code>src/games/rubiks_cube.rs</code></td><td>The names behind <code>net=</code></td></tr>
+<tr><td><code>train_rubiks</code> (<code>net=</code>, <code>init=</code>, <code>mix=</code>)</td><td><code>examples/</code></td><td>Training, also from a network of another size</td></tr>
+<tr><td><code>fit_cube2</code>, <code>optimal_cube2</code></td><td><code>examples/</code></td><td>Direct training on exact distances; beam search against optimal solutions</td></tr>
+</table></div>
+
+</main>
+</body>
+</html>

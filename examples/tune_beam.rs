@@ -115,8 +115,8 @@ fn run() -> Result<(), String> {
     match args.get("cube", 3)? {
         2 => tune::<Cube2, 24, 144, 6>(args),
         3 => tune::<RubiksCube, 54, 324, 12>(args),
-        4 => tune::<Cube4, 96, 576, 18>(args),
-        5 => tune::<Cube5, 150, 900, 24>(args),
+        4 => tune::<Cube4, 96, 576, 24>(args),
+        5 => tune::<Cube5, 150, 900, 30>(args),
         n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
     }
 }
@@ -165,8 +165,10 @@ fn tune<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>
         .ok_or("backend not available (tch needs --features tch)")?;
     let device = if args.get("device", "gpu".to_string())? == "cpu" { NnDevice::cpu(backend) } else { NnDevice::best(backend) };
     let err = |e: candle_core::Error| e.to_string();
-    let mut trainer = AlphaZeroTrainer::<I, P, 1>::new(C::net_config(), 1e-3, 1e-4, device).map_err(err)?;
-    trainer.load_checkpoint(checkpoints::path(&model)).map_err(err)?;
+    let path = checkpoints::path(&model);
+    let net = checkpoints::net_config::<C, I, P, 1>(&path)?.for_cube(C::SIZE);
+    let mut trainer = AlphaZeroTrainer::<I, P, 1>::new(net, 1e-3, 1e-4, device).map_err(err)?;
+    trainer.load_checkpoint(&path).map_err(err)?;
     let service = trainer.build_inference_service(512, &device.replicas(1)).map_err(err)?;
 
     let tasks = |seed: u64| -> Vec<BeamTask<S>> {

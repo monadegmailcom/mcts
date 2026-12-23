@@ -333,6 +333,19 @@ impl TrainMetrics {
     }
 }
 
+impl TrainMetrics {
+    /// Mean of the metrics of several steps (zeros for none).
+    pub fn mean(steps: &[Self]) -> Self {
+        let mean = |f: fn(&Self) -> f32| steps.iter().map(f).sum::<f32>() / steps.len().max(1) as f32;
+        Self {
+            total_loss: mean(|m| m.total_loss),
+            policy_loss: mean(|m| m.policy_loss),
+            policy_kl: mean(|m| m.policy_kl),
+            value_loss: mean(|m| m.value_loss),
+        }
+    }
+}
+
 /// Losses on held-out positions (see [`AlphaZeroTrainer::held_out_losses`]).
 #[derive(Clone, Copy, Debug)]
 pub struct HeldOutLosses {
@@ -545,6 +558,36 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
             #[cfg(feature = "tch")]
             TrainerImpl::Tch(t) => NetEvaluator::Tch(crate::nn_tch::TchEvaluator::new(t.shared_model(), self.net_config, devices, (G, P, N))?),
         };
+        let num_workers = evaluator.num_replicas();
+        Ok(InferenceService::new(evaluator, max_batch_size, num_workers))
+    }
+
+    /// An inference service of this trainer's [`AlphaZeroNetConfig::BrickNet`] for the `size`-cube
+    /// (input size `I`, `M` moves), to train one network on cubes of several sizes: from then on
+    /// [`Self::train_step_flat`] takes that cube's positions too. Refresh it by its evaluator's
+    /// [`NetEvaluator::sync_workers`]. With libtorch only.
+    #[cfg_attr(not(feature = "tch"), allow(unused_variables))]
+    pub fn build_inference_service_for_cube<const I: usize, const M: usize>(
+        &mut self,
+        size: usize,
+        max_batch_size: usize,
+        devices: &[NnDevice],
+    ) -> Result<InferenceService<NetEvaluator<I, M, N>, I, M, N>> {
+        let evaluator: Option<NetEvaluator<I, M, N>> = match &mut self.imp {
+            TrainerImpl::Candle(_) => None,
+            #[cfg(feature = "tch")]
+            TrainerImpl::Tch(t) => {
+                if t.add_cube(size, M) {
+                    let cfg = self.net_config.for_cube(size);
+                    Some(NetEvaluator::Tch(crate::nn_tch::TchEvaluator::new(t.shared_model(), cfg, devices, (I, M, N))?))
+                } else {
+                    None
+                }
+            }
+        };
+        let evaluator = evaluator.ok_or_else(|| {
+            candle_core::Error::Msg(format!("training on several cube sizes needs libtorch and a BrickNet, not {:?}", self.net_config))
+        })?;
         let num_workers = evaluator.num_replicas();
         Ok(InferenceService::new(evaluator, max_batch_size, num_workers))
     }
@@ -962,6 +1005,111 @@ mod tests {
             }
             assert!(pt[0].iter().any(|&x| x.abs() > 1e-3), "heads should be trained away from zero");
         }
+    }
+
+    /// A brick net trained on one cube size runs on any other, with the same outputs on every backend.
+    #[test]
+    fn brick_net_weights_fit_every_cube_size() {
+        use crate::games::ncube::{Cube2, Cube4, Cube5, StickerCube};
+        use crate::games::rubiks_cube::RubiksCube;
+        use crate::inference::BatchEvaluator;
+        use rand::prelude::{SeedableRng, SmallRng};
+
+        fn outputs<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(path: &std::path::Path) -> Vec<f32> {
+            let cfg = crate::checkpoints::read_net_config(path).unwrap().for_cube(C::SIZE);
+            let mut rng = SmallRng::seed_from_u64(4);
+            let states: Vec<[f32; I]> = (0..3)
+                .map(|_| {
+                    let mut state = [0.0; I];
+                    C::encode_stickers(&C::scramble(20, &mut rng), &mut state);
+                    state
+                })
+                .collect();
+            let [tch, candle] = [NnDevice::CPU_TCH, NnDevice::CPU].map(|dev| {
+                let net = NetEvaluator::<I, P, 1>::standalone(&cfg, &[dev], Some(path)).unwrap();
+                let (mut p, mut v) = (vec![[0.0; P]; 3], vec![[0.0; 1]; 3]);
+                net.evaluate_batch(0, &states, &mut p, &mut v);
+                [p.concat(), v.concat()].concat()
+            });
+            for (a, b) in tch.iter().zip(&candle) {
+                assert!((a - b).abs() < 1e-4, "size {}: tch {a} vs candle {b}", C::SIZE);
+            }
+            tch
+        }
+
+        let mut trainer =
+            AlphaZeroTrainer::<144, 6, 1>::new(AlphaZeroNetConfig::bricks(2), 1e-3, 1e-4, NnDevice::CPU_TCH).unwrap();
+        let mut state = [0.0; 144];
+        Cube2::encode_stickers(&Cube2::scramble(5, &mut SmallRng::seed_from_u64(1)), &mut state);
+        for _ in 0..5 {
+            trainer.train_step_flat(&state, &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0], &[0.7], 1).unwrap();
+        }
+        let path = std::env::temp_dir().join(format!("mcts_bricks_{}.safetensors", std::process::id()));
+        trainer.save_checkpoint(&path).unwrap();
+        let all = [
+            outputs::<Cube2, 24, 144, 6>(&path),
+            outputs::<RubiksCube, 54, 324, 12>(&path),
+            outputs::<Cube4, 96, 576, 24>(&path),
+            outputs::<Cube5, 150, 900, 30>(&path),
+        ];
+        let _ = std::fs::remove_file(&path);
+        assert!(all.iter().all(|out| out.iter().any(|x| x.abs() > 1e-3)), "the trained heads are not zero");
+    }
+
+    /// One network trained on two cube sizes at once learns both, and the services for both use the
+    /// weights that it saves.
+    #[cfg(feature = "tch")]
+    #[test]
+    fn brick_net_trains_on_several_cube_sizes() {
+        use crate::games::ncube::{Cube2, SliceCube3, StickerCube};
+        use crate::inference::BatchEvaluator;
+        use rand::prelude::{SeedableRng, SmallRng};
+
+        /// 32 scrambled cubes with made-up policy and value targets.
+        fn batch<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>() -> (Vec<[f32; I]>, [Vec<f32>; 2]) {
+            let mut rng = SmallRng::seed_from_u64(9);
+            let (mut states, mut policies, mut values) = (Vec::new(), vec![0.0; 32 * P], Vec::new());
+            for (i, policy) in policies.chunks_mut(P).enumerate() {
+                let mut state = [0.0; I];
+                C::encode_stickers(&C::scramble(1 + i % 6, &mut rng), &mut state);
+                states.push(state);
+                policy[i % P] = 1.0;
+                values.push((i % P) as f32 / P as f32);
+            }
+            (states, [policies, values])
+        }
+
+        let cfg = AlphaZeroNetConfig::bricks(2);
+        let mut trainer = AlphaZeroTrainer::<144, 6, 1>::new(cfg, 1e-3, 1e-4, NnDevice::CPU_TCH).unwrap();
+        let service = trainer.build_inference_service_for_cube::<324, 18>(3, 8, &[NnDevice::CPU_TCH]).unwrap();
+        let (two, [two_policies, two_values]) = batch::<Cube2, 24, 144, 6>();
+        let (three, [three_policies, three_values]) = batch::<SliceCube3, 54, 324, 18>();
+        let losses: Vec<[f32; 2]> = (0..40)
+            .map(|_| {
+                let on_two = trainer.train_step_flat(two.as_flattened(), &two_policies, &two_values, 32).unwrap();
+                let on_three = trainer.train_step_flat(three.as_flattened(), &three_policies, &three_values, 32).unwrap();
+                [on_two.total_loss, on_three.total_loss]
+            })
+            .collect();
+        for size in 0..2 {
+            let (first, last) = (losses[0][size], losses[39][size]);
+            assert!(last < 0.7 * first, "loss on the {0}x{0}x{0}: {first} -> {last}", size + 2);
+        }
+
+        service.evaluator().sync_workers().unwrap();
+        let path = std::env::temp_dir().join(format!("mcts_brick_sizes_{}.safetensors", std::process::id()));
+        trainer.save_checkpoint(&path).unwrap();
+        let loaded = NetEvaluator::<324, 18, 1>::standalone(&cfg.for_cube(3), &[NnDevice::CPU_TCH], Some(&path)).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let [served, saved] = [service.evaluator(), &loaded].map(|net| {
+            let (mut p, mut v) = (vec![[0.0; 18]; 32], vec![[0.0; 1]; 32]);
+            net.evaluate_batch(0, &three, &mut p, &mut v);
+            (p, v)
+        });
+        assert_eq!(served, saved);
+
+        let mut candle = AlphaZeroTrainer::<144, 6, 1>::new(cfg, 1e-3, 1e-4, NnDevice::CPU).unwrap();
+        assert!(candle.build_inference_service_for_cube::<324, 18>(3, 8, &[NnDevice::CPU]).is_err(), "libtorch only");
     }
 
     /// Widening a block net's shared policy context to one per block keeps its outputs, on every

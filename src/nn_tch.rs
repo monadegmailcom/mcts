@@ -14,7 +14,8 @@ use tch::nn::{self, OptimizerConfig};
 use tch::{Device, Kind, Tensor};
 
 use crate::backend::NnDevice;
-use crate::nn::{AlphaZeroNetConfig, BlockLayout};
+use crate::games::ncube::{CubeLayout, POSITION_FEATURES, move_sets};
+use crate::nn::{AlphaZeroNetConfig, BlockLayout, POSITION_HIDDEN};
 
 type Result<T> = candle_core::Result<T>;
 
@@ -184,6 +185,50 @@ enum Trunk {
         value_fc1: nn::Linear,
         value_fc2: nn::Linear,
     },
+    Brick {
+        /// The cube sizes this network evaluates; no other field depends on the size.
+        cubes: Vec<BrickGeometry>,
+        colors_fc: nn::Linear,
+        position_fc: nn::Linear,
+        brick_norm: nn::LayerNorm,
+        filter_fc1: nn::Linear,
+        filter_fc2: nn::Linear,
+        input_fc: nn::Linear,
+        input_norm: nn::LayerNorm,
+        blocks: Vec<MlpBlock>,
+        policy_fc1: nn::Linear,
+        layer_fc1: nn::Linear,
+        layer_fc2: nn::Linear,
+        value_fc1: nn::Linear,
+        value_fc2: nn::Linear,
+    },
+}
+
+/// A [`CubeLayout`] on the network's device.
+#[derive(Debug)]
+struct BrickGeometry {
+    stickers: Tensor,
+    brick_position: Tensor,
+    layer_position: Tensor,
+    moves: Tensor,
+}
+
+impl BrickGeometry {
+    fn new(size: usize, moves: usize, device: Device) -> Self {
+        let layout = CubeLayout::new(size, moves);
+        let features = |x: &[f32]| Tensor::from_slice(x).view([-1, POSITION_FEATURES as i64]).to_device(device);
+        Self {
+            stickers: Tensor::from_slice(&layout.stickers).to_device(device),
+            brick_position: features(&layout.brick_position),
+            layer_position: features(&layout.layer_position),
+            moves: Tensor::from_slice(&layout.moves).to_device(device),
+        }
+    }
+
+    /// Width of the network's input for this cube.
+    fn inputs(&self) -> i64 {
+        36 * (self.layer_position.size()[0] / 3).pow(2)
+    }
 }
 
 /// libtorch policy-value network (`[B, G]` -> `([B, P] logits, [B, N] tanh values)`).
@@ -282,8 +327,35 @@ impl TchNet {
                     value_fc2: linear_zero(p / "value_fc2", head_hidden, n),
                 }
             }
+            AlphaZeroNetConfig::BrickNet { size, brick_dim, filters, hidden_dim, num_res_blocks, head_hidden } => {
+                assert_eq!((36 * size * size, true), (g, move_sets(size).contains(&pol)), "BrickNet requires a cube's G and P");
+                Trunk::Brick {
+                    cubes: vec![BrickGeometry::new(size, pol, p.device())],
+                    colors_fc: linear(p / "colors_fc", 36, brick_dim),
+                    position_fc: linear(p / "position_fc", POSITION_FEATURES, brick_dim),
+                    brick_norm: layer_norm(p / "brick_norm", brick_dim),
+                    filter_fc1: linear(p / "filter_fc1", POSITION_FEATURES, POSITION_HIDDEN),
+                    filter_fc2: linear(p / "filter_fc2", POSITION_HIDDEN, filters),
+                    input_fc: linear(p / "input_fc", filters * brick_dim, hidden_dim),
+                    input_norm: layer_norm(p / "input_norm", hidden_dim),
+                    blocks: (0..num_res_blocks).map(|i| MlpBlock::new(p / format!("res_{i}"), hidden_dim)).collect(),
+                    policy_fc1: linear(p / "policy_fc1", hidden_dim, head_hidden),
+                    layer_fc1: linear(p / "layer_fc1", POSITION_FEATURES, POSITION_HIDDEN),
+                    layer_fc2: linear_zero(p / "layer_fc2", POSITION_HIDDEN, 2 * head_hidden),
+                    value_fc1: linear(p / "value_fc1", hidden_dim, head_hidden),
+                    value_fc2: linear_zero(p / "value_fc2", head_hidden, n),
+                }
+            }
         };
         Self { trunk }
+    }
+
+    /// Makes a [`AlphaZeroNetConfig::BrickNet`] evaluate cubes of another `size` too, with `moves`
+    /// moves, told apart by the input's width. Returns whether the network can.
+    pub fn add_cube(&mut self, size: usize, moves: usize) -> bool {
+        let Trunk::Brick { cubes, colors_fc, .. } = &mut self.trunk else { return false };
+        cubes.push(BrickGeometry::new(size, moves, colors_fc.ws.device()));
+        true
     }
 
     pub fn forward(&self, xs: &Tensor) -> (Tensor, Tensor) {
@@ -357,6 +429,39 @@ impl TchNet {
                     .permute([0, 1, 3, 2, 4])
                     .reshape([b, rows * bh * cols * bw]);
                 (logits, g.apply(value_fc1).relu().apply(value_fc2).tanh())
+            }
+            Trunk::Brick {
+                cubes,
+                colors_fc,
+                position_fc,
+                brick_norm,
+                filter_fc1,
+                filter_fc2,
+                input_fc,
+                input_norm,
+                blocks,
+                policy_fc1,
+                layer_fc1,
+                layer_fc2,
+                value_fc1,
+                value_fc2,
+            } => {
+                let cube = cubes.iter().find(|c| c.inputs() == xs.size()[1]).expect("no cube of this input's size was added");
+                let BrickGeometry { stickers, brick_position, layer_position, moves } = cube;
+                let bricks = brick_position.size()[0];
+                // A blank sticker at the end stands for the sides on which a brick has none.
+                let blank = Tensor::zeros([b, 1, 6], (xs.kind(), xs.device()));
+                let colors = Tensor::cat(&[&xs.view([b, -1, 6]), &blank], 1).index_select(1, stickers).view([b, bricks, 36]);
+                let t = (colors.apply(colors_fc) + brick_position.apply(position_fc)).apply(brick_norm).relu();
+                let filters = brick_position.apply(filter_fc1).relu().apply(filter_fc2).transpose(0, 1) / (bricks as f64).sqrt();
+                let mut h = filters.matmul(&t).flatten(1, -1).apply(input_fc).apply(input_norm).relu();
+                for blk in blocks {
+                    h = blk.forward(&h);
+                }
+                let head = h.apply(policy_fc1).relu();
+                let weights = layer_position.apply(layer_fc1).relu().apply(layer_fc2).view([-1, head.size()[1]]);
+                let logits = head.matmul(&weights.transpose(0, 1)).index_select(1, moves);
+                (logits, h.apply(value_fc1).relu().apply(value_fc2).tanh())
             }
         }
     }
@@ -499,7 +604,6 @@ pub struct TchTrainer {
     opt: nn::Optimizer,
     ewa: Box<TchModel>,
     cfg: AlphaZeroNetConfig,
-    dims: (usize, usize, usize),
 }
 
 impl TchTrainer {
@@ -507,9 +611,16 @@ impl TchTrainer {
         let model = TchModel::new(&cfg, tch_device(device), dims.0, dims.1, dims.2);
         let opt = Self::optimizer(&model.vs, lr, wd)?;
         let ewa = Box::new(TchModel::new(&cfg, model.device, dims.0, dims.1, dims.2));
-        let mut trainer = Self { model: Arc::new(Mutex::new(model)), opt, ewa, cfg, dims };
+        let mut trainer = Self { model: Arc::new(Mutex::new(model)), opt, ewa, cfg };
         trainer.reset_ewa()?;
         Ok(trainer)
+    }
+
+    /// See [`TchNet::add_cube`].
+    pub fn add_cube(&mut self, size: usize, moves: usize) -> bool {
+        let mut m = lock(&self.model);
+        let _mps = mps_guard(m.device);
+        m.net.add_cube(size, moves) && self.ewa.net.add_cube(size, moves)
     }
 
     /// Restarts the average at the current weights (after loading or resetting them).
@@ -530,9 +641,8 @@ impl TchTrainer {
         [&policy_loss + &value_loss, policy_loss, value_loss]
     }
 
-    fn batch(&self, dev: Device, states: &[f32], policies: &[f32], values: &[f32], b: usize) -> [Tensor; 3] {
-        let (g, p, n) = self.dims;
-        [(states, g), (policies, p), (values, n)].map(|(data, width)| Tensor::from_slice(data).view([b as i64, width as i64]).to_device(dev))
+    fn batch(dev: Device, states: &[f32], policies: &[f32], values: &[f32], b: usize) -> [Tensor; 3] {
+        [states, policies, values].map(|data| Tensor::from_slice(data).view([b as i64, -1]).to_device(dev))
     }
 
     fn to_host(losses: [Tensor; 3]) -> (f32, f32, f32) {
@@ -572,7 +682,7 @@ impl TchTrainer {
     pub fn train_step(&mut self, states: &[f32], policies: &[f32], values: &[f32], b: usize, ewa_decay: f64) -> Result<(f32, f32, f32)> {
         let m = lock(&self.model);
         let _mps = mps_guard(m.device);
-        let [x, pi, z] = self.batch(m.device, states, policies, values, b);
+        let [x, pi, z] = Self::batch(m.device, states, policies, values, b);
         let losses = Self::losses(&m.net, &x, &pi, &z, b);
         self.opt.backward_step(&losses[0]);
         {
@@ -591,7 +701,7 @@ impl TchTrainer {
         let m = lock(&self.model);
         let _mps = mps_guard(m.device);
         let _ng = tch::no_grad_guard();
-        let [x, pi, z] = self.batch(m.device, states, policies, values, b);
+        let [x, pi, z] = Self::batch(m.device, states, policies, values, b);
         Ok([&m.net, &self.ewa.net].map(|net| Self::to_host(Self::losses(net, &x, &pi, &z, b))))
     }
 

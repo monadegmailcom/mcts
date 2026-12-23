@@ -6,12 +6,15 @@
 //!    Replaces C++ `libtorch_util.h` (`libtorch` C++ dynamic library) with pure Rust.
 //!    Compiles out-of-the-box on macOS, Linux, iOS, Android, and `wasm32` without C++ toolchains,
 //!    while supporting GPU acceleration via Cargo features (`--features metal` or `--features cuda`).
-//! 2. **Two Configurable Trunk Architectures**:
+//! 2. **Configurable Trunk Architectures**:
 //!    - [`AlphaZeroNetConfig::ResNet2d`]: 2D Convolutional Residual Tower with `1x1` policy/value
 //!      bottleneck heads (port of `AlphaZeroCNN` in `train/alphazero_cnn.py` for spatial board
 //!      games like Tic-Tac-Toe and Ultimate Tic-Tac-Toe).
 //!    - [`AlphaZeroNetConfig::ResMlp`]: Pre-activated / LayerNorm Residual MLP Tower for flat
 //!      or non-spatial state encodings (such as 3x3x3 Rubik's Cube's `324`-dim one-hot state).
+//!    - [`AlphaZeroNetConfig::BlockNet`]: shared encoder per board block and a global MLP.
+//!    - [`AlphaZeroNetConfig::BrickNet`]: residual MLP over a cube's bricks, one set of weights for
+//!      every cube size.
 //! 3. **Zero Train/Eval Drift via `GroupNorm` & `LayerNorm`**:
 //!    Uses per-sample normalization (`GroupNorm(1, C)` on 2D feature maps and `LayerNorm` on MLP
 //!    layers) rather than `BatchNorm`, ensuring that evaluating a state in a batch of size `1`,
@@ -55,6 +58,7 @@ fn layer_norm(size: usize, eps: f64, vb: VarBuilder) -> Result<LayerNorm> {
     })
 }
 
+use crate::games::ncube::{CubeLayout, POSITION_FEATURES, move_sets};
 use crate::inference::BatchEvaluator;
 
 /// Process-wide cache of discovered hardware accelerator devices so that [`default_device`] and
@@ -203,6 +207,25 @@ pub enum AlphaZeroNetConfig {
         #[serde(default)]
         per_block_context: bool,
     },
+    /// Residual MLP over the bricks of a `size`×`size`×`size` cube, for inputs and policies of
+    /// [`crate::games::ncube`] (one-hot stickers, one logit per move). No parameter depends on
+    /// `size`: the weights of one size fit all others ([`Self::for_cube`]).
+    ///
+    /// Each brick is embedded in `brick_dim` numbers from the colours it shows, by side of the
+    /// cube, and its position, counted in layers from the nearer ends. Where [`Self::ResMlp`] has
+    /// one weight per sticker and per move, this network computes them from positions: `filters`
+    /// weighted sums over the bricks, with weights from each brick's position, feed the tower, and
+    /// each layer's position gives the weights that turn the policy head into its two logits.
+    /// Averages over bricks instead lose track of which brick is where, and attention between
+    /// bricks learnt slower for more compute (measured by `examples/fit_cube2.rs`).
+    BrickNet {
+        size: usize,
+        brick_dim: usize,
+        filters: usize,
+        hidden_dim: usize,
+        num_res_blocks: usize,
+        head_hidden: usize,
+    },
 }
 
 impl AlphaZeroNetConfig {
@@ -217,14 +240,29 @@ impl AlphaZeroNetConfig {
         }
     }
 
+    /// The [`Self::BrickNet`] for the `size`-cube; the same weights for every size.
+    pub const fn bricks(size: usize) -> Self {
+        Self::BrickNet { size, brick_dim: 64, filters: 32, hidden_dim: 512, num_res_blocks: 4, head_hidden: 128 }
+    }
+
+    /// This network for the `size`-cube: a [`Self::BrickNet`] with the same weights, any other
+    /// architecture unchanged.
+    #[must_use]
+    pub fn for_cube(mut self, cube: usize) -> Self {
+        if let Self::BrickNet { size, .. } = &mut self {
+            *size = cube;
+        }
+        self
+    }
+
     /// Depth (residual blocks) and width (hidden size of the residual tower: `hidden_dim`, or
     /// `channels` for [`Self::ResNet2d`]).
     pub const fn size(&self) -> (usize, usize) {
         match *self {
             Self::ResNet2d { channels, num_res_blocks, .. } => (num_res_blocks, channels),
-            Self::ResMlp { hidden_dim, num_res_blocks, .. } | Self::BlockNet { hidden_dim, num_res_blocks, .. } => {
-                (num_res_blocks, hidden_dim)
-            }
+            Self::ResMlp { hidden_dim, num_res_blocks, .. }
+            | Self::BlockNet { hidden_dim, num_res_blocks, .. }
+            | Self::BrickNet { hidden_dim, num_res_blocks, .. } => (num_res_blocks, hidden_dim),
         }
     }
 
@@ -241,7 +279,9 @@ impl AlphaZeroNetConfig {
                     *channels = width;
                 }
             }
-            Self::ResMlp { hidden_dim, num_res_blocks, .. } | Self::BlockNet { hidden_dim, num_res_blocks, .. } => {
+            Self::ResMlp { hidden_dim, num_res_blocks, .. }
+            | Self::BlockNet { hidden_dim, num_res_blocks, .. }
+            | Self::BrickNet { hidden_dim, num_res_blocks, .. } => {
                 if blocks > 0 {
                     *num_res_blocks = blocks;
                 }
@@ -369,11 +409,37 @@ struct BlockTrunk {
     value_fc2: Linear,
 }
 
+/// Width of the hidden layer that computes weights from positions in a [`AlphaZeroNetConfig::BrickNet`].
+pub(crate) const POSITION_HIDDEN: usize = 64;
+
+#[derive(Clone, Debug)]
+struct BrickTrunk {
+    /// [`CubeLayout`] on the network's device.
+    stickers: Tensor,
+    brick_position: Tensor,
+    layer_position: Tensor,
+    moves: Tensor,
+    colors_fc: Linear,
+    position_fc: Linear,
+    brick_norm: LayerNorm,
+    filter_fc1: Linear,
+    filter_fc2: Linear,
+    input_fc: Linear,
+    input_norm: LayerNorm,
+    blocks: Vec<MlpResidualBlock>,
+    policy_fc1: Linear,
+    layer_fc1: Linear,
+    layer_fc2: Linear,
+    value_fc1: Linear,
+    value_fc2: Linear,
+}
+
 #[derive(Clone, Debug)]
 enum Trunk {
     ResNet2d(Box<ResNet2dTrunk>),
     ResMlp(ResMlpTrunk),
     Block(Box<BlockTrunk>),
+    Brick(Box<BrickTrunk>),
 }
 
 /// Generic `N`-player AlphaZero Policy-Value Network with flattened state input size `G`,
@@ -520,6 +586,35 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroNet<G, P, N> {
                     })),
                 })
             }
+            AlphaZeroNetConfig::BrickNet { size, brick_dim, filters, hidden_dim, num_res_blocks, head_hidden } => {
+                assert_eq!((36 * size * size, true), (G, move_sets(size).contains(&P)), "BrickNet requires a cube's G and P");
+                let CubeLayout { bricks, stickers, brick_position, layer_position, moves } = CubeLayout::new(size, P);
+                let mut blocks = Vec::with_capacity(num_res_blocks);
+                for idx in 0..num_res_blocks {
+                    blocks.push(MlpResidualBlock::new(hidden_dim, vb.pp(format!("res_{idx}")))?);
+                }
+                Ok(Self {
+                    trunk: Trunk::Brick(Box::new(BrickTrunk {
+                        stickers: Tensor::from_vec(stickers, bricks * 6, vb.device())?,
+                        brick_position: Tensor::from_vec(brick_position, (bricks, POSITION_FEATURES), vb.device())?,
+                        layer_position: Tensor::from_vec(layer_position, (3 * size, POSITION_FEATURES), vb.device())?,
+                        moves: Tensor::from_vec(moves, P, vb.device())?,
+                        colors_fc: linear(36, brick_dim, vb.pp("colors_fc"))?,
+                        position_fc: linear(POSITION_FEATURES, brick_dim, vb.pp("position_fc"))?,
+                        brick_norm: layer_norm(brick_dim, 1e-5, vb.pp("brick_norm"))?,
+                        filter_fc1: linear(POSITION_FEATURES, POSITION_HIDDEN, vb.pp("filter_fc1"))?,
+                        filter_fc2: linear(POSITION_HIDDEN, filters, vb.pp("filter_fc2"))?,
+                        input_fc: linear(filters * brick_dim, hidden_dim, vb.pp("input_fc"))?,
+                        input_norm: layer_norm(hidden_dim, 1e-5, vb.pp("input_norm"))?,
+                        blocks,
+                        policy_fc1: linear(hidden_dim, head_hidden, vb.pp("policy_fc1"))?,
+                        layer_fc1: linear(POSITION_FEATURES, POSITION_HIDDEN, vb.pp("layer_fc1"))?,
+                        layer_fc2: linear_zero(POSITION_HIDDEN, 2 * head_hidden, vb.pp("layer_fc2"))?,
+                        value_fc1: linear(hidden_dim, head_hidden, vb.pp("value_fc1"))?,
+                        value_fc2: linear_zero(head_hidden, N, vb.pp("value_fc2"))?,
+                    })),
+                })
+            }
             AlphaZeroNetConfig::ResMlp {
                 hidden_dim,
                 num_res_blocks,
@@ -608,6 +703,33 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroNet<G, P, N> {
                 let policy_logits = net.layout.logits_to_grid(&net.policy_fc2.forward(&p)?)?;
 
                 let v = net.value_fc1.forward(&g)?.relu()?;
+                let values = net.value_fc2.forward(&v)?.tanh()?;
+                Ok((policy_logits, values))
+            }
+            Trunk::Brick(net) => {
+                // A blank sticker at the end stands for the sides on which a brick has none.
+                let blank = Tensor::zeros((b_sz, 1, 6), xs.dtype(), xs.device())?;
+                let bricks = net.brick_position.dim(0)?;
+                let colors = Tensor::cat(&[&xs.reshape((b_sz, G / 6, 6))?, &blank], 1)?
+                    .index_select(&net.stickers, 1)?
+                    .reshape((b_sz, bricks, 36))?;
+                let t = net.colors_fc.forward(&colors)?.broadcast_add(&net.position_fc.forward(&net.brick_position)?)?;
+                let t = net.brick_norm.forward(&t)?.relu()?;
+
+                let filters = net.filter_fc2.forward(&net.filter_fc1.forward(&net.brick_position)?.relu()?)?;
+                let filters = (filters.t()?.contiguous()?.unsqueeze(0)? / (bricks as f64).sqrt())?;
+                let mut h = net.input_fc.forward(&filters.broadcast_matmul(&t)?.flatten_from(1)?)?;
+                h = net.input_norm.forward(&h)?.relu()?;
+                for block in &net.blocks {
+                    h = block.forward(&h)?;
+                }
+
+                let p = net.policy_fc1.forward(&h)?.relu()?;
+                let weights = net.layer_fc2.forward(&net.layer_fc1.forward(&net.layer_position)?.relu()?)?;
+                let weights = weights.reshape(((), p.dim(1)?))?.t()?.contiguous()?;
+                let policy_logits = p.matmul(&weights)?.index_select(&net.moves, 1)?;
+
+                let v = net.value_fc1.forward(&h)?.relu()?;
                 let values = net.value_fc2.forward(&v)?.tanh()?;
                 Ok((policy_logits, values))
             }

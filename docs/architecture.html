@@ -1166,7 +1166,7 @@ svg.d text.wt { fill: var(--warn); }
 <p>These modules build on the engine above but are game-specific or belong to the Browser Lab:</p>
 <div class="table-wrap"><table>
 <tr><th>Module</th><th>What it is</th></tr>
-<tr><td><code>src/games/*</code></td><td>Nim, Tic-Tac-Toe, Ultimate TTT, Rubik's cube (with beam search), a twist puzzle. Ultimate TTT and the cube have add-on pages: <a href="uttt.html">uttt.html</a>, <a href="rubiks-cube.html">rubiks-cube.html</a></td></tr>
+<tr><td><code>src/games/*</code></td><td>Nim, Tic-Tac-Toe, Ultimate TTT, Rubik's cube (with beam search), a twist puzzle. Ultimate TTT and the cube have add-on pages: <a href="uttt.html">uttt.html</a>, <a href="rubiks-cube.html">rubiks-cube.html</a> (its size-independent network: <a href="brick-network.html">brick-network.html</a>)</td></tr>
 <tr><td><code>telemetry.rs</code></td><td>The lab's HTTP server and live knobs: a <code>TelemetryHub</code> behind <code>Arc&lt;Mutex&lt;…&gt;&gt;</code>, one thread per connection</td></tr>
 <tr><td><code>experiments.rs</code></td><td>Queued lab experiments, each with its own trainer, buffer and inference service</td></tr>
 <tr><td><code>elo.rs</code>, <code>opponents.rs</code></td><td>Anchored Elo ratings, evaluation opponent specifications</td></tr>

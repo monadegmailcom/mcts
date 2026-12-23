@@ -281,7 +281,8 @@ svg.d text.wt { fill: var(--warn); }
 <ul>
   <li><strong>Why an MLP.</strong> Neighbouring stickers in the input lie on different faces, and a turn moves stickers across faces, so there is no grid for a convolution to exploit.</li>
   <li><strong>Why this big.</strong> It is sized like DeepCubeA's network (about 15M parameters) so that, fully trained, it can learn to solve any cube. Smaller and larger sizes have not been compared.</li>
-  <li><strong>Size is fixed in <code>train_rubiks</code>.</strong> It always builds <code>RubiksCube::net_config()</code> and refuses a checkpoint with another architecture. The generic <code>net_blocks</code> / <code>net_width</code> knobs apply where the engine builds a fresh net through <code>sized_net</code>.</li>
+  <li><strong>The alternative: <code>net=bricks</code>.</strong> The <a href="brick-network.html">brick network</a> reads the same input as bricks, and its weights fit cubes of every size.</li>
+  <li><strong>Size is fixed in <code>train_rubiks</code>.</strong> It builds the preset named by <code>net=</code> and refuses a checkpoint with another architecture. The generic <code>net_blocks</code> / <code>net_width</code> knobs apply where the engine builds a fresh net through <code>sized_net</code>.</li>
   <li><strong>Values are tanh outputs</strong> in <code>[−1, 1]</code>, while targets lie in <code>[0, 1]</code>. The beam ranking by <code>Mix</code> clamps the value at <code>1e-6</code> before taking its logarithm.</li>
 </ul>
 
