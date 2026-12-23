@@ -117,7 +117,7 @@ use mcts::alphazero::{AlphaZeroGame, SelfPlayPool, SelfPlayResult, TrainingPosit
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many, solution_positions};
-use mcts::games::ncube::{BrickCube2, Cube2, Cube4, Cube5, SliceCube3, StickerCube};
+use mcts::games::ncube::{Cube2, Cube4, Cube5, SliceCube3, StickerCube};
 use mcts::games::rubiks_cube::{RoundGame, RoundStats, RubiksCube, RubiksSettings, forget_failed_values};
 use mcts::hyperparams::{AlphaZeroHyperparams, resolve_threads};
 use mcts::inference::{BatchEvaluator, InferenceService};
@@ -167,11 +167,10 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 17] = [
+const FIXED: [&str; 16] = [
     "cube",
     "slices",
     "mix",
-    "input",
     "net",
     "horizon",
     "backend",
@@ -1162,14 +1161,13 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Args(std::env::args().skip(1).collect());
-    match (cli.get("cube", 3)?, cli.get("input", "stickers".to_string())?.as_str()) {
-        (2, "stickers") => train::<Cube2, 24, 144, 6>(cli),
-        (2, "bricks") => train::<BrickCube2, 24, 192, 6>(cli),
-        (3, "stickers") if cli.get("slices", 0)? != 0 => train::<SliceCube3, 54, 324, 18>(cli),
-        (3, "stickers") => train::<RubiksCube, 54, 324, 12>(cli),
-        (4, "stickers") => train::<Cube4, 96, 576, 24>(cli),
-        (5, "stickers") => train::<Cube5, 150, 900, 30>(cli),
-        (n, input) => Err(format!("cube={n} input={input}: built in are sizes 2 to 5 by stickers, and 2 by bricks")),
+    match cli.get("cube", 3)? {
+        2 => train::<Cube2, 24, 144, 6>(cli),
+        3 if cli.get("slices", 0)? != 0 => train::<SliceCube3, 54, 324, 18>(cli),
+        3 => train::<RubiksCube, 54, 324, 12>(cli),
+        4 => train::<Cube4, 96, 576, 24>(cli),
+        5 => train::<Cube5, 150, 900, 30>(cli),
+        n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
     }
 }
 

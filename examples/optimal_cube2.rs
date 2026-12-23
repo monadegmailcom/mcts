@@ -5,10 +5,8 @@
 //! ```text
 //! cargo run --release --features metal,tch --example optimal_cube2 -- \
 //!     [model=cube2_rounds.safetensors] [cubes=1000] [widths=1,8,64] [ranking=mix0.4] [budget=50] [seed=3] \
-//!     [discount=0.9] [horizon=0] [input=stickers|bricks]
+//!     [discount=0.9] [horizon=0]
 //! ```
-//!
-//! `input` is what the network was trained to read (`train_rubiks input=`).
 //!
 //! `discount` and `horizon` say how the network's values measure the moves to solved, as in its
 //! training (`horizon > 0`: linearly, see `RubiksSettings::horizon`).
@@ -30,7 +28,7 @@ use mcts::games::ncube::StickerCube;
 use mcts::inference::BatchEvaluator;
 use mcts::mcts::Distance;
 use mcts::checkpoints;
-use mcts::games::ncube::{BrickCube2, Cube2, cube2_distances};
+use mcts::games::ncube::{Cube2, cube2_distances};
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
 use mcts::training::AlphaZeroTrainer;
 
@@ -48,14 +46,6 @@ fn run() -> Result<(), String> {
         .skip(1)
         .filter_map(|a| a.split_once('=').map(|(k, v)| (k.to_string(), v.to_string())))
         .collect();
-    match args.get("input").map_or("stickers", String::as_str) {
-        "stickers" => measure::<Cube2, 144>(&args),
-        "bricks" => measure::<BrickCube2, 192>(&args),
-        other => Err(format!("input={other}: expected stickers or bricks")),
-    }
-}
-
-fn measure<C: StickerCube<24, I, 6>, const I: usize>(args: &HashMap<String, String>) -> Result<(), String> {
     let get = |key: &str, default: &str| args.get(key).cloned().unwrap_or_else(|| default.to_string());
     let number = |key: &str, default: &str| get(key, default).parse::<u64>().map_err(|e| format!("{key}: {e}"));
     let model = checkpoints::sanitize_name(&get("model", "cube2_rounds")).ok_or("invalid model name")?;
@@ -82,9 +72,9 @@ fn measure<C: StickerCube<24, I, 6>, const I: usize>(args: &HashMap<String, Stri
 
     let device = NnDevice::best(if Backend::Tch.is_available() { Backend::Tch } else { Backend::Candle });
     let path = checkpoints::path(&model);
-    let net = checkpoints::net_config::<C, I, 6, 1>(&path)?.for_cube(2);
+    let net = checkpoints::net_config::<Cube2, 144, 6, 1>(&path)?.for_cube(2);
     let err = |e: candle_core::Error| e.to_string();
-    let mut trainer = AlphaZeroTrainer::<I, 6, 1>::new(net, 1e-3, 1e-4, device).map_err(err)?;
+    let mut trainer = AlphaZeroTrainer::<144, 6, 1>::new(net, 1e-3, 1e-4, device).map_err(err)?;
     trainer.load_checkpoint(&path).map_err(err)?;
     let service = trainer.build_inference_service(512, &device.replicas(1)).map_err(err)?;
     println!("{device} · {}", path.display());
@@ -98,14 +88,14 @@ fn measure<C: StickerCube<24, I, 6>, const I: usize>(args: &HashMap<String, Stri
     let tasks: Vec<BeamTask<24>> = sample.iter().map(|&(stickers, _)| BeamTask { stickers, budget }).collect();
     let mean_optimal = sample.iter().map(|&(_, d)| f64::from(d)).sum::<f64>() / cubes.max(1) as f64;
     println!("{cubes} uniformly random positions (mean distance {mean_optimal:.2}) · budget {budget} · {ranking} · values {distance}");
-    estimate_distances::<C, I>(service.evaluator(), &sample, distance);
+    estimate_distances(service.evaluator(), &sample, distance);
 
     for width in widths {
         let t = Instant::now();
         let search = BeamSearch { distance, ..BeamSearch::new(width, ranking, 8192) };
         let group = 8192usize.div_ceil(5 * width).max(1);
         let (found, evaluations) =
-            beam_solve_many::<C, _, 24, I, 6>(service.evaluator(), &tasks, search, group, threads, None);
+            beam_solve_many::<Cube2, _, 24, 144, 6>(service.evaluator(), &tasks, search, group, threads, None);
         let (mut solved, mut length, mut optimal_length, mut optimal) = (0, 0, 0, 0);
         for (i, solution) in found {
             if let Some(moves) = solution {
@@ -132,18 +122,14 @@ fn measure<C: StickerCube<24, I, 6>, const I: usize>(args: &HashMap<String, Stri
 }
 
 /// Prints how well the network's values estimate the true distances of `sample`.
-fn estimate_distances<C: StickerCube<24, I, 6>, const I: usize>(
-    net: &impl BatchEvaluator<I, 6, 1>,
-    sample: &[(Stickers, u8)],
-    distance: Distance,
-) {
+fn estimate_distances(net: &impl BatchEvaluator<144, 6, 1>, sample: &[(Stickers, u8)], distance: Distance) {
     let mut estimates = Vec::with_capacity(sample.len());
     for chunk in sample.chunks(512) {
-        let states: Vec<[f32; I]> = chunk
+        let states: Vec<[f32; 144]> = chunk
             .iter()
             .map(|(stickers, _)| {
-                let mut state = [0.0; I];
-                C::encode_stickers(stickers, &mut state);
+                let mut state = [0.0; 144];
+                Cube2::encode_stickers(stickers, &mut state);
                 state
             })
             .collect();

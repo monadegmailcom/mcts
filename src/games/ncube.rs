@@ -7,12 +7,6 @@
 //! them out (`face × n² + row × n + col`); colour `f` is face `f`'s colour, so the solved cube has
 //! sticker `i` coloured `i / n²`. The network sees them one-hot (`6 n² × 6` inputs).
 //!
-//! ### Bricks
-//! The 2×2×2 and 3×3×3 can instead be shown to the network brick by brick (`BRICKS`): one input per
-//! corner or edge brick and placement, a placement being a place and an orientation in it. Each
-//! brick has 24 placements, so that is `24 × 8` or `24 × 20` inputs, of which one per brick is 1.
-//! Stickers on one brick move together; this input says so, the stickers' leaves it to be learnt.
-//!
 //! ### Moves
 //! A move turns one layer by a quarter turn, clockwise as seen from the face it is counted from
 //! (`2R` is the second layer from `R`, primed: counter-clockwise). One layer per axis never turns,
@@ -208,55 +202,6 @@ impl CubeTables {
     }
 }
 
-/// Where the bricks of an `n`-cube are, read from its stickers (`n` 2 or 3, whose bricks all
-/// differ in their colours). A brick's placement is given by where its lead sticker sits, the one
-/// with its lowest colour.
-struct BrickTables {
-    /// The stickers of each corner and edge place, corners first.
-    places: Vec<Vec<usize>>,
-    /// The brick with these colours (a bit per colour), numbered as the places of the solved cube.
-    brick_of_colors: [usize; 64],
-    /// Each corner or edge sticker's number among those of its kind (`0..24`).
-    placement: Vec<usize>,
-}
-
-impl BrickTables {
-    fn new(n: usize) -> Self {
-        let mut at = std::collections::BTreeMap::<[i8; 3], Vec<usize>>::new();
-        for i in 0..6 * n * n {
-            at.entry(sticker_geometry(n, i).0).or_default().push(i);
-        }
-        let mut places: Vec<Vec<usize>> = at.into_values().filter(|place| place.len() > 1).collect();
-        places.sort_by_key(|place| std::cmp::Reverse(place.len()));
-        let mut brick_of_colors = [usize::MAX; 64];
-        let mut placement = vec![usize::MAX; 6 * n * n];
-        let mut numbered = [0; 4];
-        for (brick, place) in places.iter().enumerate() {
-            brick_of_colors[place.iter().fold(0, |colors, &i| colors | 1 << (i / (n * n)))] = brick;
-            for &i in place {
-                placement[i] = numbered[place.len()];
-                numbered[place.len()] += 1;
-            }
-        }
-        Self { places, brick_of_colors, placement }
-    }
-
-    /// The tables of the 2- or 3-cube, built on first use.
-    fn get(n: usize) -> &'static Self {
-        static TABLES: [OnceLock<BrickTables>; 2] = [const { OnceLock::new() }; 2];
-        TABLES[n - 2].get_or_init(|| Self::new(n))
-    }
-
-    /// Every brick's number and placement on the cube `stickers`.
-    fn bricks(&self, stickers: &[u8]) -> impl Iterator<Item = (usize, usize)> {
-        self.places.iter().map(|place| {
-            let colors = place.iter().fold(0, |colors, &i| colors | 1 << stickers[i]);
-            let lead = *place.iter().min_by_key(|&&i| stickers[i]).expect("a brick has stickers");
-            (self.brick_of_colors[colors], self.placement[lead])
-        })
-    }
-}
-
 /// Depths that [`POSITION_FEATURES`] tells apart at each end of an axis.
 const END_DEPTHS: usize = MAX_SIZE.div_ceil(2);
 
@@ -425,24 +370,21 @@ pub const fn move_count(n: usize) -> usize {
     move_sets(n)[0]
 }
 
-/// The `N`×`N`×`N` cube with `S = 6 N²` stickers, `P` moves (one of its [`move_sets`]) and `I` inputs: `6 S` for
-/// the stickers, or 24 per brick with `BRICKS` (Rust cannot compute these from `N` in a type, so
-/// the aliases below spell them out).
+/// The `N`×`N`×`N` cube with `S = 6 N²` stickers, `P` moves (one of its [`move_sets`]) and `I` inputs: `6 S`
+/// (Rust cannot compute these from `N` in a type, so the aliases below spell them out).
 #[derive(Clone, Copy, Debug)]
-pub struct NCube<const N: usize, const S: usize, const I: usize, const P: usize, const BRICKS: bool = false>;
+pub struct NCube<const N: usize, const S: usize, const I: usize, const P: usize>;
 
 pub type Cube2 = NCube<2, 24, 144, 6>;
-/// The 2×2×2 shown to the network brick by brick.
-pub type BrickCube2 = NCube<2, 24, 192, 6, true>;
 /// The 3×3×3 whose middle layers turn in one move too.
 pub type SliceCube3 = NCube<3, 54, 324, 18>;
 pub type Cube4 = NCube<4, 96, 576, 24>;
 pub type Cube5 = NCube<5, 150, 900, 30>;
 
-impl<const N: usize, const S: usize, const I: usize, const P: usize, const BRICKS: bool> NCube<N, S, I, P, BRICKS> {
+impl<const N: usize, const S: usize, const I: usize, const P: usize> NCube<N, S, I, P> {
     const SIZES_MATCH: () = {
-        assert!(S == 6 * N * N && (P == move_sets(N)[0] || P == move_sets(N)[1]) && P < NO_MOVE as usize);
-        assert!(if BRICKS { (N == 2 && I == 24 * 8) || (N == 3 && I == 24 * 20) } else { I == 6 * S });
+        assert!(S == 6 * N * N && I == 6 * S);
+        assert!((P == move_sets(N)[0] || P == move_sets(N)[1]) && P < NO_MOVE as usize);
     };
 
     fn tables() -> &'static CubeTables {
@@ -473,7 +415,7 @@ impl Iterator for NCubeMoves {
     }
 }
 
-impl<const N: usize, const S: usize, const I: usize, const P: usize, const BRICKS: bool> GameRules<1> for NCube<N, S, I, P, BRICKS> {
+impl<const N: usize, const S: usize, const I: usize, const P: usize> GameRules<1> for NCube<N, S, I, P> {
     type Move = u8;
     type State = NCubeState<S>;
     type MoveIter<'a> = NCubeMoves;
@@ -504,7 +446,7 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize, const BRICK
     }
 }
 
-impl<const N: usize, const S: usize, const I: usize, const P: usize, const BRICKS: bool> AlphaZeroGame<I, P, 1> for NCube<N, S, I, P, BRICKS> {
+impl<const N: usize, const S: usize, const I: usize, const P: usize> AlphaZeroGame<I, P, 1> for NCube<N, S, I, P> {
     const SENTINEL_MOVE: u8 = NO_MOVE;
 
     fn move_to_policy_index(mv: u8) -> usize {
@@ -534,7 +476,7 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize, const BRICK
     }
 }
 
-impl<const N: usize, const S: usize, const I: usize, const P: usize, const BRICKS: bool> StickerCube<S, I, P> for NCube<N, S, I, P, BRICKS> {
+impl<const N: usize, const S: usize, const I: usize, const P: usize> StickerCube<S, I, P> for NCube<N, S, I, P> {
     const SIZE: usize = N;
 
     fn solved() -> [u8; S] {
@@ -548,14 +490,8 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize, const BRICK
 
     fn encode_stickers(stickers: &[u8; S], out: &mut [f32; I]) {
         out.fill(0.0);
-        if BRICKS {
-            for (brick, placement) in BrickTables::get(N).bricks(stickers) {
-                out[brick * 24 + placement] = 1.0;
-            }
-        } else {
-            for (i, &color) in stickers.iter().enumerate() {
-                out[i * 6 + color as usize] = 1.0;
-            }
+        for (i, &color) in stickers.iter().enumerate() {
+            out[i * 6 + color as usize] = 1.0;
         }
     }
 
@@ -708,25 +644,6 @@ mod tests {
             }
             assert_eq!(lookalikes[2..], [0, 0], "n = {n}: edges or corners");
             assert_eq!(lookalikes[1] > 0, n > 3, "n = {n}: centres");
-        }
-    }
-
-    #[test]
-    fn brick_inputs_tell_all_cubes_apart_and_place_every_brick_once() {
-        type BrickCube3 = NCube<3, 54, 480, 12, true>;
-        let mut inputs = std::collections::HashSet::new();
-        for cube in cube2_distances().into_keys() {
-            let mut out = [0.0; 192];
-            BrickCube2::encode_stickers(&cube, &mut out);
-            let bricks: Vec<usize> = (0..192).filter(|&i| out[i] == 1.0).collect();
-            assert!(bricks.iter().enumerate().all(|(b, i)| i / 24 == b) && bricks.len() == 8);
-            assert!(inputs.insert(bricks), "two cubes with one input");
-        }
-        let mut rng = SmallRng::seed_from_u64(1);
-        for depth in 0..200 {
-            let mut out = [0.0; 480];
-            BrickCube3::encode_stickers(&BrickCube3::scramble(depth, &mut rng), &mut out);
-            assert!(out.chunks(24).all(|brick| brick.iter().sum::<f32>() == 1.0));
         }
     }
 

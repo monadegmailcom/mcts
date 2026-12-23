@@ -438,7 +438,7 @@ cargo run --release --features metal,tch --example train_rubiks -- cube=4 net=br
 <ul>
   <li><strong>The cause was the averaging,</strong> not the size or the learning rate: reading the bricks out one by one closed most of the gap.</li>
   <li><strong>Attention between bricks</strong> learned more slowly and cost more: 2.5 times slower than the MLP on the 2×2×2 and 5.5 times on the 4×4×4.</li>
-  <li><strong>Bricks as fixed codes</strong> (<code>train_rubiks input=bricks</code>: one input per brick and placement, fed to the residual MLP) lost to stickers in self-play, 32.0% against 38.1% optimal at width 8. Two placements that share a side look unrelated to the network, so nothing learned about one helps with the other.</li>
+  <li><strong>Bricks as fixed codes</strong> (one input per brick and placement, fed to the residual MLP; the code is no longer in the repository) lost to stickers in self-play, 32.0% against 38.1% optimal at width 8. Two placements that share a side look unrelated to the network, so nothing learned about one helps with the other.</li>
 </ul>
 
 <!-- ============================================================ -->
