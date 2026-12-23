@@ -17,6 +17,7 @@ workerPoolSpecs:
         - save=rubiks_vertex_test
         - minutes=10
         - iterations=3
+        - steps=500
         - eval_every=3
         - eval_games=8
       env:

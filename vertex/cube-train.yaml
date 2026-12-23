@@ -18,6 +18,7 @@ workerPoolSpecs:
         # From the L4 sweep: 2048 games in flight keep the GPU batch full (486k sims/s, 21 s per
         # iteration instead of 27 s).
         - in_flight=2048
+        - steps=500
         # The run's total training time; evaluations come on top (about 13% here). Lower it, or
         # end the run, with the control file.
         - minutes=1080

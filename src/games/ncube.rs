@@ -12,12 +12,12 @@
 //! (`2R` is the second layer from `R`, primed: counter-clockwise). One layer per axis never turns,
 //! so that no sequence of moves turns the whole cube and the solved cube is one sticker array: the
 //! middle layer for odd `n`, the `D`, `L` or `B` face for even `n`. Turning that layer amounts to
-//! turning all others on its axis the other way:
-//! - for `n >= 4` this is one move, so that every layer turns in one: `6 n` moves;
+//! turning all others on its axis the other way. A cube has that as one move, so that every layer
+//! turns in one (`6 n` moves), or leaves it out (`6 (n - 1)` moves, see [`move_sets`]):
+//! - for `n >= 4` it usually is a move ([`Cube4`], [`Cube5`]); [`FreeCube4`] leaves it out;
 //! - the 3×3×3 leaves its middle layers out, as is customary: the 12 face turns, in the order of
-//!   the [`RubiksCube`](super::rubiks_cube::RubiksCube). [`SliceCube3`] turns them too, 18 moves,
-//!   as practice for bigger cubes;
-//! - on the 2×2×2 it is the opposite face's move: `U`, `R` and `F` turn, 6 moves.
+//!   the [`RubiksCube`](super::rubiks_cube::RubiksCube). [`SliceCube3`] turns them too, 18 moves;
+//! - on the 2×2×2 it would be the opposite face's move: `U`, `R` and `F` turn, 6 moves.
 //!
 //! Moves are numbered face by face (`U D L R F B`), outer layer first (a middle layer is counted
 //! from `U`, `R` or `F`), each clockwise then counter-clockwise: move `m`'s inverse is `m ^ 1`.
@@ -92,28 +92,26 @@ fn rotate_cw(v: [i8; 3], axis: [i8; 3]) -> [i8; 3] {
 pub struct CubeTables {
     pub n: usize,
     pub layers: Vec<(usize, usize)>,
+    /// The moves of the layers that turn in every move set: all but those of the layers that
+    /// never turn otherwise.
+    pub free: Vec<u8>,
     perms: Vec<Vec<u16>>,
 }
 
 impl CubeTables {
     fn new(n: usize, moves: usize) -> Self {
+        // The layer of each axis that never turns: turning it is all others turning the other way.
+        let fixed = |face: usize, depth: usize| if n % 2 == 1 { 2 * depth == n - 1 } else { depth == 0 && matches!(face, 1 | 2 | 5) };
         let layers: Vec<(usize, usize)> = (0..6)
-            .flat_map(|face| {
-                let depths = match moves {
-                    6 => usize::from(matches!(face, 0 | 3 | 4)),
-                    12 => 1,
-                    _ => n / 2 + usize::from(n % 2 == 1 && matches!(face, 0 | 3 | 4)),
-                };
-                (0..depths).map(move |depth| (face, depth))
-            })
+            .flat_map(|face| (0..n / 2 + usize::from(n % 2 == 1 && matches!(face, 0 | 3 | 4))).map(move |depth| (face, depth)))
+            .filter(|&(face, depth)| moves == 6 * n || !fixed(face, depth))
             .collect();
         let stickers = 6 * n * n;
         let mut perms = Vec::with_capacity(2 * layers.len());
         for &(face, depth) in &layers {
             let axis = FACE_NORMALS[face];
             let level = n as i8 - 1 - 2 * depth as i8;
-            // The layer that never turns: all others turn the other way.
-            let fixed = if n % 2 == 1 { level == 0 } else { depth == 0 && matches!(face, 1 | 2 | 5) };
+            let fixed = fixed(face, depth);
             let turn_axis = if fixed { axis.map(|a| -a) } else { axis };
             let mut cw = vec![0u16; stickers];
             let mut ccw = vec![0u16; stickers];
@@ -131,7 +129,8 @@ impl CubeTables {
             perms.push(cw);
             perms.push(ccw);
         }
-        Self { n, layers, perms }
+        let free = (0..layers.len()).filter(|&l| !fixed(layers[l].0, layers[l].1)).flat_map(|l| [2 * l as u8, 2 * l as u8 + 1]).collect();
+        Self { n, layers, free, perms }
     }
 
     /// The tables of the `n`-cube with [`move_count`]`(n)` moves, built on first use.
@@ -307,10 +306,21 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
     /// The solved cube after `depth` random quarter turns, never undoing the last one nor turning
     /// one layer three times in a row (both shorter another way).
     fn scramble(depth: usize, rng: &mut impl Rng) -> [u8; S] {
+        Self::scramble_with(&std::array::from_fn::<u8, P, _>(|mv| mv as u8), depth, rng)
+    }
+
+    /// The moves of the layers that turn in every move set of the cube: all moves, unless the
+    /// cube also turns the layers that otherwise never turn (see [`move_sets`]).
+    fn free_moves() -> Vec<u8> {
+        (0..P as u8).collect()
+    }
+
+    /// As [`Self::scramble`], with quarter turns out of `moves`.
+    fn scramble_with(moves: &[u8], depth: usize, rng: &mut impl Rng) -> [u8; S] {
         let (mut stickers, mut last, mut before) = (Self::solved(), None, None);
         for _ in 0..depth {
             let mv = loop {
-                let mv = rng.random_range(0..P as u8);
+                let mv = moves[rng.random_range(0..moves.len() as u8) as usize];
                 if last != Some(mv ^ 1) && !(last == Some(mv) && before == Some(mv)) {
                     break mv;
                 }
@@ -356,12 +366,14 @@ pub struct NCubeState<const S: usize> {
     pub last_move: u8,
 }
 
-/// The numbers of moves the `n`-cube can have (see the module's notes on moves), the usual one first.
+/// The numbers of moves the `n`-cube can have, the usual one first: `6 n` with every layer
+/// turning, `6 (n - 1)` without the layers that never turn (see the module's notes on moves).
 pub const fn move_sets(n: usize) -> [usize; 2] {
+    let (free, all) = (6 * (n - 1), 6 * n);
     match n {
-        2 => [6, 6],
-        3 => [12, 18],
-        _ => [6 * n, 6 * n],
+        2 => [free, free],
+        3 => [free, all],
+        _ => [all, free],
     }
 }
 
@@ -379,6 +391,8 @@ pub type Cube2 = NCube<2, 24, 144, 6>;
 /// The 3×3×3 whose middle layers turn in one move too.
 pub type SliceCube3 = NCube<3, 54, 324, 18>;
 pub type Cube4 = NCube<4, 96, 576, 24>;
+/// The 4×4×4 without the turns of its `D`, `L` and `B` faces.
+pub type FreeCube4 = NCube<4, 96, 576, 18>;
 pub type Cube5 = NCube<5, 150, 900, 30>;
 
 impl<const N: usize, const S: usize, const I: usize, const P: usize> NCube<N, S, I, P> {
@@ -501,6 +515,10 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize> StickerCube
 
     fn parse_moves(text: &str) -> Result<Vec<u8>, String> {
         Self::tables().parse(text)
+    }
+
+    fn free_moves() -> Vec<u8> {
+        Self::tables().free.clone()
     }
 
     fn stickers(game: &Game<Self, 1>) -> [u8; S] {
@@ -684,6 +702,20 @@ mod tests {
             CubeTables::with_moves(n, moves).parse(names).unwrap().into_iter().map(turn).collect()
         };
         assert_eq!(middle_turns(3, 18, "2U 2U' 2R 2F'"), middle_turns(5, 30, "3U 3U' 3R 3F'"));
+    }
+
+    /// Without the layers that never turn, a cube keeps its other moves, in the same order.
+    #[test]
+    fn leaving_out_the_fixed_layers_keeps_the_other_moves() {
+        for n in 2..=7 {
+            let (all, free) = (CubeTables::new(n, 6 * n), CubeTables::with_moves(n, 6 * (n - 1)));
+            assert_eq!(free.moves(), 6 * (n - 1));
+            let kept: Vec<_> = (0..all.moves() as u8).filter(|&mv| free.parse(&all.move_name(mv)).is_ok()).collect();
+            let perms = |tables: &CubeTables, moves: &[u8]| -> Vec<Vec<u16>> { moves.iter().map(|&mv| tables.perms[mv as usize].clone()).collect() };
+            assert_eq!(perms(&all, &kept), free.perms, "n = {n}");
+            assert_eq!((&kept, free.free.len()), (&all.free, free.moves()), "n = {n}");
+        }
+        assert!(FreeCube4::parse_moves("U 2D' 2L R F 2B").is_ok() && FreeCube4::parse_moves("D").is_err());
     }
 
     #[test]

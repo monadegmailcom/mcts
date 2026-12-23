@@ -11,9 +11,11 @@
 //!
 //! - `<save>.safetensors`: the weights, after every iteration;
 //! - `<save>_iter<NNNN>.safetensors`: a snapshot every `snapshot_every` iterations;
+//!   `<save>_epoch<NNN>.safetensors`: a snapshot at the end of every epoch;
 //! - `<save>.iterations.jsonl`: one JSON record per iteration (self-play, losses, throughput, the
 //!   evaluation when there was one), rewritten whole after every iteration;
-//! - `<save>.buffer`: the replay buffer, every `buffer_every` iterations and at the end;
+//! - `<save>.buffer`: the replay buffer, every `buffer_every` iterations, at the end of every epoch
+//!   and at the end of a run that has either;
 //! - `<save>.control` (written by you): `key=value` options that override the command line from
 //!   the next iteration on, e.g. `lr=0.0003 eval_every=10` or `stop=1`. Read before every
 //!   iteration; `#` starts a comment.
@@ -40,10 +42,13 @@
 //! what it learned on them and learns what the sizes have in common ([`Practice`]). Each size gets
 //! its share of the self-play games, the SGD steps (which size a step trains is drawn at random) and
 //! the replay buffer (`<save>.cube<n>.buffer`); evaluation, beam phase, benchmark and tuning are for
-//! the run's own size only.
+//! the run's own size only. The shares may change while the run goes on (a `mix=` in the control
+//! file, for the sizes the run started with); a size joins or leaves on the command line.
 //!
 //! Started again with the same `save`, a run continues where it stopped: its weights, iteration
-//! count, training time and replay buffer (`init` is then ignored). `minutes` is the run's total.
+//! count, training time and replay buffers (`init` is then ignored). `minutes` is the run's total.
+//! What a stop does not keep: the games in play (each size starts its games anew), the optimizer's
+//! moment estimates and the weight average.
 //!
 //! Run (Apple GPU via libtorch, see `start_lab.sh` for the libtorch setup):
 //! `cargo run --release --features metal,tch --example train_rubiks -- minutes=60`
@@ -51,18 +56,27 @@
 //! Options (`key=value`, defaults from [`RubiksCube::hyperparams`] and [`RubiksSettings`]):
 //! - cube (command line only): `cube=3` (`2` to `5`), saved as `cube<n>_rounds` by default, the
 //!   3x3x3 as `rubiks_rounds`; the 2x2x2's rounds stop at 14 (its longest optimal solution).
-//!   `slices=1`: the 3x3x3 turns its middle layers too (as always in a `mix`), saved as `cube3_rounds`
+//!   `slices`: whether the layers that never turn are moves too, as all others turning the other
+//!   way (see [`mcts::games::ncube`]). `0` on the 3x3x3 by default, the 12 face turns (`1`: 18
+//!   turns, saved as `cube3_rounds`, as always in a `mix`); `1` on the 4x4x4, 24 turns (`0`: 18
+//!   turns, without those of `D`, `L` and `B`)
 //! - network (command line only): `net=default` (the residual MLP) or `net=bricks` (one over the
 //!   cube's bricks, one set of weights for all sizes: `init=` may name a network of another size)
-//! - mix (command line only): `mix=2:0.15,3:0.15`: cubes of these sizes too, each with this share of
-//!   games, SGD steps and buffer; the run's own size has the rest. Needs `net=bricks` and libtorch
+//! - mix: `mix=2:0.15,3:0.15`: cubes of these sizes too, each with this share of games, SGD steps
+//!   and buffer; the run's own size has the rest. Needs `net=bricks` and libtorch. Which sizes is
+//!   set on the command line only, their shares also by the control file; a practice size's rounds
+//!   end at its own last round (14 on the 2x2x2, 26 on the 3x3x3)
 //! - run: `minutes=60` (training time, evaluation excluded), `iterations=0` (`0` = no cap),
 //!   `eval_every=1` (`0` = never), `snapshot_every=0`, `buffer_every=0` (`0` = never), `stop=0`,
+//!   `epoch=0` (`> 0`: every this many minutes of training time an epoch ends, with a snapshot, an
+//!   evaluation and a benchmark of every cube size of the run: the fixed marks a watcher follows a
+//!   long run by, see `experiments/cube_watch.py`),
 //!   `save=rubiks_rounds`, `init=` (checkpoint to start a new run from, with the replay buffer saved
 //!   beside it for each of the run's sizes if there is one: `name.buffer` next to `name.safetensors`)
-//! - game: `rounds=26`; round `n` allows `budget_per_turn × n + budget_extra` moves, at most
+//! - game: `rounds=26` (at most 100); round `n` allows `budget_per_turn × n + budget_extra` moves, at most
 //!   `budget_max` (`2`, `10`, `100`); `first_round=0`: self-play starts there (`0`: automatic,
-//!   from the last evaluation)
+//!   from the last evaluation); `free_scrambles=0` (`1`: a cube that turns every layer is
+//!   scrambled without the turns of the layers that otherwise never turn, see `slices`)
 //! - self-play: `games=512` (`0`: no self-play, the beam search alone makes the training data),
 //!   `sims=200`, `discount=0.9` (values `γ^(moves to solved)`), `horizon=0` (`> 0`: values fall
 //!   linearly instead, `1 − (moves to solved) / horizon`, see [`RubiksSettings::horizon`]; fixed
@@ -74,9 +88,10 @@
 //!   round is solved in one search of `sims`, which plays nothing until its tree reaches the
 //!   solved cube, see [`RubiksSettings::solve`]; the evaluation then searches each cube with
 //!   `eval_sims`; lower `in_flight` for large `sims`, a game's tree holds `16 × sims` nodes)
-//! - training: `steps=500`, `batch=512`, `lr=0.001`, `wd=0.0001`, `buffer=500000`, `reuse=0`
-//!   (`> 0`: instead of `steps`, as many steps as train each new position `reuse` times on average,
-//!   so runs that make data at different rates train on it alike)
+//! - training: `reuse=8` (an iteration takes as many SGD steps as train each of its new positions
+//!   this many times on average, so runs and cube sizes that make data at different rates train
+//!   on it alike), or `steps=` for a fixed number of steps per iteration (`reuse` is then `0`
+//!   unless given too); `batch=512`, `lr=0.001`, `wd=0.0001`, `buffer=500000`
 //! - evaluation: `eval_games=32` (cubes per depth), `eval_sims=400`, `eval_beam=0` (`> 0`: the
 //!   evaluation solves its cubes by beam search of this width and `beam_ranking`, not by MCTS; it
 //!   then also sets the depths of self-play and beam phase), `eval_seed=0` (`> 0`: every
@@ -110,14 +125,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use rand::prelude::{RngExt, SeedableRng, SmallRng};
+use rand::prelude::{SeedableRng, SliceRandom, SmallRng};
 use serde::{Deserialize, Serialize};
 
 use mcts::alphazero::{AlphaZeroGame, SelfPlayPool, SelfPlayResult, TrainingPosition};
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many, solution_positions};
-use mcts::games::ncube::{Cube2, Cube4, Cube5, SliceCube3, StickerCube};
+use mcts::games::ncube::{Cube2, Cube4, Cube5, FreeCube4, SliceCube3, StickerCube};
 use mcts::games::rubiks_cube::{RoundGame, RoundStats, RubiksCube, RubiksSettings, forget_failed_values};
 use mcts::hyperparams::{AlphaZeroHyperparams, resolve_threads};
 use mcts::inference::{BatchEvaluator, InferenceService};
@@ -167,10 +182,9 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 16] = [
+const FIXED: [&str; 15] = [
     "cube",
     "slices",
-    "mix",
     "net",
     "horizon",
     "backend",
@@ -196,6 +210,8 @@ struct Settings {
     eval_every: usize,
     snapshot_every: usize,
     buffer_every: usize,
+    /// Minutes of training time per epoch (`0`: no epochs, see [`Self::epoch_ended`]).
+    epoch: f64,
     stop: bool,
     /// Whether failed rounds' positions keep their value label 0 (see `fail_values`).
     fail_values: bool,
@@ -755,9 +771,15 @@ impl<const S: usize> Bench<S> {
 }
 
 impl BenchRecord {
-    fn line(&self) -> String {
+    fn line(&self, size: usize) -> String {
         let at: Vec<String> = self.widths.iter().zip(&self.solved).map(|(w, n)| format!("{n} at width {w}")).collect();
-        format!("bench: {} of {} random cubes solved by {} · {:.0} s", at.join(", "), self.cubes, self.ranking, self.secs)
+        format!(
+            "bench {size}×{size}×{size}: {} of {} random cubes solved by {} · {:.0} s",
+            at.join(", "),
+            self.cubes,
+            self.ranking,
+            self.secs
+        )
     }
 }
 
@@ -782,9 +804,14 @@ fn beam_evaluate<C: StickerCube<S, I, P>, const S: usize, const I: usize, const 
     RoundStats::from_counts(s.hp.eval_games, reached, solved, solve_moves)
 }
 
-/// The last round that makes sense for the `size`-cube: 14 for the 2×2×2, its longest optimal solution.
+/// The last round that makes sense for the `size`-cube: the longest optimal solution of the 2×2×2
+/// (14 turns) and of the 3×3×3 (26 face turns); bigger cubes have none known.
 const fn longest_round(size: usize) -> u8 {
-    if size == 2 { 14 } else { u8::MAX }
+    match size {
+        2 => 14,
+        3 => 26,
+        _ => u8::MAX,
+    }
 }
 
 impl Settings {
@@ -828,6 +855,7 @@ impl Settings {
                 moves_per_turn: args.get("budget_per_turn", defaults.rounds.moves_per_turn)?,
                 extra_moves: args.get("budget_extra", defaults.rounds.extra_moves)?,
                 max_moves: args.get("budget_max", defaults.rounds.max_moves)?,
+                free_scrambles: args.get::<u8>("free_scrambles", defaults.rounds.free_scrambles as u8)? != 0,
             },
         }
         .sanitized();
@@ -840,9 +868,10 @@ impl Settings {
             eval_every: args.get("eval_every", 1)?,
             snapshot_every: args.get("snapshot_every", 0)?,
             buffer_every: args.get("buffer_every", 0)?,
+            epoch: args.get::<f64>("epoch", 0.0)?.max(0.0),
             stop: args.get::<u8>("stop", 0)? != 0,
             fail_values: args.get::<u8>("fail_values", 1)? != 0,
-            reuse: args.get::<f64>("reuse", 0.0)?.max(0.0),
+            reuse: args.get::<f64>("reuse", if args.keys().any(|k| k == "steps") { 0.0 } else { 8.0 })?.max(0.0),
             eval_beam: args.get("eval_beam", 0)?,
             eval_seed: args.get("eval_seed", 0)?,
             bench_every: args.get("bench_every", 0)?,
@@ -853,7 +882,7 @@ impl Settings {
 
     /// Self-play of the `size`-cube of the mix, with its share of games and buffer.
     fn practice(&self, size: usize) -> (AlphaZeroHyperparams, RubiksSettings) {
-        let ratio = self.mix[size] / (1.0 - self.mix.iter().sum::<f64>());
+        let ratio = self.mix[size] / self.own_share();
         let mut hp = self.hp;
         hp.games_per_iteration = ((hp.games_per_iteration as f64 * ratio).round() as usize).max(1);
         hp.buffer_capacity = ((hp.buffer_capacity as f64 * ratio) as usize).max(1);
@@ -861,6 +890,28 @@ impl Settings {
         game.rounds.max_rounds = game.rounds.max_rounds.min(longest_round(size));
         game.rounds.first_round = game.rounds.first_round.min(game.rounds.max_rounds);
         (hp, game)
+    }
+
+    /// The number of the epoch that ended while the training time went from `before` to `after`
+    /// seconds, if one did.
+    fn epoch_ended(&self, before: f64, after: f64) -> Option<usize> {
+        let epochs = |secs: f64| (secs / (self.epoch * 60.0)) as usize;
+        (self.epoch > 0.0 && epochs(after) > epochs(before)).then(|| epochs(after))
+    }
+
+    /// The run's own share of the games.
+    fn own_share(&self) -> f64 {
+        1.0 - self.mix.iter().sum::<f64>()
+    }
+
+    /// SGD steps of an iteration for one cube size, which added `positions` and plays `share` of
+    /// the games: as many as train every new position `reuse` times, or its share of `steps`.
+    fn steps(&self, positions: usize, share: f64) -> usize {
+        if self.reuse > 0.0 {
+            (self.reuse * positions as f64 / self.hp.batch_size as f64).ceil() as usize
+        } else {
+            (self.hp.train_steps as f64 * share).round() as usize
+        }
     }
 
     fn describe_mix(&self) -> String {
@@ -910,6 +961,9 @@ struct PracticeRecord {
     sgd_steps: usize,
     policy_kl: f32,
     value_loss: f32,
+    /// This size's benchmark after the iteration, if there was one: what the network keeps of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bench: Option<BenchRecord>,
 }
 
 impl PracticeRecord {
@@ -942,15 +996,20 @@ trait Practice<const I: usize, const P: usize> {
     /// Has its self-play use the trainer's current weights.
     fn publish(&self) -> Result<(), String>;
 
+    /// Solves this size's benchmark cubes with the weights of its self-play.
+    fn bench(&self, s: &Settings) -> BenchRecord;
+
     fn save_buffer(&self, path: &Path) -> std::io::Result<()>;
 
-    fn load_buffer(&mut self, path: &Path) -> std::io::Result<()>;
+    /// Loads its buffer at the capacity `s` gives this size.
+    fn load_buffer(&mut self, s: &Settings, path: &Path) -> std::io::Result<()>;
 }
 
 struct PracticeCube<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> {
     service: Service<I, P>,
     pool: SelfPlayPool<C, I, P, 1>,
     buffer: ReplayBuffer<I, P, 1>,
+    bench: Bench<S>,
     /// Reused between steps: states, policies and values of a batch.
     batch: [Vec<f32>; 3],
 }
@@ -961,10 +1020,12 @@ impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> Pr
         infer_batch: usize,
         devices: &[NnDevice],
         s: &Settings,
+        args: &Args,
     ) -> Result<Box<dyn Practice<OI, OP>>, String> {
         let service = trainer.build_inference_service_for_cube(C::SIZE, infer_batch, devices).map_err(|e| e.to_string())?;
         let buffer = ReplayBuffer::new(s.practice(C::SIZE).0.buffer_capacity);
-        Ok(Box::new(Self { service, pool: SelfPlayPool::default(), buffer, batch: Default::default() }))
+        let bench = Bench::parse::<C, I, P>(args)?;
+        Ok(Box::new(Self { service, pool: SelfPlayPool::default(), buffer, bench, batch: Default::default() }))
     }
 }
 
@@ -993,6 +1054,7 @@ where
             sgd_steps: 0,
             policy_kl: 0.0,
             value_loss: 0.0,
+            bench: None,
         }
     }
 
@@ -1006,18 +1068,23 @@ where
         self.service.evaluator().sync_workers().map_err(|e| e.to_string())
     }
 
+    fn bench(&self, s: &Settings) -> BenchRecord {
+        self.bench.run::<C, I, P>(s, &self.service)
+    }
+
     fn save_buffer(&self, path: &Path) -> std::io::Result<()> {
         self.buffer.save(path)
     }
 
-    fn load_buffer(&mut self, path: &Path) -> std::io::Result<()> {
+    fn load_buffer(&mut self, s: &Settings, path: &Path) -> std::io::Result<()> {
+        self.buffer.set_capacity(s.practice(C::SIZE).0.buffer_capacity);
         self.buffer.load(path)
     }
 }
 
-/// `steps` SGD steps, each on a batch of one size drawn by its share: the run's own (`buffer`) or
-/// one of `practice`, whose losses go into `records`. Then every size's self-play gets the new
-/// weights. Returns the mean losses of the run's own steps.
+/// SGD steps on batches of one size each, in random order: `own_steps` of the run's own size
+/// (`buffer`) and of each of `practice` the steps in its record, where its losses go too. Then
+/// every size's self-play gets the new weights. Returns the mean losses of the run's own steps.
 #[allow(clippy::too_many_arguments)]
 fn train_mixed<const I: usize, const P: usize>(
     trainer: &mut AlphaZeroTrainer<I, P, 1>,
@@ -1025,35 +1092,47 @@ fn train_mixed<const I: usize, const P: usize>(
     service: &Service<I, P>,
     practice: &mut [Box<dyn Practice<I, P>>],
     records: &mut [PracticeRecord],
-    s: &Settings,
-    steps: usize,
+    own_steps: usize,
+    batch: usize,
     rng: &mut SmallRng,
 ) -> Result<TrainMetrics, String> {
     let err = |e: candle_core::Error| e.to_string();
-    let mut own = Vec::with_capacity(steps);
+    let mut order: Vec<Option<usize>> = vec![None; own_steps];
+    for (i, record) in records.iter().enumerate() {
+        order.extend(std::iter::repeat_n(Some(i), record.sgd_steps));
+    }
+    order.shuffle(rng);
+    let mut own = Vec::with_capacity(own_steps);
     let mut others = vec![Vec::new(); practice.len()];
     let [mut states, mut policies, mut values] = [const { Vec::new() }; 3];
-    for _ in 0..steps {
-        let mut draw = rng.random::<f64>();
-        let other = practice.iter().position(|p| {
-            draw -= s.mix[p.cube()];
-            draw < 0.0
-        });
-        match other {
-            Some(i) => others[i].push(practice[i].train_step(trainer, s.hp.batch_size, rng)?),
+    for size in order {
+        match size {
+            Some(i) => others[i].push(practice[i].train_step(trainer, batch, rng)?),
             None => {
-                buffer.sample_flat_batch(s.hp.batch_size, &mut states, &mut policies, &mut values, rng);
-                own.push(trainer.train_step_flat(&states, &policies, &values, s.hp.batch_size).map_err(err)?);
+                buffer.sample_flat_batch(batch, &mut states, &mut policies, &mut values, rng);
+                own.push(trainer.train_step_flat(&states, &policies, &values, batch).map_err(err)?);
             }
         }
     }
     AlphaZeroTrainer::publish(service).map_err(err)?;
-    for ((p, record), steps) in practice.iter().zip(records).zip(&others) {
+    for ((p, record), losses) in practice.iter().zip(records).zip(&others) {
         p.publish()?;
-        let m = TrainMetrics::mean(steps);
-        (record.sgd_steps, record.policy_kl, record.value_loss) = (steps.len(), m.policy_kl, m.value_loss);
+        let m = TrainMetrics::mean(losses);
+        (record.policy_kl, record.value_loss) = (m.policy_kl, m.value_loss);
     }
     Ok(TrainMetrics::mean(&own))
+}
+
+/// Losses on held-out positions: of the weights, and of their average over the last steps
+/// (`ewa_*`). Averaged weights that do clearly better say the learning rate's steps are too
+/// noisy (see [`AlphaZeroTrainer::held_out_losses`]).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct HeldOutRecord {
+    positions: usize,
+    policy_kl: f32,
+    value_loss: f32,
+    ewa_policy_kl: f32,
+    ewa_value_loss: f32,
 }
 
 /// One iteration of a run, as recorded in `<save>.iterations.jsonl`. Counters are cumulative
@@ -1076,6 +1155,10 @@ struct IterationRecord {
     /// Mean positions per network call in self-play.
     batch_mean: f32,
     learning_rate: f64,
+    /// How often this iteration's steps train each of its new positions of the run's own size, with
+    /// `reuse` or with fixed steps (older records leave it out).
+    #[serde(default)]
+    reuse: f64,
     policy_kl: f32,
     value_loss: f32,
     buffer: usize,
@@ -1085,6 +1168,13 @@ struct IterationRecord {
     /// records from before the measurement).
     #[serde(default)]
     self_play_signal: Option<Signal>,
+    /// Losses on the held-out self-play positions of the run's own size after the iteration's
+    /// SGD (none before any game was held out, and in records from before the measurement).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    held_out: Option<HeldOutRecord>,
+    /// The number of the epoch this iteration ended, if it ended one (see `epoch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch: Option<usize>,
     /// The evaluation after this iteration, if there was one.
     #[serde(default)]
     eval: Option<RoundStats>,
@@ -1118,6 +1208,10 @@ impl RunFiles {
 
     fn snapshot(&self, iteration: usize) -> PathBuf {
         self.path(&format!("_iter{iteration:04}{}", checkpoints::EXTENSION))
+    }
+
+    fn epoch_snapshot(&self, epoch: usize) -> PathBuf {
+        self.path(&format!("_epoch{epoch:03}{}", checkpoints::EXTENSION))
     }
 
     /// The records of an earlier start of this run (empty for a new run).
@@ -1165,6 +1259,7 @@ fn run() -> Result<(), String> {
         2 => train::<Cube2, 24, 144, 6>(cli),
         3 if cli.get("slices", 0)? != 0 => train::<SliceCube3, 54, 324, 18>(cli),
         3 => train::<RubiksCube, 54, 324, 12>(cli),
+        4 if cli.get("slices", 1)? == 0 => train::<FreeCube4, 96, 576, 18>(cli),
         4 => train::<Cube4, 96, 576, 24>(cli),
         5 => train::<Cube5, 150, 900, 30>(cli),
         n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
@@ -1220,10 +1315,10 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     for cube in (2..=LARGEST_CUBE).filter(|&n| s.mix[n] > 0.0) {
         let devices = device.replicas(infer_workers);
         practice.push(match cube {
-            2 => PracticeCube::<Cube2, 24, 144, 6>::boxed(&mut trainer, infer_batch, &devices, &s)?,
-            3 => PracticeCube::<SliceCube3, 54, 324, 18>::boxed(&mut trainer, infer_batch, &devices, &s)?,
-            4 => PracticeCube::<Cube4, 96, 576, 24>::boxed(&mut trainer, infer_batch, &devices, &s)?,
-            _ => PracticeCube::<Cube5, 150, 900, 30>::boxed(&mut trainer, infer_batch, &devices, &s)?,
+            2 => PracticeCube::<Cube2, 24, 144, 6>::boxed(&mut trainer, infer_batch, &devices, &s, &cli)?,
+            3 => PracticeCube::<SliceCube3, 54, 324, 18>::boxed(&mut trainer, infer_batch, &devices, &s, &cli)?,
+            4 => PracticeCube::<Cube4, 96, 576, 24>::boxed(&mut trainer, infer_batch, &devices, &s, &cli)?,
+            _ => PracticeCube::<Cube5, 150, 900, 30>::boxed(&mut trainer, infer_batch, &devices, &s, &cli)?,
         });
     }
     if resume {
@@ -1232,30 +1327,24 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     } else if !init.is_empty() {
         println!("📦 New run {} from {}", files.save, start_from.display());
     }
-    if !start_from.as_os_str().is_empty() {
-        let load = |cube: usize, load: &mut dyn FnMut(&Path) -> std::io::Result<()>| {
-            let path = buffer_file(&start_from, file_cube, cube);
-            if path.exists() {
-                load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                println!("📦 Replay buffer: {}", path.display());
-            }
-            Ok::<_, String>(())
-        };
-        load(size, &mut |path| buffer.load(path))?;
-        for p in &mut practice {
-            load(p.cube(), &mut |path| p.load_buffer(path))?;
-        }
-    }
     let mut rng = SmallRng::seed_from_u64(7 + records.len() as u64);
 
     println!("{device} × {} inference worker(s) · batch {infer_batch} · {net:?}", device.replicas(infer_workers).len());
     let mut tune = TuneSettings::parse(&cli)?;
+    // The sizes with a self-play of their own: a control file changes their shares, not which they are.
+    let sizes = s.mix.map(|share| share > 0.0);
     let mut apply_control = |s: &mut Settings, tune: &mut Option<TuneSettings>, text: String, trainer: &mut AlphaZeroTrainer<I, P, 1>, buffer: &mut ReplayBuffer<I, P, 1>| {
         if text == control_text {
             return;
         }
         control_text = text;
-        let parse = |c: &Args| Ok::<_, String>((Settings::parse(&cli.overridden_by(c), size)?, TuneSettings::parse(&cli.overridden_by(c))?));
+        let parse = |c: &Args| {
+            let next = Settings::parse(&cli.overridden_by(c), size)?;
+            if next.mix.map(|share| share > 0.0) != sizes {
+                return Err("mix: a size joins or leaves the run on the command line only".to_string());
+            }
+            Ok((next, TuneSettings::parse(&cli.overridden_by(c))?))
+        };
         match Args::parse_control(&control_text).and_then(|c| Ok((parse(&c)?, c))) {
             Ok(((next, next_tune), control)) => {
                 if next_tune != *tune {
@@ -1279,6 +1368,21 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     };
     apply_control(&mut s, &mut tune, files.read_control().unwrap_or_default(), &mut trainer, &mut buffer);
     println!("{}{}", s.describe(), tune.as_ref().map_or(String::new(), TuneSettings::describe));
+    // The buffers, at the capacities of the settings in force: a control file may hold other shares.
+    if !start_from.as_os_str().is_empty() {
+        let load = |cube: usize, load: &mut dyn FnMut(&Path) -> std::io::Result<()>| {
+            let path = buffer_file(&start_from, file_cube, cube);
+            if path.exists() {
+                load(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                println!("📦 Replay buffer: {}", path.display());
+            }
+            Ok::<_, String>(())
+        };
+        load(size, &mut |path| buffer.load(path))?;
+        for p in &mut practice {
+            load(p.cube(), &mut |path| p.load_buffer(&s, path))?;
+        }
+    }
     let evaluate = |s: &Settings, iter: usize| {
         let t = Instant::now();
         let seed = if s.eval_seed > 0 { s.eval_seed } else { 900_000 + iter as u64 };
@@ -1309,6 +1413,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let resumed_center = records.last().and_then(|r| r.tuning.as_ref()).map(|t| t.center.clone());
     let mut tuner: Option<SelfPlayTuner> = None;
     let started_at = records.len();
+    let mut unsaved = false;
     loop {
         // The control file, re-read before every iteration; a broken one changes nothing.
         let before = s;
@@ -1351,22 +1456,27 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         let beam = (s.beam.secs > 0.0).then(|| beam_phase::<C, S, I, P>(&s, &service, last_eval.as_ref(), 500_000 + iter as u64 * 7919, &mut buffer));
         let beam_secs = beam.as_ref().map_or(0.0, |b| b.secs);
         let t_sgd = Instant::now();
-        let added = sp.positions.len()
-            + practised.iter().map(|p| p.positions).sum::<usize>()
-            + beam.as_ref().map_or(0, |b| b.positions * s.beam.copies);
-        let sgd_steps = if s.reuse > 0.0 {
-            (s.reuse * added as f64 / s.hp.batch_size as f64).ceil() as usize
-        } else {
-            s.hp.train_steps
-        };
+        let new_positions = sp.positions.len() + beam.as_ref().map_or(0, |b| b.positions * s.beam.copies);
+        let own_steps = s.steps(new_positions, s.own_share());
+        for p in &mut practised {
+            p.sgd_steps = s.steps(p.positions, s.mix[p.cube]);
+        }
+        let sgd_steps = own_steps + practised.iter().map(|p| p.sgd_steps).sum::<usize>();
         let m = if sgd_steps == 0 || buffer.is_empty() {
             TrainMetrics::default()
         } else if !practice.is_empty() {
-            train_mixed(&mut trainer, &buffer, &service, &mut practice, &mut practised, &s, sgd_steps, &mut rng)?
+            train_mixed(&mut trainer, &buffer, &service, &mut practice, &mut practised, own_steps, s.hp.batch_size, &mut rng)?
         } else {
             trainer.train_epoch(&buffer, &service, s.hp.batch_size, sgd_steps, &mut rng).map_err(err)?
         };
         let sgd_secs = t_sgd.elapsed().as_secs_f64();
+        let held_out = trainer.held_out_losses(&buffer).map_err(err)?.map(|h| HeldOutRecord {
+            positions: h.positions,
+            policy_kl: h.current.policy_kl,
+            value_loss: h.current.value_loss,
+            ewa_policy_kl: h.ewa.policy_kl,
+            ewa_value_loss: h.ewa.value_loss,
+        });
         trainer.save_checkpoint(files.weights()).map_err(err)?;
         if s.snapshot_every > 0 && iter.is_multiple_of(s.snapshot_every) {
             trainer.save_checkpoint(files.snapshot(iter)).map_err(err)?;
@@ -1374,9 +1484,10 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
 
         let self_play = RoundStats::new(&sp_settings.rounds, &sp.episodes);
         let prev = records.last();
+        let trained = train_secs + self_play_secs + practice_secs + beam_secs + sgd_secs;
         let record = IterationRecord {
             iteration: iter,
-            train_secs: train_secs + self_play_secs + practice_secs + beam_secs + sgd_secs,
+            train_secs: trained,
             wall_secs: wall_before + wall_start.elapsed().as_secs_f64(),
             games: prev.map_or(0, |r| r.games) + sp.total_games,
             positions: prev.map_or(0, |r| r.positions) + sp.positions.len(),
@@ -1386,9 +1497,12 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             sims_per_sec: simulations as f64 / self_play_secs.max(1e-6),
             batch_mean,
             learning_rate: s.hp.learning_rate,
+            reuse: (own_steps * s.hp.batch_size) as f64 / new_positions.max(1) as f64,
             policy_kl: m.policy_kl,
             value_loss: m.value_loss,
             buffer: buffer.len(),
+            held_out,
+            epoch: s.epoch_ended(train_secs, trained),
             eval: None,
             bench: None,
             practice: practised,
@@ -1438,24 +1552,37 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         if !signals.is_empty() {
             println!("          learning signal: {}", signals.join(" | "));
         }
+        let epoch = record.epoch;
         records.push(record);
-        if s.eval_every > 0 && iter.is_multiple_of(s.eval_every) {
+        let record = records.last_mut().expect("just pushed");
+        if let Some(epoch) = epoch {
+            trainer.save_checkpoint(files.epoch_snapshot(epoch)).map_err(err)?;
+            println!("   epoch {epoch} ended");
+        }
+        if epoch.is_some() || (s.eval_every > 0 && iter.is_multiple_of(s.eval_every)) {
             let stats = evaluate(&s, iter);
-            records.last_mut().expect("just pushed").eval = Some(stats.clone());
+            record.eval = Some(stats.clone());
             last_eval = Some(stats);
         }
-        if s.bench_every > 0 && iter.is_multiple_of(s.bench_every) {
-            let record = bench.run::<C, I, P>(&s, &service);
-            println!("   {}", record.line());
-            records.last_mut().expect("just pushed").bench = Some(record);
+        if epoch.is_some() || (s.bench_every > 0 && iter.is_multiple_of(s.bench_every)) {
+            let own = bench.run::<C, I, P>(&s, &service);
+            println!("   {}", own.line(size));
+            record.bench = Some(own);
+            for (p, practised) in practice.iter().zip(&mut record.practice) {
+                let kept = p.bench(&s);
+                println!("   {}", kept.line(p.cube()));
+                practised.bench = Some(kept);
+            }
         }
         files.write_records(&records).map_err(|e| format!("writing the iteration records: {e}"))?;
-        if s.buffer_every > 0 && iter.is_multiple_of(s.buffer_every) {
+        unsaved = true;
+        if epoch.is_some() || (s.buffer_every > 0 && iter.is_multiple_of(s.buffer_every)) {
             save_buffers(&buffer, &practice, &files, size)?;
+            unsaved = false;
         }
     }
-    let unsaved = records.last().is_some_and(|r| !r.iteration.is_multiple_of(s.buffer_every.max(1)));
-    if s.buffer_every > 0 && records.len() > started_at && unsaved {
+    // A run that saves its buffers at all leaves them as they were when it stopped.
+    if unsaved && (s.buffer_every > 0 || s.epoch > 0.0) {
         save_buffers(&buffer, &practice, &files, size)?;
     }
     print_summary(&records[started_at..]);

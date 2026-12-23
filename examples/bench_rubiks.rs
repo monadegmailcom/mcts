@@ -10,7 +10,8 @@
 //! record per step, so a cancelled job keeps the finished steps.
 //!
 //! Options (`key=value`):
-//! - `cube=3` (`2` to `5`, see [`mcts::games::ncube`]); `slices=1`: the 3x3x3 turns its middle layers too
+//! - `cube=3` (`2` to `5`, see [`mcts::games::ncube`]); `slices`: as in `train_rubiks` (`1`: the 3x3x3 turns
+//!   its middle layers too; `0`: the 4x4x4 without its `D`, `L` and `B` turns)
 //! - `model=` (required): the network, a file in the checkpoint folder; a network that fits every
 //!   size ([`mcts::nn::AlphaZeroNetConfig::BrickNet`]) may come from another cube
 //! - `out=<model>_bench`: name of the results file
@@ -61,7 +62,7 @@ use mcts::alphazero::{AlphaZeroGame, NnEvaluator};
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::game::Game;
-use mcts::games::ncube::{Cube2, Cube4, Cube5, SliceCube3, StickerCube};
+use mcts::games::ncube::{Cube2, Cube4, Cube5, FreeCube4, SliceCube3, StickerCube};
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
 use mcts::games::rubiks_cube::{NO_MOVE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
 use mcts::hyperparams::AlphaZeroHyperparams;
@@ -257,6 +258,7 @@ fn run() -> Result<(), String> {
         2 => bench::<Cube2, 24, 144, 6>(args),
         3 if args.get("slices", 0)? != 0 => bench::<SliceCube3, 54, 324, 18>(args),
         3 => bench::<RubiksCube, 54, 324, 12>(args),
+        4 if args.get("slices", 1)? == 0 => bench::<FreeCube4, 96, 576, 18>(args),
         4 => bench::<Cube4, 96, 576, 24>(args),
         5 => bench::<Cube5, 150, 900, 30>(args),
         n => Err(format!("cube={n}: sizes 2 to 5 are built in")),

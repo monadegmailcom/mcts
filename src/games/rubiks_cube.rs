@@ -662,7 +662,7 @@ impl RubiksSettings {
     /// Clamps the settings to sane ranges.
     pub fn sanitized(self) -> Self {
         let r = self.rounds;
-        let max_rounds = r.max_rounds.clamp(1, 40);
+        let max_rounds = r.max_rounds.clamp(1, 100);
         Self {
             discount: self.discount.clamp(0.5, 1.0),
             horizon: self.horizon.max(0.0),
@@ -674,6 +674,7 @@ impl RubiksSettings {
                 moves_per_turn: r.moves_per_turn.min(10),
                 extra_moves: r.extra_moves,
                 max_moves: r.max_moves.max(1),
+                free_scrambles: r.free_scrambles,
             },
         }
     }
@@ -916,11 +917,14 @@ pub struct RoundGame {
     pub moves_per_turn: u8,
     pub extra_moves: u8,
     pub max_moves: u8,
+    /// Scramble with [`StickerCube::free_moves`] only: a cube that also turns the layers which
+    /// otherwise never turn then plays the same cubes as the one that leaves those turns out.
+    pub free_scrambles: bool,
 }
 
 impl Default for RoundGame {
     fn default() -> Self {
-        Self { first_round: 0, max_rounds: 26, moves_per_turn: 2, extra_moves: 10, max_moves: 100 }
+        Self { first_round: 0, max_rounds: 26, moves_per_turn: 2, extra_moves: 10, max_moves: 100, free_scrambles: false }
     }
 }
 
@@ -959,7 +963,7 @@ impl RoundGame {
     {
         // Scrambles that cancel out (e.g. `U D U' D'`) are drawn again.
         loop {
-            let stickers = C::scramble(round, rng);
+            let stickers = if self.free_scrambles { C::scramble_with(&C::free_moves(), round, rng) } else { C::scramble(round, rng) };
             if stickers != C::solved() {
                 return C::game(stickers, self.move_budget(round) as usize);
             }

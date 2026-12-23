@@ -28,7 +28,7 @@ if [[ ${#configs[@]} -eq 0 ]]; then
         "1024 games, 1000 steps:games=1024,steps=1000"
     )
 fi
-common="${SWEEP_ARGS:-iterations=4 eval_every=0 first_round=7}"
+common="${SWEEP_ARGS:-iterations=4 eval_every=0 first_round=7 steps=500}"
 bucket="${MCTS_CHECKPOINT_DIR:?MCTS_CHECKPOINT_DIR must name the folder holding the checkpoint}"
 results="${SWEEP_RESULTS:-$(dirname "$bucket")/sweeps/$(date -u +%Y%m%d-%H%M%S).txt}"
 mkdir -p "$(dirname "$results")"
@@ -44,7 +44,7 @@ for i in "${!configs[@]}"; do
     options="${configs[$i]#*:}"
     echo "=== $name: ${options:-defaults}"
     # shellcheck disable=SC2086  # $common and the options are word lists on purpose
-    summary="$(train_rubiks init="$init" save="sweep$i" $common ${options//,/ } 2>&1 | tee /dev/stderr | grep '^summary:' || echo 'summary: failed')"
+    summary="$(train_rubiks init="$init" save="sweep$i" ${options//,/ } $common 2>&1 | tee /dev/stderr | grep '^summary:' || echo 'summary: failed')"
     echo "$name (${options:-defaults}) ${summary#summary: }" | tee -a "$results"
 done
 echo "Results: $results"

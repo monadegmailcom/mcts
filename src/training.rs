@@ -723,18 +723,21 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
     }
 
     /// Saves the model weights to `path` in `.safetensors` format, with the architecture in the
-    /// file's metadata (see [`crate::checkpoints`]).
+    /// file's metadata (see [`crate::checkpoints`]). The file is written beside `path` and moved
+    /// there whole: a reader, or a run killed while it saves, never finds half a checkpoint.
     pub fn save_checkpoint<Pth: AsRef<Path>>(&self, path: Pth) -> Result<()> {
         let path = path.as_ref();
+        let part = path.with_extension("part.safetensors");
         match &self.imp {
             TrainerImpl::Candle(t) => {
                 let _metal = metal_guard(&t.device);
-                t.varmap.save(path)?;
+                t.varmap.save(&part)?;
             }
             #[cfg(feature = "tch")]
-            TrainerImpl::Tch(t) => t.save(path)?,
+            TrainerImpl::Tch(t) => t.save(&part)?,
         }
-        crate::checkpoints::write_net_config(path, &self.net_config).map_err(candle_core::Error::wrap)
+        crate::checkpoints::write_net_config(&part, &self.net_config).map_err(candle_core::Error::wrap)?;
+        std::fs::rename(&part, path).map_err(candle_core::Error::wrap)
     }
 
     /// Loads model weights from a `.safetensors` checkpoint at `path` (written by either backend);

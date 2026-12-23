@@ -29,6 +29,7 @@ workerPoolSpecs:
         - fail_values=0
         # An eighth of run1's MCTS games, so the beam's positions are about a third of the new data.
         - games=64
+        - steps=500
         # Beam search: 60 s per iteration at width 512 over 8 depths from the first depth the
         # last evaluation solved less than 95% of; each solution position goes in twice.
         - beam_secs=60
