@@ -51,10 +51,8 @@ final class Solver {
     private(set) var scramble: [Move] = []
     /// The beam width as a power of two, so the slider is finer for narrow beams.
     var widthExponent = log2(Double(BeamSettings.recommended(size: 3).width))
-    /// The slider's right end; letting go there raises it by one doubling, up to `maxWidthLimit`.
-    private(set) var maxWidthExponent = 10.0
-    static let minWidthExponent = 3.0
-    static let maxWidthLimit = 16.0
+    /// The slider's range, widths 8 to 4096: far wider beams run the phone out of memory.
+    static let widthExponents = 3.0...12.0
     private(set) var status = "Loading the network…"
     private(set) var solution: [Move]?
     /// The cube the solution solves.
@@ -105,15 +103,9 @@ final class Solver {
     /// The moves of the cube's size, for its buttons.
     var moves: [Move] { CubeGeometry.of(size).moves }
 
-    var width: Int { Int(pow(2, widthExponent).rounded()) }
-    var maxWidth: Int { Int(pow(2, maxWidthExponent)) }
+    var width: Int { Self.width(widthExponent) }
 
-    /// Called when the slider is let go: at its right end, the range grows by one doubling.
-    func widthSliderReleased() {
-        if widthExponent >= maxWidthExponent - 0.01, maxWidthExponent < Self.maxWidthLimit {
-            maxWidthExponent += 1
-        }
-    }
+    static func width(_ exponent: Double) -> Int { Int(pow(2, exponent).rounded()) }
 
     // MARK: Turning the cube
 

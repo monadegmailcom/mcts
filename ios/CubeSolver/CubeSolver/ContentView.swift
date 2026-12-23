@@ -77,16 +77,14 @@ struct ContentView: View {
                 }
                 Slider(
                     value: $solver.widthExponent,
-                    in: Solver.minWidthExponent...solver.maxWidthExponent,
+                    in: Solver.widthExponents,
                     label: { Text("Beam width") },
-                    minimumValueLabel: { Text("\(Int(pow(2, Solver.minWidthExponent)))") },
-                    maximumValueLabel: { Text("\(solver.maxWidth)") },
-                    onEditingChanged: { editing in if !editing { solver.widthSliderReleased() } }
+                    minimumValueLabel: { Text("\(Solver.width(Solver.widthExponents.lowerBound))") },
+                    maximumValueLabel: { Text("\(Solver.width(Solver.widthExponents.upperBound))") }
                 )
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-                Text("Wider beams search more cubes per step: slower, but usually shorter solutions. "
-                    + "Let go at the right end to double the range.")
+                Text("Wider beams search more cubes per step: slower, but usually shorter solutions.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                 HStack {
