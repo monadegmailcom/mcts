@@ -6,6 +6,8 @@ This playbook collects experience and recommendations for the 3×3×3 cube, from
 - How to supervise a run in general: [training-supervision.md](training-supervision.md). The cube
   has no opponents and no Elo; §5 says what replaces them.
 - Engine tuning and hardware numbers: [engine-tuning.md](engine-tuning.md).
+- Bigger cubes, one network for several sizes, and how a watcher guides long runs:
+  [cube-ladder-plan.md](cube-ladder-plan.md).
 
 ## 1. The game as a training problem
 

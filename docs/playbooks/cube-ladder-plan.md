@@ -1,0 +1,490 @@
+# Plan: training the cube ladder under watch
+
+Status: **draft of Dec 23, 2026.** It says how a watcher on the Raspberry Pi guides long training
+runs on a paid pod, from the 2×2×2 up, and when it stops them. **Changed on Dec 24:** the sizes 2, 3
+and 4 are no longer stepped up one after the other. One network trains on all three at once, from
+scratch (§13); what the text below says about the ladder holds for the sizes after them.
+
+- General supervision rules, from the UTTT runs: [training-supervision.md](training-supervision.md).
+- The 3×3×3 so far: [rubiks-cube.md](rubiks-cube.md). The network: [brick-network.html](../brick-network.html).
+
+## 1. Goals, in order
+
+1. **Regain the 2×2×2 and 3×3×3** with the brick network, at the strength of today's sticker networks.
+2. **A valid 4×4×4 solver:** every random cube solved, with a narrow beam.
+3. **5, 6, 7** with the same method, to see whether and where it hits a wall.
+4. **The hope:** from some size on, the next size gets easier, not harder. The plan measures this
+   (§10), so that we see it if it happens.
+
+Two principles hold throughout:
+
+- **A smart network, a narrow beam.** Strength is always measured at narrow beam widths (8 and 16).
+  A wide beam may make a finished solver more reliable, but it never counts as progress in training.
+- **No paid compute without the watcher.** The Mac is for building and for short tests.
+
+## 2. Where we stand, honestly
+
+| Question | Evidence | Verdict |
+|---|---|---|
+| Is the brick network a good network for one size? | 3×3×3: 72% of random cubes after 1 h, sticker network 43%. 4×4×4: level with stickers | Yes for the 3×3×3, open beyond |
+| Does a smaller cube's network help the next size? | 2 → 3: no help. 3 → 4: worse than from scratch for the whole hour | **Not yet** |
+| Does one network for several sizes work? | 2+3 together: 2×2×2 perfect, but 21% on the 3×3×3 against 72% alone. Two changes are mixed up in this test (§7) | **Not yet**, not settled |
+| Does knowledge carry over without training? | 3 → 4: nothing. 4 → 5: 56 of 100 easy cubes against 21 untrained | Grows with the size |
+
+So the step from one size to the next is **not solved**.
+
+**Decided on Dec 23:** the ladder is the method all the same. One network learns the sizes 2 and 3
+together and is the start for the 4×4×4; the network for 2, 3 and 4 is the start for the 5×5×5, and
+so on. Training a size from scratch stays in the plan only as the mark to compare with (§7).
+
+**Decided on Dec 24,** after the ladder test of Dec 23 (§7): for 2, 3 and 4 there are no steps. A
+start from the 2+3 network learned the 4×4×4 slower than a fresh network, twice. One network now
+trains on the three sizes at once, from scratch, on a pod, with shares that are adjusted as it
+goes (§13). Whether the next size, the 5×5×5, starts from that network or joins the same way is
+decided when we get there.
+
+## 3. The yardstick
+
+Each run has **one fixed yardstick**, measured after every epoch on the same cubes. Losses don't
+serve: they change their meaning whenever the search settings change.
+
+| Yardstick | What is measured | Used |
+|---|---|---|
+| **Random cubes** | 300 fixed random cubes, beam widths 8 and 16, ranking `mix0.4`: cubes solved of 600 (`bench_every`, `bench_rubiks`) | As soon as a network solves any random cube |
+| **Reach** | 100 fixed cubes per scramble depth, beam width 16: the deepest depth with at least half solved | Before that, and for every new size |
+| **Solution length** | Average moves of the solved cubes; on the 2×2×2 the share of shortest solutions (`optimal_cube2`) | For the finished solver |
+| **Retention** | The random-cube yardstick of every smaller size the network still serves | Networks for several sizes |
+
+**Where the networks stand on these yardsticks** (measured Dec 23):
+
+| Network | Trained | Random 3×3×3 cubes, widths 8 + 16 (of 600) |
+|---|---|---|
+| Best sticker network (`rubiks_best_t2`) | many pod-hours, with beam search | **296** (98 + 198) |
+| Brick network, 3×3×3 alone | 1 h on the Mac | 44 (8 + 36) |
+| Brick network, 2+3 together, 3×3×3 with 18 turns, scrambled with all 18 | 1 h on the Mac | 5 (0 + 5) |
+| Brick network, 2+3 together, 3×3×3 with 12 turns (`cube23`) | 1 h on the Mac | 35 (3 + 32) |
+
+The 2×2×2 network `cube2_pilot` solves every cube and finds a shortest solution for 56% of 1,000
+cubes at width 8 and for 89% at width 64.
+
+**Noise.** Of 600 cubes, a difference below about 25 is noise; of 200, below about 15. The watcher
+never acts on less. At widths 8 and 16 a weak network's count also jumps from epoch to epoch
+(`cube23`: 40, 24, 35 of 600), so one low epoch is not a drop: it has to last two.
+
+**Epoch.** A fixed training time, 30 minutes on a pod. It ends with a snapshot under a new name, the
+yardstick, and a copy of both on the Pi. A pod without a volume loses everything that wasn't copied.
+
+**Stall.** The yardstick gained less than the noise over the last 4 epochs. As long as a network
+solves fewer than 5% of the random cubes at both ends of that stretch, the reach is judged in its
+place. The reach moves little while the yardstick is already rising: in `cube23` it went from 8.9
+to 9.2 while the cubes solved at width 64 doubled. So it is only the measure for a network that
+solves no random cube yet.
+
+**One game per mark.** A network is measured in the game it was trained in. The 296 of 600 is from
+the 3×3×3 with its 12 face turns.
+
+## 4. Who adjusts what
+
+Not every setting can be tuned the same way. The bandit judges a setting within one iteration, by
+how many cubes the search solves per thousand simulations. That works for the search. It can't work
+for the learning rate, whose effect shows only many iterations later.
+
+| Settings | How they are adjusted | Exists? |
+|---|---|---|
+| Search: `sims`, `c_init`, `eps`, `alpha` | **Bandit inside the run** (`tune=`), all the time | Yes |
+| Learning rate | **Averaged weights:** if the average of the last weights is clearly better on held-out positions, the steps are too noisy: lower the rate 3×. No extra compute | Recorded; the rule has not fired in a real run yet |
+| `q_weight`, `reuse`, beam share (`beam_secs`), training beam width, practice shares | **Fork test:** from the same snapshot, 3–4 short runs with different values, the yardstick decides (`tune_train`). Only on a stall, costs 3–4 epochs | Yes |
+| Network size: width, depth, mixtures | **Growth step** on a stall when the other levers are used up (§5) | No |
+| Beam of the finished solver: width, `mix`, `mass`, `margin` | **Tuned once at the end** (`tune_beam`): the narrowest beam that solves every cube | Yes |
+
+### Reuse and the buffer
+
+**Reuse** is how often training sees each position on average:
+`reuse = steps × batch / new positions per iteration`. The buffer size is not part of it. A bigger
+buffer keeps positions longer and draws each of them less often per iteration, which cancels out.
+What the buffer sets is the **window**: how many iterations old the training data may be.
+
+| | Reuse | Window (iterations in the buffer) |
+|---|---|---|
+| 3×3×3, today's runs | 26 in the first iteration, about 8 later | about 16 |
+| 4×4×4, today's runs | 30 at first, about 10 later | about 21 |
+| 2×2×2 pilot | 20 in the first iteration, about 4 later | about 8 |
+
+- **Default from now on: `reuse=8`,** in place of a fixed number of steps (built). In a run of
+  several sizes every size gets its steps by its own new positions. The steady state stays as
+  it was. What goes away is the very high reuse of the first iterations, where a young network was
+  trained 26 times on its first few positions.
+- **With beam search in training** the best 3×3×3 network ran at a reuse of about 1: the beam adds
+  many positions per iteration. The reuse is therefore set per phase, and it is one of the settings
+  the fork tests cover.
+- **The buffer as a window** (the last 16 iterations, whatever their size) is a possible second
+  setting. It would follow the cube size by itself. Not built.
+
+## 5. A network that grows with the cube
+
+Today every size has the same network: 32 mixtures of 64 numbers, a tower 512 wide and 4 blocks
+deep. A 3×3×3 has 26 bricks, a 7×7×7 has 218. The same 2,048 numbers can't describe both equally well.
+
+**Proposal:** the sizes become settings of the network, chosen per cube size and raised when
+training stalls. As a starting rule, to be tested and not yet a finding:
+
+| Cube | Bricks | Mixtures | Tower width |
+|---|---|---|---|
+| 2, 3 | 8, 26 | 32 | 512 |
+| 4 | 56 | 32 to 64 | 512 |
+| 5 | 98 | 64 | 768 |
+| 6, 7 | 152, 218 | 96, 128 | 1024 |
+
+- **Growing must not lose what was learned.** New mixtures and blocks can be added so that the
+  network computes exactly the same as before, and then learns to use them. This tool isn't built.
+- **New layer depths must not start blank.** A layer's depth is one separate input per depth today,
+  so each bigger cube brings a layer the network knows nothing about. Depth should also be given as
+  smoothly changing numbers. Filling a new depth from its neighbour raised the 5×5×5 head start
+  from 56 to 72 of 100.
+- **First test, 40 minutes on the Mac:** the 4×4×4 with 32 against 64 mixtures.
+
+## 6. Game settings that must grow with the cube
+
+The round game is set up for the 3×3×3. Three of its settings stop a bigger cube short:
+
+| Setting | Today | Problem from the 4×4×4 on | Proposal |
+|---|---|---|---|
+| Deepest scramble (`rounds`) | 26, at most 100 (40 until Dec 24) | A random 4×4×4 is about 50 moves from solved, a 5×5×5 about 95 (best known solutions, every layer one move). The training never sees such cubes | The deepest round follows the reach: always a few rounds beyond what is solved, without an upper limit |
+| Move budget per cube | at most 100 | Too few for the solutions of the 5×5×5 | Grows with the round, as now, without the limit of 100 |
+| Value of a cube (`discount` 0.9) | 0.9 per move to solved | 50 moves from solved is worth 0.005: the network can't tell far cubes apart | A discount per size that leaves a typical random cube worth about 0.1, as 0.9 does on the 3×3×3: about 0.955 for the 4×4×4, 0.975 for the 5×5×5 |
+
+- **The linear value scale is not the way out for now.** On the 2×2×2 it lost: 59% to 73% shortest
+  solutions at width 64, depending on the horizon, against 78% with the discount.
+- **The discount per size is a proposal, not a finding.** First test: the 4×4×4 for 40 minutes with
+  0.9 against 0.955.
+- **A network for several sizes** needs one value scale for all of them, or the size as an input.
+  This is open.
+
+### Which turns a cube offers (decided: all `6 n`)
+
+One layer per axis is held still, so that the cube can't turn as a whole: the middle layer of an
+odd cube, the D, L and B faces of an even one. Turning a held layer is the same as turning all
+other layers of its axis the other way. A cube can offer that as one move (`6 n` turns) or leave
+it out (`6 (n − 1)` turns). First measured on Dec 23, 20 minutes of training each, one run each:
+
+| Cube | Turns offered | Solved |
+|---|---|---|
+| 3×3×3 | 12 (held layers left out) | **125** of 300 random cubes, width 64 |
+| 3×3×3 | 18 (all) | 18 of 300 |
+| 4×4×4 | 18 (held layers left out) | **104** of 200 cubes 12 turns from solved, width 32 |
+| 4×4×4 | 24 (all) | 65 of 200 |
+
+**These four numbers do not show what they seem to.** Each run scrambled its training cubes with
+its own turns, so two things changed at once: the turns offered and the cubes trained on. A test on
+Dec 23 took them apart on the 3×3×3. Four runs of 20 minutes from one binary, each measured on the
+same 300 random cubes at width 64, searched with 12 turns:
+
+| Run | Turns offered | Training cubes scrambled with | 10 min | 20 min | Positions |
+|---|---|---|---|---|---|
+| `ref12` | 12 | the 12 face turns | 26 | **114** | 1.43 M |
+| `face18` (`free_scrambles=1`) | 18 | the 12 face turns | 56 | **99** | 1.44 M |
+| `all18` | 18 | all 18 turns | 7 | 29 | 1.23 M |
+| `sims18` (`sims=300`) | 18 | all 18 turns | 11 | 17 | 0.97 M |
+
+- **The scrambles are the cause.** With 18 turns offered in both runs, changing only how the
+  training cubes are scrambled moves 29 to 99 (7 to 56 after 10 minutes).
+- **A cost of the six extra turns is not shown.** 114 against 99 is about the spread of one run
+  against another (about 12 cubes), and after 10 minutes the 18-turn run is ahead.
+- **More search does not rescue the 18-turn scrambles.** At the positions `sims18` reached,
+  `all18` stood at about 20; `sims18` has 17.
+- **Searching with 18 turns in place of 12 makes little difference** for an 18-turn network: 94
+  against 99 for `face18`, 25 against 29 for `all18`. Both a little lower, as on the 4×4×4 below.
+- Why a network trained on scrambles with all 18 turns does so much worse on random cubes is open.
+  The test shows that it does, not why.
+- One run per arm. The gap between 29 and 99 is far outside the noise; the order of `ref12` and
+  `face18` is not settled.
+
+**The same test on the 4×4×4** (Dec 23, three runs of 20 minutes from one binary, beam width 32,
+300 cubes per number; random 4×4×4 cubes are out of reach this early, so the cubes are a fixed
+number of turns from solved):
+
+| Run | Turns offered | Training cubes scrambled with | 12 of the 18 turns | 16 of the 18 turns | 8 of all 24 turns | 10 of all 24 | 12 of all 24 |
+|---|---|---|---|---|---|---|---|
+| `free18` | 18 | those 18 turns | **148** | 23 | 171 | 109 | 57 |
+| `face24` (`free_scrambles=1`) | 24 | those 18 turns | **142** | 28 | 230 | 148 | 66 |
+| `all24` | 24 | all 24 turns | 93 | 15 | **271** | **177** | **79** |
+
+(The first two columns are searched with 18 turns and are the same cubes for all three runs; the
+last three are searched with 24 turns, which for `free18` includes three layers it never turned
+in training. One run per arm; two runs of the same kind differ by about 12 of 300.)
+
+- **Offering the six extra turns does not slow learning here either.** `free18` and `face24`
+  train on the same cubes and solve the same number: 148 and 142, 23 and 28.
+- **Searching with the extra turns costs a little at a fixed width.** Each 24-turn network solves
+  fewer cubes searched with 24 turns than with 18, in all eight pairs measured (142 → 136,
+  28 → 18, 93 → 83, 15 → 13 after 20 minutes). Each pair alone is within the spread; eight of
+  eight is not. A 24-turn network can be searched with 18.
+- **How the training cubes are scrambled decides which cubes a network is good at.** Each of the
+  two 24-turn networks is ahead on the kind of cube it trained on. Away from home `face24` keeps
+  about 85% of what the home network solves (230/271, 148/177, 66/79) and `all24` about 65%
+  (93/142). A hint only: the two kinds of cube are not equally hard.
+- **There is no neutral test on the 4×4×4 yet.** On the 3×3×3 the random cubes were neutral ground
+  and the face-turn scrambles won there by far. On the 4×4×4 that question stays open until a
+  network solves random cubes.
+
+What follows:
+
+- **Decided (Dec 23): training offers all `6 n` turns at every size.** The rule "every size
+  offers `6 (n − 1)` turns" had lost its evidence, and one move set for all sizes is what the
+  ladder wants. (On the 2×2×2 the six extra turns would be exact copies of the other six; it keeps
+  its 6.) The code's defaults are not changed yet: the 3×3×3 alone still starts with 12 turns
+  unless `slices=1` is given.
+- **How the training cubes are scrambled is not decided.** The tests from here on scramble without
+  the held layers (`free_scrambles=1`), which won on the 3×3×3's random cubes; on the 4×4×4 it is
+  open (above).
+- **Earlier results with the same two things mixed** are to be read with this in mind: the
+  4×4×4 pair in the first table (its 24-turn run scrambled with 24 turns and was tested on
+  18-turn scrambles, as `all24` here), the joint 2+3 run with
+  an 18-turn 3×3×3 (5 against 35 of 600, §3 and §7), and the 18-turn rows of §3.
+
+## 7. Stepping up a size: making the ladder work
+
+The ladder is decided (§2). What is open is **how** to start from the smaller sizes' network so
+that it helps. The mark: on the 4×4×4, a start from the 2+3 network should at least reach what
+training from scratch reaches in the same time, and the smaller sizes must keep their strength.
+
+The ways tried and to try, each a 20 to 60 minute test on the Mac:
+
+| | Method | Result |
+|---|---|---|
+| A | From scratch | Baseline: 50 of 200 after 20 min, 68 after 60 |
+| B | Start from one smaller size's network as it is | 26 after 20 min, 46 after 60: **worse**. From the 2+3 network (`start`, Dec 23): 109 of 300 against 142, worse again |
+| C | **The ladder as decided:** start from a network trained on 2+3 together, which stay in practice | First try: 14, 28, 43 after 20, 40, 60 min, and the 3×3×3 fell from 63 to 24 of 300 (width 64) while in practice. Its 2+3 network was weak from the 18 turns (see below). **Repeated on Dec 23 from `cube23`: still behind scratch**, see "The ladder test of Dec 23" below |
+| D | As C, but with the weights shrunk and slightly shaken first, which restores the ability to learn | Not tested |
+| E | As C, but only the lower layers (bricks, positions, mixtures) are taken over and the tower starts fresh | Not tested |
+| F | From scratch, with the smaller sizes in practice | Not tested; separates "start" from "practice" |
+
+What these tests can and can't say:
+
+- **They cover the first hour,** where only self-play trains. The strong 3×3×3 network came from
+  many more hours with beam search in training. A method may behave differently there.
+- **The mark rests on one run of A.** Two runs of the same kind differed by 12 (68 and 80, brick
+  and sticker network). A is repeated once to see the spread from run to run.
+
+What test C mixed up, and what the control run of Dec 23 settled:
+
+- **Sharing or the 18 turns? The 18 turns, and of those the scrambles (§6).** The 3×3×3 after 20 minutes, 300 random cubes at width
+  64: alone with 12 turns 125 solved, alone with 18 turns 18, together with the 2×2×2 (18 turns) 13.
+  Both 18-turn networks are near zero, so this says little about sharing itself. See "Which turns
+  a cube offers" in §6.
+- **Sharing costs the 3×3×3 the time the 2×2×2 takes, and no more.** One network on the 12-turn
+  3×3×3 (90% of the games) and the 2×2×2 (10%), `cube23`, against the 3×3×3 alone, both with 500
+  steps per iteration and measured on the same cubes:
+
+  | Training time | Random cubes, width 64 (of 300): together / alone | 14 moves, width 16 (of 300) | MCTS score |
+  |---|---|---|---|
+  | 20 min | 98 / 125 | 38 / 43 | 10.36 / 10.50 |
+  | 40 min | 165 / 198 | 50 / 51 | 10.62 / 10.70 |
+  | 60 min | **206 / 206** | 59 / 46 | 10.78 / 11.10 |
+
+  In equal time the joint network is behind at 20 and 40 minutes (beyond the noise of about 18 of
+  300) and level after an hour; its MCTS score is lower at every mark. The 2×2×2 took 14% of the
+  time, so the joint network had seen 20% fewer 3×3×3 positions at 20 minutes and 16% fewer later
+  (4.0 against 4.8 million at the end). At equal 3×3×3 positions, with the alone marks read off
+  between their points, it is level throughout: 98 against 100, 165 against 175, 206 against 202.
+  On the yardstick (widths 8 + 16) it has 35 of 600 against 44, within the noise. One run each,
+  and the alone network was trained before the middle layer got its own input and was converted.
+- **The 2×2×2 inside the joint network is behind.** It solves every cube, but finds a shortest
+  solution for 39% of 1,000 cubes at width 8 and 80% at width 64. A brick network on the 2×2×2
+  alone had 44% and 88% after the same number of 2×2×2 positions (about 510,000) and training
+  steps. That is beyond the noise. For stage 1 it means: at a 10% share the 2×2×2 is far from its
+  gate (56% and 89%) after an hour, and it may need a larger share at first.
+- **Practice shares by time, not by games.** The mastered 2×2×2 took as long per iteration as the
+  3×3×3, at a 30% share of the games. A mastered size should get a few percent, just enough to keep it.
+- **Small shares may play stale games** (an estimate, not measured). To keep the GPU busy, every
+  size has 512 games in play however few it finishes per iteration. At a 10% share a game then
+  lasts about 10 iterations. The control shows this was not what cost the 3×3×3 its strength.
+
+### The ladder test of Dec 23
+
+The 4×4×4 from the 2+3 network `cube23` (one hour, 12-turn 3×3×3), with the binary, settings and
+cubes of `face24` (§6), which is the from-scratch mark: 24 turns offered, training cubes scrambled
+without the held layers. `start` trains the 4×4×4 alone, `ladder` keeps the 2×2×2 (10%) and the
+3×3×3 (20%, 18 turns offered, face-turn scrambles) in practice. Cubes solved of 300, 12 turns
+from solved, width 32, searched with 18 turns:
+
+| Run | 4×4×4 positions | Solved | Searched with 24 turns | Self-play score |
+|---|---|---|---|---|
+| Before any 4×4×4 training | 0 | 0 | 0 | 2.7 (MCTS) |
+| `face24`, from scratch, 10 min | 0.54 M | **118** | 101 | |
+| `face24`, 20 min | 1.14 M | **142** | 136 | 9.4 |
+| `start`, 10 min | 0.49 M | 53 | 42 | |
+| `start`, 20 min | 1.05 M | 109 | 70 | 8.1 |
+| `ladder`, 10 min | 0.21 M | 26 | 22 | |
+| `ladder`, 20 min | 0.52 M | 70 | 48 | |
+| `ladder`, 30 min | 0.85 M | 93 | 70 | |
+| `ladder`, 40 min | 1.23 M | 117 | 86 | 8.6 |
+
+- **The 2+3 start learns the 4×4×4 slower than a fresh network.** At equal positions it is
+  behind at both marks (53 and 70 against 118 at half a million, 109 and 117 against 142 at about
+  1.1 million), far beyond the spread of about 12. The self-play score shows how: `start` is
+  ahead for the first minute (2.9 against 2.2), level after two, and from then on climbs less
+  steeply (6.1 against 6.6 after 4 minutes, 8.1 against 9.4 after 20).
+- **It brings no ready 4×4×4 skill:** 0 of 300 before any training.
+- **Practice costs time, not learning.** At equal 4×4×4 positions `ladder` is level with `start`
+  or a little ahead (70 against 53, 117 against 109). In equal time it is behind, since the small
+  cubes took about half of the time.
+- **The held-layer turns hurt the networks that come from `cube23`.** Searched with 24 turns in
+  place of 18, `start` falls from 109 to 70 and `ladder` from 117 to 86; the fresh network from
+  142 to 136. `cube23` trained the 3×3×3 with 12 turns and never used a held-layer turn.
+- **The 3×3×3 was not kept at a 20% share.** Random cubes at width 64, of 300: 206 before, then
+  140, 128, 108, 102 after 10 to 40 minutes (searched with all 18 turns: 168 before, 88 after).
+  Its practice self-play score meanwhile rose from 8.5 to about 9.8.
+- **The 2×2×2 was kept at a 10% share:** every cube solved, a shortest solution for 43% at
+  width 8 and 82% at width 64 (before: 39% and 80%). Without practice (`start`) it fell to 84%
+  solved at width 64, and the 3×3×3 to 0 of 300.
+
+What it does not show: anything beyond 40 minutes, any step but 3 → 4, or a base that was trained
+with all its turns. Next, cheapest first: `start` again with 18 turns against `free18` (148), which
+tells the held-layer turns from a general slowness of a trained network; then D and E.
+
+## 8. The watcher's rules
+
+One change at a time. Every change is logged with its reason and the last good snapshot. A change
+is held for at least 2 epochs before it is judged.
+
+| What the watcher sees | What it does | Undo |
+|---|---|---|
+| Yardstick rising | Nothing | |
+| Stall, averaged weights clearly better | Lower the learning rate 3× | Back if no gain in 2 epochs |
+| Stall, self-play reach still rising | More beam time in training: self-play makes data the yardstick doesn't need | Back if no gain in 2 epochs |
+| Stall, held-out loss rising while the training loss falls | Lower `reuse` | |
+| Stall, none of the above | Fork test over `q_weight`, `reuse`, beam share; continue with the winner | The loser forks are dropped |
+| Stall after a fork test without a winner | Growth step (§5): mixtures first from the 4×4×4 on, then width, then depth | Back to the snapshot if no gain in 3 epochs |
+| Yardstick below its best by more than the noise for two epochs in a row, after a change | Undo the change. If it keeps dropping, go back to the last good snapshot | |
+| Losses jump or are not numbers; game lengths collapse | Back to the last good snapshot, undo the last change | |
+| Speed drops | Nothing to the training. Report: the machine or another process is the cause | |
+| A smaller size loses more than the noise (retention) | Raise its practice share | |
+| **Gate reached** | Final epoch at a tenth of the learning rate, then tune the solver's beam, then stop | |
+| **Failed:** budget used up, or two growth steps in a row without gain | Stop the training, write the verdict with the curves | |
+
+Run 8 showed why the snapshot rule matters: its settings slowly made the network worse, and the
+best network was one from before.
+
+## 9. The watcher on the Pi
+
+- **Each epoch** it copies records and snapshots from the pod, computes the table of §3, applies
+  the rules of §8 and writes one line to the run's log. The copy script from run 8 and the
+  trainer's control file (`<save>.control`) already exist.
+- **What it may do alone,** through the control file: learning rate, `reuse`, beam time, search
+  ranges, stop the training.
+- **What it only proposes,** with the numbers, and you decide: fork tests, growth steps, stepping up
+  a size, the failure verdict, anything that costs extra money.
+- **Money:** each stage has a cap in pod-hours. At the cap the watcher stops the training and tells
+  you. It can't stop the pod itself without a RunPod key; whether it gets one is your decision.
+- **Form:** a script does the measuring and the simple rules, so they are the same every time. The
+  proposals go to you, with the Pi's Claude session to prepare them.
+
+## 10. Stages and gates
+
+| Stage | Where | Gate to pass | If it fails |
+|---|---|---|---|
+| 0. Build and test | Mac | Watcher works on a short Mac run; the tests of §5, §6 and §7 done; the 2+3 network is, after one hour, as strong on each size as a network trained on that size alone (**3×3×3: met**, 206 against 206 of 300; **2×2×2: not met**, 80% against 88% shortest solutions at width 64) | |
+| 1. One network for 2 and 3 | Mac first, then pod | 2×2×2: a shortest solution for at least 56% of 1,000 fixed cubes at width 8 and 89% at width 64, as `cube2_pilot`. 3×3×3: see the next line | Network or settings are wrong: fix before going on |
+| | Pod | At least 296 of 600 on the random-cube yardstick, as today's best network; then every cube solved at width 117 or less | Stop at the cap; the brick network is then not better than what we have |
+| 2. 4×4×4 | Pod | First: reach still rising after the first 6 hours. Then: every one of 300 random cubes solved at width 128 or less | Reach flat after all levers: the method stalls at this size. Stop |
+| 3. 5, 6, 7 | Pod | As stage 2 | The wall is found |
+
+**Where a run starts.** Every run begins as today's brick runs did: self-play only, 512 games of
+200 simulations, learning rate 0.001, the bandit on. When the self-play reach flattens, the rules of
+§8 bring in the beam search. Today's best 3×3×3 network went the same way: self-play first, then
+training with beam search, at the end fine-tuning with a learning rate of 0.0001, a `q_weight` of
+0.77 and 89 seconds of beam search per iteration.
+
+**The ladder's own measurements,** at every size: the head start (the yardstick before any training
+on the new size), and the pod-hours to the gate, with and without the smaller sizes' help. If the
+hours per size stop growing or fall, that is the turning point we hope for.
+
+## 11. What has to be built, in order
+
+1. Epochs in the trainer (`epoch=<minutes>`): a snapshot, the reach and the yardstick of every
+   size the run serves. **Built.**
+2. Held-out loss and averaged-weight gain in `train_rubiks` records. **Built.**
+3. The watcher script ([`experiments/cube_watch.py`](../../experiments/cube_watch.py)): table,
+   rules, control file, log. **Built.** Tested on made-up runs, on two tiny real ones and on the
+   one-hour run `cube23`. Replayed epoch by epoch, that run showed two false alarms, both now
+   handled: a stall at epoch 6 (it compared the reach although the yardstick had started to rise)
+   and a drop at epoch 5 (40 → 24 of 600, back to 35 an epoch later, while the cubes solved at
+   width 64 rose all along). Its changes to a running training (learning rate, reuse, beam time)
+   have not been used yet.
+4. Game settings that grow with the cube (§6).
+5. The tests of §7 (A again, C again from `cube23`, D, E, F), of §5 (mixtures) and of §6 (discount).
+   The 18-turn control and the one-hour joint run are done.
+6. Growth without loss, and smooth depth inputs.
+7. Sizes 6 and 7.
+
+## 12. Decisions
+
+| Decision | Recommended |
+|---|---|
+| Budget caps per stage | **Decided:** 2+3: 24 pod-hours. 4×4×4: 72, with the first check after 6 |
+| How much the watcher does alone | **Decided:** as in §9: small settings alone, everything else proposed |
+| One network for 2 and 3, or one each | **Decided:** one network for both, the start of the ladder |
+| May the watcher stop the pod | **Decided:** yes, with a key that can do only that, if RunPod offers one |
+| Steps or all at once for 2, 3 and 4 | **Decided (Dec 24):** all at once, from scratch, one network (§13) |
+| Which turns a cube offers | **Decided (Dec 23):** all `6 n` (§6) |
+
+## 13. The joint run of 2, 3 and 4
+
+One brick network learns the 2×2×2, the 3×3×3 and the 4×4×4 at once, from an untrained start, on
+a pod. Nothing new had to be built for the training itself: it is a 4×4×4 run with the two smaller
+sizes in practice (`mix`). What was built is what a long run needs to be steered.
+
+### The run
+
+Started and continued with [`docker/cube-joint`](../../docker/cube-joint):
+
+| Setting | Value | Why |
+|---|---|---|
+| Sizes and shares | 4×4×4 60%, 3×3×3 30%, 2×2×2 10% of the games | A first guess, to be adjusted by what each size's time and progress show |
+| Turns | all `6 n`: 24, 18 and 6 | Decided on Dec 23 (§6) |
+| Training cubes | scrambled without the held layers (`free_scrambles=1`) | Won on the 3×3×3's random cubes (§6) |
+| Search | 512 games in play per size, 200 simulations per move | As all brick runs so far |
+| Training steps | `reuse=8`: each new position is trained on 8 times | §4 |
+| Deepest scramble | 26 turns; 14 on the 2×2×2 | Raised for the 4×4×4 when its reach gets near (`rounds`, up to 100) |
+| Value of a cube | 0.9 per move to solved, for all three sizes | As all runs so far; see "Open before the start" |
+| Epoch | 30 minutes: snapshot, reach of the 4×4×4, random cubes of every size, buffers saved | §3 |
+
+Only the 4×4×4, the run's own size, has the evaluation (reach), and only it can get the beam search
+in training and the bandit. The 2×2×2 and the 3×3×3 train by self-play alone and are measured on
+their random cubes at every epoch.
+
+### Steering it
+
+| What | How | What it costs |
+|---|---|---|
+| Change the shares | `mix=2:0.05,3:0.25` in `<name>.control` | Nothing: the run goes on. A size whose share falls loses the oldest part of its buffer |
+| Change another setting (learning rate, `reuse`, `rounds`, beam time, bandit) | The same file. It holds all changes at once: an option taken out is back at its start value | Nothing |
+| Stop | `stop=1` in the same file | Ends after the current iteration; weights, records and every size's buffer are saved |
+| Continue | `cube-joint <name>` again, with other options if wanted | The games in play are started anew (up to 512 per size), and the optimizer starts its running averages again |
+| Add or drop a size, change the network or the code | Stop, then start again with the new command | As "Continue" |
+| The pod is lost | Start again on a new pod with the files of the last epoch | At most one epoch: the buffers are saved at every epoch end, the weights after every iteration |
+
+A change of `discount` in a running run is possible but not free: the values in the buffers were
+computed with the old one.
+
+### Open before the start
+
+- **The value scale.** At 0.9 per move a cube 50 moves from solved is worth 0.005, and the
+  network can't tell far cubes apart (§6). For the first hours this does not matter: the cubes are
+  near. For a 4×4×4 that is to solve random cubes it does, and changing it later costs. One scale
+  for all three sizes or one per size is not built and not tested.
+- **The watcher is not running on the Pi.** The plan's rule was: no paid compute without it. The
+  script exists and was replayed on one run (§11); this run would at first be steered by hand,
+  through the control file.
+- **The cap.** The caps decided for 2+3 (24 pod-hours) and for the 4×4×4 (72, first check after 6)
+  were for separate runs.
+
+### First steps on the pod
+
+1. Clone or pull the branch `cube-brick-input` and build it: `mcts-build <checkout>`.
+2. Two iterations as a check that the network runs on the pod's GPU:
+   `cube-joint check iterations=2 epoch=0`.
+3. A short look at the speed (simulations per second, seconds per iteration and per size), then
+   the settings that depend on the machine: `games`, `in_flight`, `infer_workers`, `threads`.
+4. The run itself, in tmux, in the folder the lab serves: `cd /workspace/mcts && cube-joint`.

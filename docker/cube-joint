@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# One brick network for the 2x2x2, the 3x3x3 and the 4x4x4, trained on all three at once from
+# scratch (docs/playbooks/cube-ladder-plan.md, "The joint run"). Starts the run, or continues it
+# where it stopped: weights, records and the replay buffer of every size.
+#
+# Usage: cube-joint [<name>] [key=value ...]     (default name: cube234)
+#   Run it where the checkpoints are (on a pod: /workspace/mcts, so the lab shows the run), in tmux.
+#   Options go to train_rubiks before the ones below and override them, e.g. `games=1024`.
+#
+# While it runs, the settings change in <checkpoints>/<name>.control, read before every iteration:
+#   mix=2:0.05,3:0.25    the shares of the 2x2x2 and the 3x3x3; the 4x4x4 has the rest
+#   lr=0.0003 reuse=4 rounds=32 beam_secs=30 tune=sims,c_init,eps    and the other options
+#   stop=1               stops after the current iteration; the buffers of all sizes are saved
+# The file holds all overrides at once: an option taken out of it is back at its value below.
+# A stop that ended the last start is taken out here, so that this start runs.
+set -euo pipefail
+
+name="cube234"
+if [[ $# -gt 0 && $1 != *=* ]]; then
+    name="$1"
+    shift
+fi
+control="${MCTS_CHECKPOINT_DIR:-checkpoints}/$name.control"
+if [[ -f $control ]]; then
+    kept="$(sed -E 's/(^|[[:space:]])stop=[^[:space:]]*//g' "$control")"
+    printf '%s\n' "$kept" > "$control"
+fi
+# libtorch's OpenMP pool would add one spinning thread per host core to the self-play threads.
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+exec "${TRAIN_RUBIKS:-train_rubiks}" "$@" cube=4 slices=1 net=bricks free_scrambles=1 mix=2:0.1,3:0.3 \
+    save="$name" minutes=1000000 epoch=30 eval_every=0 eval_beam=16 eval_seed=7 eval_games=50 first_round=1

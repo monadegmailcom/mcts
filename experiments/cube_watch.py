@@ -1,0 +1,227 @@
+"""Watches a cube training run by its epochs (see docs/playbooks/cube-ladder-plan.md).
+
+A run of `train_rubiks` with `epoch=<minutes>` ends every epoch with a snapshot, an evaluation and
+a benchmark on fixed cubes. This script reads the run's records, prints one line per epoch, judges
+the run by the plan's rules and appends its verdict to `<RUN>.watch.log`, one JSON line per epoch.
+
+The yardstick is the benchmark: random cubes solved, summed over the benchmark's beam widths. As
+long as a network solves fewer than 5% of them, the run is judged by its reach instead: the score
+of the evaluation (`eval_beam=16` with a fixed `eval_seed`), the number of scramble depths it
+solves in a row. Two measurements differ by more than noise when they are more than 1.5 standard
+errors of their difference apart (the cubes are the same every time, so less than independent
+samples would need).
+
+Usage:
+    python3 experiments/cube_watch.py RUN [--dir checkpoints] [--ssh root@HOST:PORT]
+                                      [--remote /workspace/mcts/checkpoints]
+                                      [--gate SOLVED] [--budget-hours H] [--act]
+
+- `--ssh`: the run is on a pod. Its records and epoch snapshots are copied to `--dir` first, and
+  with `--act` the control file is copied back.
+- `--gate`: the yardstick at which the run has reached its goal; `--budget-hours`: training time
+  after which it stops.
+- `--act`: write the changes the watcher may make alone (learning rate, reuse, beam time, stop)
+  into `<RUN>.control`. Without it they are only printed. Everything else is a proposal.
+
+Meant to run once per epoch, e.g. from cron. An epoch that was judged before is not judged again.
+"""
+import argparse
+import json
+import math
+import os
+import subprocess
+import time
+
+WINDOW = 4  # epochs a stall is judged over
+HOLD = 2  # epochs a change is held before the next one
+EWA_GAIN = 0.003  # held-out loss the averaged weights must be better by to lower the learning rate
+REACH_GAIN = 0.3  # rounds the self-play score must gain over the window to count as still rising
+
+
+def mean(xs):
+    xs = [x for x in xs if x is not None]
+    return sum(xs) / len(xs) if xs else None
+
+
+def noise(a, b, n):
+    """What two counts `a` and `b` of `n` cubes must differ by to count as a change."""
+    return 1.5 * math.sqrt(sum(x * (1 - x / n) for x in (a, b))) if n else 0.0
+
+
+def solved(bench):
+    return sum(bench["solved"]), bench["cubes"] * len(bench["widths"])
+
+
+def epochs(records):
+    """One summary per epoch: the iterations up to and including the one that ended it."""
+    out, current = [], []
+    for r in records:
+        current.append(r)
+        if r.get("epoch") is None or not r.get("bench"):
+            continue
+        last = current[-1]
+        held = [x["held_out"] for x in current if x.get("held_out")]
+        y, n = solved(last["bench"])
+        out.append({
+            "epoch": last["epoch"],
+            "iteration": last["iteration"],
+            "hours": last["train_secs"] / 3600,
+            "yardstick": y,
+            "cubes": n,
+            "reach": (last.get("eval") or {}).get("score"),
+            "reach_se": (last.get("eval") or {}).get("score_stderr"),
+            "self_play": mean([x["self_play"]["score"] for x in current if x["self_play"]["games"]]),
+            "loss": mean([x["policy_kl"] + x["value_loss"] for x in current]),
+            "held_out": mean([h["policy_kl"] + h["value_loss"] for h in held]),
+            "ewa_gain": mean([h["policy_kl"] + h["value_loss"] - h["ewa_policy_kl"] - h["ewa_value_loss"] for h in held]),
+            "lr": last["learning_rate"],
+            "reuse": mean([x.get("reuse", 0) for x in current]),
+            "beam_secs": (last.get("beam") or {}).get("secs", 0),
+            "kept": {p["cube"]: solved(p["bench"]) for p in last.get("practice", []) if p.get("bench")},
+        })
+        current = []
+    return out
+
+
+def progress(a, b):
+    """From epoch `a` to `b`: (gain, noise, description), by the yardstick once either solves 5% of
+    the cubes, before that by the reach, or by the self-play score of a run without evaluations."""
+    n = b["cubes"]
+    if max(a["yardstick"], b["yardstick"]) >= 0.05 * n:
+        return b["yardstick"] - a["yardstick"], noise(a["yardstick"], b["yardstick"], n), f"{a['yardstick']} -> {b['yardstick']} of {n} cubes"
+    key, spread = ("reach", 1.5 * math.hypot(a["reach_se"], b["reach_se"])) if None not in (a["reach"], b["reach"]) else ("self_play", REACH_GAIN)
+    return b[key] - a[key], spread, f"{key.replace('_', '-')} {a[key]:.1f} -> {b[key]:.1f}"
+
+
+def table(es):
+    sizes = sorted({size for e in es for size in e["kept"]})
+    fmt = lambda x, f: "-" if x is None else format(x, f)
+    print("epoch  hours   iter  yardstick   reach  self-play    loss  held-out  EWA gain       lr  reuse"
+          + "".join(f"  kept {s}" for s in sizes))
+    for e in es:
+        print(f"{e['epoch']:5d} {e['hours']:6.2f} {e['iteration']:6d}  {e['yardstick']:4d}/{e['cubes']:<4d}  "
+              f"{fmt(e['reach'], '6.2f')}  {fmt(e['self_play'], '9.2f')}  {fmt(e['loss'], '6.3f')}  "
+              f"{fmt(e['held_out'], '8.4f')}  {fmt(e['ewa_gain'], '+8.4f')}  {e['lr']:7.5f}  {e['reuse']:5.1f}"
+              + "".join(f"  {e['kept'][s][0]:4d}/{e['kept'][s][1]:<3d}" if s in e["kept"] else "       -" for s in sizes))
+
+
+def judge(es, log, gate, budget_hours):
+    """The verdict on the last epoch: (what the watcher sees, changes it may make alone, proposal)."""
+    e = es[-1]
+    y = e["yardstick"]
+    changes = [x for x in log if x.get("change")]
+    last_change = changes[-1] if changes else None
+    since_change = e["epoch"] - last_change["epoch"] if last_change else None
+    # One low epoch is within the yardstick's spread from epoch to epoch: a drop has to last two.
+    best = max(es[:-2], key=lambda x: (x["yardstick"], x["reach"] or 0.0), default=None)
+    drops = [progress(best, x) for x in es[-2:]] if best else []
+    dropped = bool(drops) and all(lost < -spread for lost, spread, _ in drops)
+
+    if not all(math.isfinite(x) for x in (e["loss"], e["held_out"] or 0.0)):
+        return "losses are not numbers", None, "go back to the last good snapshot and undo the last change"
+    if gate and y >= gate:
+        if any(x.get("verdict", "").startswith("gate reached") for x in log):
+            return "gate reached, final epoch done", {"stop": 1}, "tune the solver's beam (tune_beam)"
+        return "gate reached", {"lr": e["lr"] / 10}, None
+    if budget_hours and e["hours"] >= budget_hours:
+        return f"budget of {budget_hours} h used up", {"stop": 1}, "write the verdict with the curves"
+    if dropped:
+        how = f"{drops[-1][2]}, for two epochs"
+        if last_change and since_change <= HOLD:
+            return f"dropped ({how}) after the change of epoch {last_change['epoch']}", last_change["undo"], None
+        return f"dropped ({how})", None, f"go back to the snapshot of epoch {best['epoch']}"
+    for size, (kept, cubes) in e["kept"].items():
+        was = max(x["kept"][size][0] for x in es if size in x["kept"])
+        if kept < was - noise(kept, was, cubes):
+            return f"the {size}x{size}x{size} lost strength ({was} -> {kept} of {cubes})", None, "raise its share of the mix"
+    if len(es) <= WINDOW:
+        return "too early to judge", None, None
+    before = es[-1 - WINDOW]
+    gained, spread, how = progress(before, e)
+    if gained > spread:
+        return f"rising ({how})", None, None
+    if since_change is not None and since_change < HOLD:
+        return "stalled, holding the last change", None, None
+    stall = f"stalled ({how} in {WINDOW} epochs)"
+    if e["ewa_gain"] is not None and e["ewa_gain"] > EWA_GAIN:
+        return stall + ", averaged weights are better", {"lr": e["lr"] / 3}, None
+    gain = lambda key: e[key] - before[key] if None not in (e[key], before[key]) else 0.0
+    if gain("self_play") > REACH_GAIN:
+        # The beam search adds many positions per iteration: with it, each is trained on once.
+        beam = {"beam_secs": round(e["beam_secs"] * 1.5)} if e["beam_secs"] else {"beam_secs": 30, "reuse": 1}
+        return stall + ", self-play still rising", beam, None
+    if e["reuse"] > 1 and gain("held_out") > 0 > gain("loss"):
+        return stall + ", held-out loss rising while the training loss falls", {"reuse": round(e["reuse"] * 2 / 3, 1)}, None
+    forked = sum(1 for x in log if "fork test" in (x.get("proposal") or ""))
+    if not forked:
+        return stall, None, "fork test over q_weight, reuse and beam share (tune_train) from the last snapshot"
+    return stall + " after a fork test", None, "growth step: more mixtures, then width, then depth"
+
+
+def write_control(path, change, note):
+    """Merges `change` into the control file at `path`, keeping its other settings."""
+    settings = {}
+    if os.path.exists(path):
+        for line in open(path):
+            for word in line.split("#")[0].split():
+                key, _, value = word.partition("=")
+                settings[key] = value
+    settings.update({k: f"{v:g}" for k, v in change.items()})
+    with open(path, "w") as f:
+        f.write(f"# {note}\n" + "".join(f"{k}={v}\n" for k, v in settings.items()))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("run")
+    ap.add_argument("--dir", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "checkpoints"))
+    ap.add_argument("--ssh", help="root@HOST:PORT of the pod the run is on")
+    ap.add_argument("--remote", default="/workspace/mcts/checkpoints")
+    ap.add_argument("--gate", type=int, default=0)
+    ap.add_argument("--budget-hours", type=float, default=0)
+    ap.add_argument("--act", action="store_true")
+    args = ap.parse_args()
+    path = lambda suffix: os.path.join(args.dir, args.run + suffix)
+    if args.ssh:
+        host, port = args.ssh.rsplit(":", 1)
+        ssh = f"ssh -o ConnectTimeout=20 -o BatchMode=yes -p {port}"
+        os.makedirs(args.dir, exist_ok=True)
+        subprocess.run(["rsync", "-a", "-e", ssh, f"--include={args.run}.iterations.jsonl", f"--include={args.run}.control",
+                        f"--include={args.run}_epoch*.safetensors", "--exclude=*", f"{host}:{args.remote}/", args.dir + "/"], check=True)
+
+    es = epochs([json.loads(line) for line in open(path(".iterations.jsonl"))])
+    if not es:
+        print("no epoch has ended yet (train_rubiks needs epoch=<minutes>)")
+        return
+    table(es)
+    log = [json.loads(line) for line in open(path(".watch.log"))] if os.path.exists(path(".watch.log")) else []
+    if log and log[-1]["epoch"] >= es[-1]["epoch"]:
+        print(f"\nepoch {es[-1]['epoch']} was judged before: {log[-1]['verdict']}")
+        return
+
+    verdict, change, proposal = judge(es, log, args.gate, args.budget_hours)
+    e = es[-1]
+    entry = {"time": time.strftime("%F %T"), "epoch": e["epoch"], "hours": round(e["hours"], 2),
+             "yardstick": e["yardstick"], "verdict": verdict}
+    print(f"\nepoch {e['epoch']}: {verdict}")
+    if change:
+        text = " ".join(f"{k}={v:g}" for k, v in change.items())
+        if args.act:
+            write_control(path(".control"), change, f"cube_watch, epoch {e['epoch']}: {verdict}")
+            if args.ssh:
+                subprocess.run(["scp", "-q", "-o", "BatchMode=yes", "-P", port, path(".control"), f"{host}:{args.remote}/"], check=True)
+            entry["change"] = change
+            entry["undo"] = {k: e[k] for k in change if k in e}
+            print(f"changed: {text}")
+        else:
+            entry["proposal"] = f"set {text}"
+            print(f"would change (run with --act): {text}")
+    if proposal:
+        entry["proposal"] = "; ".join(filter(None, [entry.get("proposal"), proposal]))
+        print(f"proposal for you: {proposal}")
+    with open(path(".watch.log"), "a") as f:
+        f.write(json.dumps(entry) + "\n")
+
+
+if __name__ == "__main__":
+    main()
