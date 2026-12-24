@@ -44,7 +44,9 @@
 //! its share of the self-play games, the SGD steps (which size a step trains is drawn at random) and
 //! the replay buffer (`<save>.cube<n>.buffer`), and its own beam phase; evaluation and tuning are
 //! for the run's own size only. The shares may change while the run goes on (a `mix=` in the control
-//! file, for the sizes the run started with); a size joins or leaves on the command line.
+//! file, for the sizes the run started with); a size joins or leaves on the command line. Each size
+//! has its own value scale (`discount=2:0.9,4:0.955`): the bigger the cube, the more moves its
+//! values have to tell apart, and the network sees which size it is looking at.
 //!
 //! Started again with the same `save`, a run continues where it stopped: its weights, iteration
 //! count, training time and replay buffers (`init` is then ignored). `minutes` is the run's total.
@@ -79,7 +81,9 @@
 //!   from the last evaluation); `free_scrambles=0` (`1`: a cube that turns every layer is
 //!   scrambled without the turns of the layers that otherwise never turn, see `slices`)
 //! - self-play: `games=512` (`0`: no self-play, the beam search alone makes the training data),
-//!   `sims=200`, `discount=0.9` (values `γ^(moves to solved)`), `horizon=0` (`> 0`: values fall
+//!   `sims=200`, `discount=0.9` (values `γ^(moves to solved)`; `discount=3:0.9,4:0.955`: per cube
+//!   size of the run, the sizes not named keep `0.9`; after a change a size's replay buffer holds
+//!   values on the old scale until it has turned over), `horizon=0` (`> 0`: values fall
 //!   linearly instead, `1 − (moves to solved) / horizon`, see [`RubiksSettings::horizon`]; fixed
 //!   for a run), `min_max=0` (`1`: PUCT normalises `Q` by the tree's values), `alpha=0.5`, `eps=0.25`, `c_init=1.25`
 //!   (PUCT exploration, also of the evaluation), `q_weight=0` (value targets blend in the search's
@@ -231,6 +235,8 @@ struct Settings {
     beam: BeamSettings,
     /// Share of each other cube size in the run, by size. `hp` holds the run's own games and buffer.
     mix: [f64; LARGEST_CUBE + 1],
+    /// The value scale of each cube size, by size. `game` holds the run's own.
+    discounts: [f32; LARGEST_CUBE + 1],
 }
 
 /// The largest cube built in.
@@ -253,6 +259,24 @@ fn parse_mix(text: &str, own_size: usize) -> Result<[f64; LARGEST_CUBE + 1], Str
     Ok(mix)
 }
 
+/// The value scales of `discount=<γ>` (every size) or `discount=<size>:<γ>,…` (the sizes not named
+/// keep `default`), by cube size.
+fn parse_discounts(text: &str, default: f32) -> Result<[f32; LARGEST_CUBE + 1], String> {
+    if let Ok(discount) = text.parse::<f32>() {
+        return Ok([discount; LARGEST_CUBE + 1]);
+    }
+    let mut discounts = [default; LARGEST_CUBE + 1];
+    for part in text.split(',').filter(|p| !p.is_empty()) {
+        let (size, discount) = part
+            .split_once(':')
+            .and_then(|(size, discount)| Some((size.parse::<usize>().ok()?, discount.parse::<f32>().ok()?)))
+            .filter(|&(size, _)| (2..=LARGEST_CUBE).contains(&size))
+            .ok_or_else(|| format!("discount: '{part}' is not <size from 2 to {LARGEST_CUBE}>:<discount>"))?;
+        discounts[size] = discount;
+    }
+    Ok(discounts)
+}
+
 /// The beam search phase of an iteration (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BeamSettings {
@@ -269,12 +293,10 @@ struct BeamSettings {
     copies: usize,
     threads: usize,
     batch: usize,
-    /// How the network's values measure the moves to solved ([`RubiksSettings::distance`]).
-    distance: Distance,
 }
 
 impl BeamSettings {
-    fn parse(args: &Args, distance: Distance) -> Result<Self, String> {
+    fn parse(args: &Args) -> Result<Self, String> {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let threads: usize = args.get("beam_threads", 0)?;
         Ok(Self {
@@ -289,15 +311,16 @@ impl BeamSettings {
             copies: args.get("beam_copies", 1)?,
             threads: if threads == 0 { cores } else { threads },
             batch: args.get::<usize>("beam_batch", 8192)?.max(1),
-            distance,
         })
     }
 
-    /// Solves `tasks` by beam search of `width` and this ranking, until `deadline` if there is one.
-    /// A thread searches enough cubes at once for full network batches: each cube evaluates
-    /// `width` times the moves its ranking evaluates per step.
+    /// Solves `tasks` by beam search of `width` and this ranking, until `deadline` if there is one;
+    /// `distance` says how the network's values measure the moves to solved
+    /// ([`RubiksSettings::distance`]). A thread searches enough cubes at once for full network
+    /// batches: each cube evaluates `width` times the moves its ranking evaluates per step.
     fn solve<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
         &self,
+        distance: Distance,
         service: &Service<I, P>,
         tasks: &[BeamTask<S>],
         width: usize,
@@ -312,7 +335,7 @@ impl BeamSettings {
         let search = BeamSearch {
             mass: self.mass,
             margin: self.margin,
-            distance: self.distance,
+            distance,
             ..BeamSearch::new(width, self.ranking, self.batch)
         };
         beam_solve_many::<C, _, S, I, P>(service.evaluator(), tasks, search, group, self.threads, deadline)
@@ -439,7 +462,7 @@ fn beam_phase<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: 
     let mut positions = Vec::new();
     let only: Vec<BeamTask<S>> = cubes.iter().map(|(_, task)| *task).collect();
     let deadline = t + std::time::Duration::from_secs_f64(secs);
-    let (found, evaluations) = beam.solve::<C, S, I, P>(service, &only, beam.width, Some(deadline));
+    let (found, evaluations) = beam.solve::<C, S, I, P>(s.game.distance(), service, &only, beam.width, Some(deadline));
     let mut record = BeamRecord {
         width: beam.width,
         ranking: beam.ranking.to_string(),
@@ -783,7 +806,8 @@ impl<const S: usize> Bench<S> {
             .widths
             .iter()
             .map(|&width| {
-                let search = BeamSearch { distance: s.beam.distance, ..BeamSearch::new(width, self.ranking, s.beam.batch) };
+                let search =
+                    BeamSearch { distance: s.game.distance(), ..BeamSearch::new(width, self.ranking, s.beam.batch) };
                 let group = s.beam.batch.div_ceil((P - 1) * width).max(1);
                 let (found, _) = beam_solve_many::<C, _, S, I, P>(service.evaluator(), &self.tasks, search, group, s.beam.threads, None);
                 found.iter().filter(|(_, solution)| solution.is_some()).count()
@@ -822,7 +846,7 @@ fn beam_evaluate<C: StickerCube<S, I, P>, const S: usize, const I: usize, const 
     let mut rng = SmallRng::seed_from_u64(seed);
     let tasks: Vec<BeamTask<S>> =
         (0..s.hp.eval_games * depths).map(|i| round_task::<C, S, I, P>(&rounds, i % depths + 1, &mut rng)).collect();
-    let (found, _) = s.beam.solve::<C, S, I, P>(service, &tasks, s.eval_beam, None);
+    let (found, _) = s.beam.solve::<C, S, I, P>(s.game.distance(), service, &tasks, s.eval_beam, None);
     let (mut reached, mut solved, mut solve_moves) = (vec![0; depths], vec![0; depths], vec![0; depths]);
     for (i, solution) in found {
         reached[i % depths] += 1;
@@ -874,8 +898,10 @@ impl Settings {
         hp.buffer_capacity = ((hp.buffer_capacity as f64 * own_share) as usize).max(1);
         let mut defaults = RubiksSettings::default();
         defaults.rounds.max_rounds = defaults.rounds.max_rounds.min(longest_round(size));
+        let discounts =
+            parse_discounts(&args.get("discount", String::new())?, defaults.discount)?.map(|d| d.clamp(0.5, 1.0));
         let game = RubiksSettings {
-            discount: args.get("discount", defaults.discount)?,
+            discount: discounts[size],
             horizon: args.get("horizon", defaults.horizon)?,
             min_max: args.get::<u8>("min_max", defaults.min_max as u8)? != 0,
             solve: args.get::<u8>("solve", defaults.solve as u8)? != 0,
@@ -889,7 +915,7 @@ impl Settings {
             },
         }
         .sanitized();
-        let beam = BeamSettings::parse(args, game.distance())?;
+        let beam = BeamSettings::parse(args)?;
         Ok(Self {
             hp,
             game,
@@ -907,19 +933,21 @@ impl Settings {
             bench_every: args.get("bench_every", 0)?,
             beam,
             mix,
+            discounts,
         })
     }
 
-    /// Self-play of the `size`-cube of the mix, with its share of games and buffer.
-    fn practice(&self, size: usize) -> (AlphaZeroHyperparams, RubiksSettings) {
+    /// The settings of the `size`-cube of the mix: its share of games and buffer, its rounds and
+    /// its value scale.
+    fn practice(&self, size: usize) -> Self {
         let ratio = self.mix[size] / self.own_share();
         let mut hp = self.hp;
         hp.games_per_iteration = ((hp.games_per_iteration as f64 * ratio).round() as usize).max(1);
         hp.buffer_capacity = ((hp.buffer_capacity as f64 * ratio) as usize).max(1);
-        let mut game = self.game.resolved(None);
+        let mut game = RubiksSettings { discount: self.discounts[size], ..self.game.resolved(None) };
         game.rounds.max_rounds = game.rounds.max_rounds.min(longest_round(size));
         game.rounds.first_round = game.rounds.first_round.min(game.rounds.max_rounds);
-        (hp, game)
+        Self { hp, game, ..*self }
     }
 
     /// The number of the epoch that ended while the training time went from `before` to `after`
@@ -949,7 +977,11 @@ impl Settings {
 
     fn describe_mix(&self) -> String {
         let others = self.mix.iter().enumerate().filter(|(_, share)| **share > 0.0);
-        others.map(|(n, share)| format!(" · {:.0}% {n}×{n}×{n}", share * 100.0)).collect()
+        let scale = |n: usize| match self.practice(n).game.distance() {
+            own if own == self.game.distance() => String::new(),
+            other => format!(" ({other})"),
+        };
+        others.map(|(n, share)| format!(" · {:.0}% {n}×{n}×{n}{}", share * 100.0, scale(n))).collect()
     }
 
     fn describe(&self) -> String {
@@ -988,6 +1020,9 @@ impl Settings {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PracticeRecord {
     cube: usize,
+    /// Its value scale ([`RubiksSettings::discount`]; `0` in records from before it was recorded).
+    #[serde(default)]
+    discount: f32,
     self_play: RoundStats,
     positions: usize,
     self_play_secs: f64,
@@ -1062,7 +1097,7 @@ impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> Pr
         args: &Args,
     ) -> Result<Box<dyn Practice<OI, OP>>, String> {
         let service = trainer.build_inference_service_for_cube(C::SIZE, infer_batch, devices).map_err(|e| e.to_string())?;
-        let buffer = ReplayBuffer::new(s.practice(C::SIZE).0.buffer_capacity);
+        let buffer = ReplayBuffer::new(s.practice(C::SIZE).hp.buffer_capacity);
         let bench = Bench::parse::<C, I, P>(args)?;
         Ok(Box::new(Self { service, pool: SelfPlayPool::default(), buffer, bench, frontier: None, batch: Default::default() }))
     }
@@ -1078,9 +1113,10 @@ where
 
     fn play(&mut self, s: &Settings, seed: u64) -> PracticeRecord {
         let t = Instant::now();
-        let (hp, game) = s.practice(C::SIZE);
-        self.buffer.set_capacity(hp.buffer_capacity);
-        let mut sp = game.self_play::<C, _, S, I, P>(&self.service, &hp, seed, &mut self.pool);
+        let own = s.practice(C::SIZE);
+        let game = own.game;
+        self.buffer.set_capacity(own.hp.buffer_capacity);
+        let mut sp = game.self_play::<C, _, S, I, P>(&self.service, &own.hp, seed, &mut self.pool);
         if !s.fail_values {
             forget_failed_values(&mut sp);
         }
@@ -1089,7 +1125,7 @@ where
         let self_play_secs = t.elapsed().as_secs_f64();
         self.frontier = frontier_from(&self_play, game.rounds.first()).or(self.frontier);
         let beam = beam_phase::<C, S, I, P>(
-            &Settings { hp, game, ..*s },
+            &own,
             s.beam.secs_after(self_play_secs, s.mix[C::SIZE]),
             self.frontier,
             &self.service,
@@ -1098,6 +1134,7 @@ where
         );
         PracticeRecord {
             cube: C::SIZE,
+            discount: game.discount,
             self_play,
             positions: sp.positions.len(),
             self_play_secs,
@@ -1120,7 +1157,7 @@ where
     }
 
     fn bench(&self, s: &Settings) -> BenchRecord {
-        self.bench.run::<C, I, P>(s, &self.service)
+        self.bench.run::<C, I, P>(&s.practice(C::SIZE), &self.service)
     }
 
     fn save_buffer(&self, path: &Path) -> std::io::Result<()> {
@@ -1128,7 +1165,7 @@ where
     }
 
     fn load_buffer(&mut self, s: &Settings, path: &Path) -> std::io::Result<()> {
-        self.buffer.set_capacity(s.practice(C::SIZE).0.buffer_capacity);
+        self.buffer.set_capacity(s.practice(C::SIZE).hp.buffer_capacity);
         self.buffer.load(path)
     }
 }
@@ -1206,6 +1243,10 @@ struct IterationRecord {
     /// Mean positions per network call in self-play.
     batch_mean: f32,
     learning_rate: f64,
+    /// The value scale of the run's own size ([`RubiksSettings::discount`]; `0` in records from
+    /// before it was recorded).
+    #[serde(default)]
+    discount: f32,
     /// How often this iteration's steps train each of its new positions of the run's own size, with
     /// `reuse` or with fixed steps (older records leave it out).
     #[serde(default)]
@@ -1554,6 +1595,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             sims_per_sec: simulations as f64 / self_play_secs.max(1e-6),
             batch_mean,
             learning_rate: s.hp.learning_rate,
+            discount: s.game.discount,
             reuse: (own_steps * s.hp.batch_size) as f64 / new_positions.max(1) as f64,
             policy_kl: m.policy_kl,
             value_loss: m.value_loss,

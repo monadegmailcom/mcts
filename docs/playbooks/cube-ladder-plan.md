@@ -93,7 +93,9 @@ for the learning rate, whose effect shows only many iterations later.
 |---|---|---|
 | Search: `sims`, `c_init`, `eps`, `alpha` | **Bandit inside the run** (`tune=`), all the time | Yes |
 | Learning rate | **Averaged weights:** if the average of the last weights is clearly better on held-out positions, the steps are too noisy: lower the rate 3×. No extra compute | Recorded; the rule has not fired in a real run yet |
-| `q_weight`, `reuse`, beam share (`beam_secs`), training beam width, practice shares | **Fork test:** from the same snapshot, 3–4 short runs with different values, the yardstick decides (`tune_train`). Only on a stall, costs 3–4 epochs | Yes |
+| `q_weight`, `reuse`, beam share (`beam_secs`), training beam width | **Fork test:** from the same snapshot, 3–4 short runs with different values, the yardstick decides (`tune_train`). Only on a stall, costs 3–4 epochs | Yes |
+| Shares of the smaller cubes (`mix`) | **By their state** (§8): a size that has reached its reference is kept there on the smallest share that holds it | Yes (Dec 24) |
+| Value scale of a size (`discount`) | **A rule per size** (§6), not tuned: its effect shows only after the network has learned its values anew | Per size since Dec 24 |
 | Network size: width, depth, mixtures | **Growth step** on a stall when the other levers are used up (§5) | No |
 | Beam of the finished solver: width, `mix`, `mass`, `margin` | **Tuned once at the end** (`tune_beam`): the narrowest beam that solves every cube | Yes |
 
@@ -151,14 +153,25 @@ The round game is set up for the 3×3×3. Three of its settings stop a bigger cu
 |---|---|---|---|
 | Deepest scramble (`rounds`) | 26, at most 100 (40 until Dec 24) | A random 4×4×4 is about 50 moves from solved, a 5×5×5 about 95 (best known solutions, every layer one move). The training never sees such cubes | The deepest round follows the reach: always a few rounds beyond what is solved, without an upper limit |
 | Move budget per cube | at most 100 | Too few for the solutions of the 5×5×5 | Grows with the round, as now, without the limit of 100 |
-| Value of a cube (`discount` 0.9) | 0.9 per move to solved | 50 moves from solved is worth 0.005: the network can't tell far cubes apart | A discount per size that leaves a typical random cube worth about 0.1, as 0.9 does on the 3×3×3: about 0.955 for the 4×4×4, 0.975 for the 5×5×5 |
+| Value of a cube (`discount`) | 0.9 per move to solved | 50 moves from solved is worth 0.005: the network can't tell far cubes apart | A discount per size that leaves a typical random cube worth about 0.1, as 0.9 does on the 3×3×3: about 0.955 for the 4×4×4, 0.975 for the 5×5×5. **Built on Dec 24:** `discount=4:0.955` |
 
 - **The linear value scale is not the way out for now.** On the 2×2×2 it lost: 59% to 73% shortest
   solutions at width 64, depending on the horizon, against 78% with the discount.
-- **The discount per size is a proposal, not a finding.** First test: the 4×4×4 for 40 minutes with
-  0.9 against 0.955.
-- **A network for several sizes** needs one value scale for all of them, or the size as an input.
-  This is open.
+- **The discount per size is a rule, not a finding.** 0.955 for the 4×4×4 is computed, not
+  measured. Its test is the joint run itself (§13): only there is the network past depth 12,
+  where 0.9 stops telling cubes apart.
+- **Why the scale matters at depth 12 already:** in the joint run the network's values were off by
+  about 0.12 (value loss 0.014). At 0.9 per move that is three moves at depth 10, and the whole
+  span from depth 12 to depth 20 is only 0.16 wide.
+- **A network for several sizes has a scale per size** (`discount=2:0.9,3:0.9,4:0.955`; a size not
+  named keeps 0.9). The brick network sees which size it is looking at, so its one value output
+  can mean something else per size.
+- **The bandit can't set the scale.** It compares two settings within one iteration on the same
+  network. A network trained for 0.9 reads its values wrongly at any other scale, so the bandit
+  would measure that mismatch; and two scales in one buffer are contradictory targets. The scale
+  is changed in one step, and judged after the network has learned its values anew.
+- **A change in a running run:** through the control file or at a restart. The size's replay buffer
+  holds values on the old scale until it has turned over (about five iterations in the joint run).
 
 ### Which turns a cube offers (decided: all `6 n`)
 
@@ -359,20 +372,53 @@ is held for at least 2 epochs before it is judged.
 | Yardstick below its best by more than the noise for two epochs in a row, after a change | Undo the change. If it keeps dropping, go back to the last good snapshot | |
 | Losses jump or are not numbers; game lengths collapse | Back to the last good snapshot, undo the last change | |
 | Speed drops | Nothing to the training. Report: the machine or another process is the cause | |
-| A smaller size loses more than the noise (retention) | Raise its practice share | |
+| A smaller size that is still learning loses more than the noise | Proposal: raise its share | |
+| A smaller size is at its reference, or was and fell below it | Its share follows its state (below) | |
 | **Gate reached** | Final epoch at a tenth of the learning rate, then tune the solver's beam, then stop | |
 | **Failed:** budget used up, or two growth steps in a row without gain | Stop the training, write the verdict with the curves | |
 
 Run 8 showed why the snapshot rule matters: its settings slowly made the network worse, and the
 best network was one from before.
 
+### The shares follow the state
+
+Training time is the one thing all sizes of a run share, so no size gets more than it needs. The
+measure is each size's benchmark: random cubes solved at widths 8 and 16, of 600. A size's
+**reference** is what the best network trained on that size alone solves there.
+
+| Size | Reference | From |
+|---|---|---|
+| 2×2×2 | 600 of 600 | `cube2_pilot` |
+| 3×3×3 | 296 of 600 | `rubiks_best_t2` |
+| The run's own size (the 4×4×4) | none | it has what the others leave |
+
+| State of a size | Seen by | Its share |
+|---|---|---|
+| **Learning** | Has never solved its reference | Stays; gets part of what the kept sizes give up |
+| **Kept** | At its reference in the last two epochs | Falls by a third, every two epochs, down to 2% |
+| **Slipping** | Reached its reference once, below it for two epochs | Rises by half at once, before any other change |
+
+- **Who gets the rest:** what a kept size gives up, or takes back, is shared by the sizes still
+  learning and the run's own size, in proportion to their shares. The own size keeps at least 10%.
+- **"At its reference"** allows for the benchmark's noise (1.5 standard errors of the difference).
+- **One change at a time** holds here too: a share that has to rise goes first, one that may fall
+  waits for the watcher's other changes.
+- **The 2×2×2's benchmark is too easy for it:** 600 of 600 hides a loss of solution quality. Its
+  sharp measure is the share of shortest solutions on 1,000 random positions (`optimal_cube2`,
+  on the Mac with a snapshot): 56% at width 8 and 89% at width 64 for `cube2_pilot`. It is
+  measured by hand whenever the 2×2×2's share was lowered, and at every change that is read.
+- **In the watcher:** `--references 2:600,3:296 --mix <start shares>`. `--act shares` lets it
+  write the shares only, while a change made by hand is being measured.
+
 ## 9. The watcher on the Pi
 
 - **Each epoch** it copies records and snapshots from the pod, computes the table of §3, applies
   the rules of §8 and writes one line to the run's log. The copy script from run 8 and the
   trainer's control file (`<save>.control`) already exist.
-- **What it may do alone,** through the control file: learning rate, `reuse`, beam time, search
-  ranges, stop the training.
+- **What it may do alone,** through the control file: learning rate, `reuse`, beam time, the
+  shares of the smaller cubes (§8), search ranges, stop the training.
+- **While a change made by hand is being measured** it writes the shares only (`--act shares`):
+  on Dec 24 it doubled a beam time seconds after it had been set by hand.
 - **What it only proposes,** with the numbers, and you decide: fork tests, growth steps, stepping up
   a size, the failure verdict, anything that costs extra money.
 - **Money:** each stage has a cap in pod-hours. At the cap the watcher stops the training and tells
@@ -467,7 +513,7 @@ Started and continued with [`docker/cube-joint`](../../docker/cube-joint):
 | Search | 512 games in play per size, 200 simulations per move | As all brick runs so far |
 | Training steps | `reuse=8`: each new position is trained on 8 times | §4 |
 | Deepest scramble | 26 turns; 14 on the 2×2×2 | Raised for the 4×4×4 when its reach gets near (`rounds`, up to 100) |
-| Value of a cube | 0.9 per move to solved, for all three sizes | As all runs so far; see "Open before the start" |
+| Value of a cube | 0.9 per move to solved for all three sizes at the start; 0.955 for the 4×4×4 from the restart after epoch 22 (`discount=4:0.955`) | §6 |
 | Epoch | 30 minutes: snapshot, reach of the 4×4×4, random cubes of every size, buffers saved | §3 |
 
 Every size has its beam search in training, after its self-play, for half the time the self-play
@@ -487,17 +533,19 @@ bandit. The 2×2×2 and the 3×3×3 are measured on their random cubes at every 
 | Add or drop a size, change the network or the code | Stop, then start again with the new command | As "Continue" |
 | The pod is lost | Start again on a new pod with the files of the last epoch | At most one epoch: the buffers are saved at every epoch end, the weights after every iteration |
 
-A change of `discount` in a running run is possible but not free: the values in the buffers were
-computed with the old one.
+A change of `discount` in a running run is possible but not free: the size's buffer holds values
+on the old scale until it has turned over, and the network has to learn that size's values anew.
 
 ### Open before the start
 
 - **The value scale.** At 0.9 per move a cube 50 moves from solved is worth 0.005, and the
   network can't tell far cubes apart (§6). For the first hours this does not matter: the cubes are
-  near. For a 4×4×4 that is to solve random cubes it does, and changing it later costs. One scale
-  for all three sizes or one per size is not built and not tested.
+  near. For a 4×4×4 that is to solve random cubes it does. A scale per size was built on Dec 24,
+  after nine hours of the run.
 - **The watcher was not running on the Pi** at the start; it has been since 00:49 UTC (see the run).
-- **The cap.** About 24 hours of training, and beyond until the user says stop (decided Dec 24).
+- **The cap.** The first 24 hours are a first look, not a deadline for usable solvers (decided
+  Dec 24): if the run still makes progress then, it goes on with more pod time. They end on
+  Dec 25 at about 01:00 CET by the clock, and at about 02:00 CET by training time (epoch 48).
 
 ### First steps on the pod
 
@@ -532,6 +580,40 @@ Started on Dec 24 at 00:02 UTC on an A40 with 96 cores, from scratch.
   on the Pi checks the run once an hour by the brief `BRIEF.md` in that folder and keeps
   `STATUS.md` there; it acts on nothing the watcher only proposes.
 - **The first two epochs:** reach of the 4×4×4 7.08 → 7.82, 2×2×2 600 of 600, 3×3×3 2 of 600.
+
+**After 7.4 training hours** (epoch 14, iteration 502, Dec 24 about 09:00 CET):
+
+| Size | Random cubes of 600 | Self-play depth, epochs 5 → 14 | Against its gate |
+|---|---|---|---|
+| 2×2×2 | 600 | at its limit of 14 | reached: 53% shortest solutions at width 8, 88% at width 64, against 56% and 89% for `cube2_pilot` (84% at width 64 at epoch 5) |
+| 3×3×3 | 30 | 9.47 → 9.80 | a tenth of the 296 |
+| 4×4×4 | 0 (reach 9.3) | 10.47 → 10.84 | far |
+
+- **The learning rate** was cut three times by the watcher, 0.001 → 0.000037 (epochs 7, 9, 12),
+  each time because the averaged weights were better. The cuts did no visible harm: the held-out
+  loss fell throughout, and the self-play depth, flat for 3.5 hours, rose after the third cut.
+- **The bandit was not on:** the start script passes no `tune=`.
+- **Pace against trainings of one size** (self-play depth at equal positions of that size, against
+  the short Mac runs): 2×2×2 14.06 against 14.08 at 0.5M; 3×3×3 9.32 against 9.15 at 1.2M; 4×4×4
+  8.42 against 9.09 at 1.0M, where the Mac run trained far more steps per position. So the joint
+  run costs about what three runs cost together: no bonus between the sizes, and no loss.
+- **The beam was under 1.5% of the positions** while it solved 80% (4×4×4) and 88% (3×3×3) of the
+  cubes at depths 9–16, where self-play solves half down to none.
+
+**Changes by hand on Dec 24,** one at a time so that each can be read:
+
+1. **Shares and beam** (iteration 578, 10:10 CET): `mix=2:0.03,3:0.37` and `beam_secs=60
+   beam_copies=8`. About 1,500 beam positions per iteration for the 4×4×4 and 2,500 for the
+   3×3×3, each trained as often as a self-play position; an iteration takes about 115 seconds
+   instead of 57. Read on epochs 19–22 against 14–17, by gain per hour: the depths were already
+   rising. If the beam gains nothing, it goes back to `beam_ratio=0.5`.
+2. **The value scale of the 4×4×4,** 0.955 instead of 0.9, with the restart on the new trainer
+   after epoch 22. Expected: some epochs in which the 4×4×4 learns its values anew, then a reach
+   that is no longer held at depth 12. Every epoch's snapshot is the way back.
+3. **The bandit** (`tune=sims,c_init,eps`, the 4×4×4's search only), once the value scale has
+   settled.
+
+The watcher writes only the shares meanwhile (`--act shares`), by the rule of §8.
 
 **The same configuration on the Mac** (`cube234_mac`, 40 minutes, a tenth of the pod's speed), as
 a check of the trainer and the first measurement of joint training from scratch. Shares changed

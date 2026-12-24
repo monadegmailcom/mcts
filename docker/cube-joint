@@ -10,6 +10,7 @@
 # While it runs, the settings change in <checkpoints>/<name>.control, read before every iteration:
 #   mix=2:0.05,3:0.25    the shares of the 2x2x2 and the 3x3x3; the 4x4x4 has the rest
 #   lr=0.0003 reuse=4 rounds=32 beam_ratio=1 tune=sims,c_init,eps    and the other options
+#   discount=4:0.955     the value scale of a size (the others keep 0.9)
 #   stop=1               stops after the current iteration; the buffers of all sizes are saved
 # The file holds all overrides at once: an option taken out of it is back at its value below.
 # A stop that ended the last start is taken out here, so that this start runs.
