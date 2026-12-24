@@ -496,11 +496,8 @@ computed with the old one.
   network can't tell far cubes apart (§6). For the first hours this does not matter: the cubes are
   near. For a 4×4×4 that is to solve random cubes it does, and changing it later costs. One scale
   for all three sizes or one per size is not built and not tested.
-- **The watcher is not running on the Pi.** The plan's rule was: no paid compute without it. The
-  script exists and was replayed on one run (§11); this run would at first be steered by hand,
-  through the control file.
-- **The cap.** The caps decided for 2+3 (24 pod-hours) and for the 4×4×4 (72, first check after 6)
-  were for separate runs.
+- **The watcher was not running on the Pi** at the start; it has been since 00:49 UTC (see the run).
+- **The cap.** About 24 hours of training, and beyond until the user says stop (decided Dec 24).
 
 ### First steps on the pod
 
@@ -523,3 +520,34 @@ Started on Dec 24 at 00:02 UTC on an A40 with 96 cores, from scratch.
   `/workspace/mcts/checkpoints/cube234.control`.
 - **The pod has no volume:** `/workspace` is on the container's disk (30 GB). Whatever is not
   copied away is gone when the pod stops.
+- **Beam search for every size** since iteration 69 (38.8 training minutes, 00:42 UTC), after a
+  stop and a restart with the new trainer. At `beam_ratio=0.5` the beam is small on this machine:
+  self-play makes about 50,000 positions of the 4×4×4 in 10 seconds, the beam about 20 solved
+  cubes (200 positions) in 5. The best 3×3×3 network had 89 seconds of beam per iteration; the
+  watcher doubles the time on a stall, and `beam_ratio` or `beam_secs` in the control file set it
+  by hand.
+- **Copies and supervision on the Pi:** cron runs `~/bin/sync_cube234.sh` every 15 minutes
+  (weights, log, records, every epoch's snapshot; the replay buffers every 6 hours) into
+  `~/source/mcts/checkpoints/pod_cube234/` and then the watcher with `--act`. The Claude session
+  on the Pi checks the run once an hour by the brief `BRIEF.md` in that folder and keeps
+  `STATUS.md` there; it acts on nothing the watcher only proposes.
+- **The first two epochs:** reach of the 4×4×4 7.08 → 7.82, 2×2×2 600 of 600, 3×3×3 2 of 600.
+
+**The same configuration on the Mac** (`cube234_mac`, 40 minutes, a tenth of the pod's speed), as
+a check of the trainer and the first measurement of joint training from scratch. Shares changed
+through the control file, a stop after epoch 2 and a restart all worked: the run continued at
+iteration 32 with its three buffers. The 4×4×4 on the cubes of §7 (12 of 18 turns, width 32):
+
+| | Positions of the 4×4×4 | Solved of 300 |
+|---|---|---|
+| Joint, from scratch | 0.24M · 0.50M · 0.56M · 0.68M | 112 · 115 · 134 · 136 |
+| 4×4×4 alone, from scratch | 0.54M · 1.14M | 118 · 142 |
+| 4×4×4 alone, from the 2+3 network | 0.49M · 1.05M | 53 · 109 |
+| Ladder (from the 2+3 network, with practice) | 0.21M · 0.52M · 0.85M · 1.23M | 26 · 70 · 93 · 117 |
+
+Per position of the 4×4×4 the joint run learns it as fast as a run of the 4×4×4 alone, and far
+faster than both starts from the 2+3 network. By time it is behind, because 40% of its self-play
+goes to the smaller cubes. The 2×2×2 was solved from epoch 2 on (100 of 100 at width 16; 45% of
+the solutions shortest at width 64). The 3×3×3 had only 290,000 positions and solved 4 of 300.
+One run; after epoch 2 a test and the benchmarks ran beside it, so its times from there are not
+comparable, its positions are.
