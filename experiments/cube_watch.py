@@ -136,9 +136,10 @@ def judge(es, log, gate, budget_hours):
             return f"dropped ({how}) after the change of epoch {last_change['epoch']}", last_change["undo"], None
         return f"dropped ({how})", None, f"go back to the snapshot of epoch {best['epoch']}"
     for size, (kept, cubes) in e["kept"].items():
-        was = max(x["kept"][size][0] for x in es if size in x["kept"])
-        if kept < was - noise(kept, was, cubes):
-            return f"the {size}x{size}x{size} lost strength ({was} -> {kept} of {cubes})", None, "raise its share of the mix"
+        was = max((x["kept"][size][0] for x in es[:-2] if size in x["kept"]), default=0)
+        # Like a drop of the yardstick, it has to last two epochs.
+        if all(size in x["kept"] and x["kept"][size][0] < was - noise(x["kept"][size][0], was, cubes) for x in es[-2:]):
+            return f"the {size}x{size}x{size} lost strength ({was} -> {kept} of {cubes}, for two epochs)", None, "raise its share of the mix"
     if len(es) <= WINDOW:
         return "too early to judge", None, None
     before = es[-1 - WINDOW]

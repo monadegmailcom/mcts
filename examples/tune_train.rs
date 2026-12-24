@@ -20,7 +20,9 @@
 //!   the folder of that name; a run with the same `out` continues the trials of the same search
 //! - every other `key=value` goes to `train_rubiks`: a range `low..high[:log][:int]` is tuned
 //!   (see [`mcts::tuning::Param`]), anything else is fixed. Trials train without evaluations,
-//!   snapshots or saved buffers unless the options say otherwise.
+//!   snapshots or saved buffers unless the options say otherwise, and with the trainer's other
+//!   defaults: beam search for `beam_ratio=0.5` of the self-play time unless `beam_secs` or
+//!   `beam_ratio` is set (`beam_ratio=0`: self-play only).
 //!
 //! `train_rubiks` and `bench_rubiks` must sit beside this binary (as `mcts-build` installs them).
 //!
