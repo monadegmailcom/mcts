@@ -193,6 +193,9 @@ def main():
         host, port = args.ssh.rsplit(":", 1)
         ssh = f"ssh -o ConnectTimeout=20 -o BatchMode=yes -p {port}"
         os.makedirs(args.dir, exist_ok=True)
+        # The pod's control file is the one in force: a copy of one that is gone there must not come back.
+        if os.path.exists(path(".control")):
+            os.remove(path(".control"))
         subprocess.run(["rsync", "-a", "-e", ssh, f"--include={args.run}.iterations.jsonl", f"--include={args.run}.control",
                         f"--include={args.run}_epoch*.safetensors", "--exclude=*", f"{host}:{args.remote}/", args.dir + "/"], check=True)
 
