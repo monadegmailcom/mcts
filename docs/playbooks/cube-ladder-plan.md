@@ -390,9 +390,10 @@ best network was one from before.
 | 2. 4×4×4 | Pod | First: reach still rising after the first 6 hours. Then: every one of 300 random cubes solved at width 128 or less | Reach flat after all levers: the method stalls at this size. Stop |
 | 3. 5, 6, 7 | Pod | As stage 2 | The wall is found |
 
-**Where a run starts.** Every run begins as today's brick runs did: self-play only, 512 games of
-200 simulations, learning rate 0.001, the bandit on. When the self-play reach flattens, the rules of
-§8 bring in the beam search. Today's best 3×3×3 network went the same way: self-play first, then
+**Where a run starts.** Every run begins as today's brick runs did: 512 games of 200 simulations,
+learning rate 0.001. Since Dec 24 the beam search is part of training from the first iteration,
+for every size, at half the self-play's time (`beam_ratio=0.5`); before, the rule was self-play
+only until its reach flattens. The rules of §8 now adjust the beam's share and no longer bring it in. Today's best 3×3×3 network went the same way: self-play first, then
 training with beam search, at the end fine-tuning with a learning rate of 0.0001, a `q_weight` of
 0.77 and 89 seconds of beam search per iteration.
 
@@ -448,9 +449,9 @@ switch between the three sizes.
 
 Two things stand between this run and those gates, both known before the start:
 
-- **Beam search in training exists for the run's own size only,** the 4×4×4. The best 3×3×3
-  network needed it; self-play alone took it to a plateau far below. A beam phase for every size
-  of a run has to be built before the 3×3×3 can reach its gate.
+- **Beam search in training existed for the run's own size only,** the 4×4×4. The best 3×3×3
+  network needed it; self-play alone took it to a plateau far below. Built on Dec 24: every size
+  of a run has its beam phase, on by default.
 - **The brick network is not in the iOS app yet.** The app runs the sticker networks, converted
   to Core ML; the brick network needs its own conversion.
 
@@ -469,9 +470,11 @@ Started and continued with [`docker/cube-joint`](../../docker/cube-joint):
 | Value of a cube | 0.9 per move to solved, for all three sizes | As all runs so far; see "Open before the start" |
 | Epoch | 30 minutes: snapshot, reach of the 4×4×4, random cubes of every size, buffers saved | §3 |
 
-Only the 4×4×4, the run's own size, has the evaluation (reach), and only it can get the beam search
-in training and the bandit. The 2×2×2 and the 3×3×3 train by self-play alone and are measured on
-their random cubes at every epoch.
+Every size has its beam search in training, after its self-play, for half the time the self-play
+took (`beam_ratio=0.5`, built on Dec 24; until then only the run's own size could have one). It
+starts at the first round the size's search does not master and stops for a size that masters
+all its rounds. Only the 4×4×4, the run's own size, has the evaluation (reach) and can get the
+bandit. The 2×2×2 and the 3×3×3 are measured on their random cubes at every epoch.
 
 ### Steering it
 

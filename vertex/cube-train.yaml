@@ -19,6 +19,8 @@ workerPoolSpecs:
         # iteration instead of 27 s).
         - in_flight=2048
         - steps=500
+        # Self-play only: the beam search in training is the other job's (cube-train-beam.yaml).
+        - beam_ratio=0
         # The run's total training time; evaluations come on top (about 13% here). Lower it, or
         # end the run, with the control file.
         - minutes=1080

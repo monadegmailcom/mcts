@@ -28,7 +28,7 @@ if [[ ${#configs[@]} -eq 0 ]]; then
         "1024 games, 1000 steps:games=1024,steps=1000"
     )
 fi
-common="${SWEEP_ARGS:-iterations=4 eval_every=0 first_round=7 steps=500}"
+common="${SWEEP_ARGS:-iterations=4 eval_every=0 first_round=7 steps=500 beam_ratio=0}"
 bucket="${MCTS_CHECKPOINT_DIR:?MCTS_CHECKPOINT_DIR must name the folder holding the checkpoint}"
 results="${SWEEP_RESULTS:-$(dirname "$bucket")/sweeps/$(date -u +%Y%m%d-%H%M%S).txt}"
 mkdir -p "$(dirname "$results")"

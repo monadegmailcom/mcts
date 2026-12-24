@@ -26,7 +26,8 @@
 //!
 //! The beam search solves cubes beyond what the MCTS of self-play solves, with the same network,
 //! and its solutions become training positions (policy: the solution's move; value: `γ^moves to
-//! go`): expert iteration, so the network learns from the cubes its own search fails.
+//! go`): expert iteration, so the network learns from the cubes its own search fails. Every cube
+//! size of a run has its beam phase after its self-play, on by default (`beam_ratio`).
 //!
 //! With `tune=...` the run tunes its own self-play search while it trains ([`Spsa`]): every
 //! iteration splits the self-play games among pairs of perturbed settings around a centre, played
@@ -41,8 +42,8 @@
 //! With `mix=...` the network practises cubes of other sizes besides the run's own, so that it keeps
 //! what it learned on them and learns what the sizes have in common ([`Practice`]). Each size gets
 //! its share of the self-play games, the SGD steps (which size a step trains is drawn at random) and
-//! the replay buffer (`<save>.cube<n>.buffer`); evaluation, beam phase, benchmark and tuning are for
-//! the run's own size only. The shares may change while the run goes on (a `mix=` in the control
+//! the replay buffer (`<save>.cube<n>.buffer`), and its own beam phase; evaluation and tuning are
+//! for the run's own size only. The shares may change while the run goes on (a `mix=` in the control
 //! file, for the sizes the run started with); a size joins or leaves on the command line.
 //!
 //! Started again with the same `save`, a run continues where it stopped: its weights, iteration
@@ -88,17 +89,21 @@
 //!   round is solved in one search of `sims`, which plays nothing until its tree reaches the
 //!   solved cube, see [`RubiksSettings::solve`]; the evaluation then searches each cube with
 //!   `eval_sims`; lower `in_flight` for large `sims`, a game's tree holds `16 × sims` nodes)
-//! - training: `reuse=8` (an iteration takes as many SGD steps as train each of its new positions
-//!   this many times on average, so runs and cube sizes that make data at different rates train
-//!   on it alike), or `steps=` for a fixed number of steps per iteration (`reuse` is then `0`
+//! - training: `reuse=8` (an iteration takes as many SGD steps as train each new position of its
+//!   self-play this many times on average and each position of its beam search once per copy, so
+//!   runs and cube sizes that make data at different rates train on it alike), or `steps=` for a fixed number of steps per iteration (`reuse` is then `0`
 //!   unless given too); `batch=512`, `lr=0.001`, `wd=0.0001`, `buffer=500000`
 //! - evaluation: `eval_games=32` (cubes per depth), `eval_sims=400`, `eval_beam=0` (`> 0`: the
 //!   evaluation solves its cubes by beam search of this width and `beam_ranking`, not by MCTS; it
 //!   then also sets the depths of self-play and beam phase), `eval_seed=0` (`> 0`: every
 //!   evaluation solves the same cubes, from this seed; `0`: new cubes each time)
-//! - beam search ([`mcts::games::rubiks_beam`]), after self-play: `beam_secs=0` (time per
-//!   iteration, `0` = off), `beam_width=512`, `beam_min=0` (shallowest scramble; `0`: automatic,
-//!   the first depth the last evaluation solved less than 95% of), `beam_span=8` (depths
+//! - beam search ([`mcts::games::rubiks_beam`]), after each size's self-play: `beam_ratio=0.5` (its
+//!   time as a multiple of the time that self-play took, so it follows the machine and the size;
+//!   `0` = off), `beam_secs=0` (`> 0`: a fixed time per iteration instead, split among the run's
+//!   sizes by their shares), `beam_width=512`, `beam_min=0` (shallowest scramble; `0`: automatic,
+//!   the first depth the last evaluation solved less than 95% of, or without an evaluation the
+//!   size's self-play of the iteration; no beam phase once that is past the last round),
+//!   `beam_span=8` (depths
 //!   `beam_min..beam_min + beam_span`, at most `rounds`), `beam_copies=1` (times each of its
 //!   positions goes into the buffer), `beam_ranking=value` (`policy`, `top<k>` or `mix<weight>`,
 //!   see [`BeamRanking`]), `beam_mass=1` (`< 1`: expand each cube's most likely moves up to this
@@ -251,7 +256,10 @@ fn parse_mix(text: &str, own_size: usize) -> Result<[f64; LARGEST_CUBE + 1], Str
 /// The beam search phase of an iteration (see the module docs).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct BeamSettings {
+    /// Seconds per iteration for all sizes of the run together (`0`: by `ratio`).
     secs: f64,
+    /// Seconds per second of the size's self-play.
+    ratio: f64,
     width: usize,
     ranking: BeamRanking,
     mass: f32,
@@ -270,7 +278,8 @@ impl BeamSettings {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
         let threads: usize = args.get("beam_threads", 0)?;
         Ok(Self {
-            secs: args.get("beam_secs", 0.0)?,
+            secs: args.get::<f64>("beam_secs", 0.0)?.max(0.0),
+            ratio: args.get::<f64>("beam_ratio", 0.5)?.max(0.0),
             width: args.get::<usize>("beam_width", 512)?.max(1),
             ranking: args.get("beam_ranking", BeamRanking::Value)?,
             mass: args.get::<f32>("beam_mass", 1.0)?.clamp(f32::MIN_POSITIVE, 1.0),
@@ -309,22 +318,29 @@ impl BeamSettings {
         beam_solve_many::<C, _, S, I, P>(service.evaluator(), tasks, search, group, self.threads, deadline)
     }
 
-    /// The scramble depths searched, from the last evaluation when `min_depth` is automatic.
-    fn depths(&self, rounds: &RoundGame, last_eval: Option<&RoundStats>) -> std::ops::RangeInclusive<usize> {
+    /// Seconds of beam search for a cube size with `share` of the run, after its self-play of
+    /// `self_play_secs`.
+    fn secs_after(&self, self_play_secs: f64, share: f64) -> f64 {
+        if self.secs > 0.0 { self.secs * share } else { self.ratio * self_play_secs }
+    }
+
+    /// The scramble depths searched: from `frontier`, the first round the network's search does
+    /// not master, when `min_depth` is automatic. `None` while the frontier is not known, and once
+    /// it is past the last round.
+    fn depths(&self, rounds: &RoundGame, frontier: Option<usize>) -> Option<std::ops::RangeInclusive<usize>> {
         let max_rounds = rounds.max_rounds as usize;
-        let first = if self.min_depth > 0 { self.min_depth } else { last_eval.map_or(1, RoundStats::frontier) };
-        let first = first.clamp(1, max_rounds);
-        first..=(first + self.span - 1).min(max_rounds)
+        let first = if self.min_depth > 0 { self.min_depth.min(max_rounds) } else { frontier?.max(1) };
+        (first <= max_rounds).then(|| first..=(first + self.span - 1).min(max_rounds))
     }
 
     fn describe(&self) -> String {
-        if self.secs <= 0.0 {
+        if self.secs <= 0.0 && self.ratio <= 0.0 {
             return "beam off".into();
         }
         let from = if self.min_depth == 0 { "auto".to_string() } else { self.min_depth.to_string() };
+        let time = if self.secs > 0.0 { format!("{} s", self.secs) } else { format!("{}× the self-play time", self.ratio) };
         format!(
-            "beam {} s × width {} by {}{}{} from depth {from} over {} depths, {} cop{} · {} threads",
-            self.secs,
+            "beam {time} × width {} by {}{}{} from depth {from} over {} depths, {} cop{} · {} threads",
             self.width,
             self.ranking,
             if self.mass < 1.0 { format!(", prior mass {}", self.mass) } else { String::new() },
@@ -388,18 +404,32 @@ impl BeamRecord {
     }
 }
 
-/// The beam search phase: solves new cubes at `beam.depths` until `beam.secs` are up and adds the
-/// positions of the solutions to `buffer`.
+/// The first round at or after `first` that fewer than 95% of the games of `stats` solved (one
+/// past the last round if none): where the beam search of a size without an evaluation starts.
+/// `None` if no game reached that round: the games of an iteration are those that ended in it,
+/// and after a start none has come far yet.
+fn frontier_from(stats: &RoundStats, first: usize) -> Option<usize> {
+    let rates = stats.solve_rates();
+    match (first.max(1)..=rates.len()).find(|&round| rates[round - 1] < 0.95) {
+        Some(round) => (stats.reached[round - 1] > 0).then_some(round),
+        None => Some(rates.len() + 1),
+    }
+}
+
+/// The beam search phase of one cube size (`s` holds its game): solves new cubes at the depths
+/// from `frontier` on (see [`BeamSettings::depths`]) until `secs` are up and adds the positions of
+/// the solutions to `buffer`. `None` without time or depths.
 fn beam_phase<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
     s: &Settings,
+    secs: f64,
+    frontier: Option<usize>,
     service: &Service<I, P>,
-    last_eval: Option<&RoundStats>,
     seed: u64,
     buffer: &mut ReplayBuffer<I, P, 1>,
-) -> BeamRecord {
+) -> Option<BeamRecord> {
     let t = Instant::now();
     let (beam, rounds) = (s.beam, s.game.rounds);
-    let depths: Vec<usize> = beam.depths(&rounds, last_eval).collect();
+    let depths: Vec<usize> = beam.depths(&rounds, frontier).filter(|_| secs > 0.0)?.collect();
     // Far more cubes than the time allows, depths taken in turn, so every prefix is balanced.
     let mut rng = SmallRng::seed_from_u64(seed);
     let cubes: Vec<(usize, BeamTask<S>)> = (0..4096)
@@ -408,7 +438,7 @@ fn beam_phase<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: 
         .collect();
     let mut positions = Vec::new();
     let only: Vec<BeamTask<S>> = cubes.iter().map(|(_, task)| *task).collect();
-    let deadline = t + std::time::Duration::from_secs_f64(beam.secs);
+    let deadline = t + std::time::Duration::from_secs_f64(secs);
     let (found, evaluations) = beam.solve::<C, S, I, P>(service, &only, beam.width, Some(deadline));
     let mut record = BeamRecord {
         width: beam.width,
@@ -436,7 +466,7 @@ fn beam_phase<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: 
     for _ in 0..beam.copies {
         buffer.extend(&positions);
     }
-    record
+    Some(record)
 }
 
 /// A cube of round `depth` as a beam search task with the round's move budget.
@@ -904,11 +934,14 @@ impl Settings {
         1.0 - self.mix.iter().sum::<f64>()
     }
 
-    /// SGD steps of an iteration for one cube size, which added `positions` and plays `share` of
-    /// the games: as many as train every new position `reuse` times, or its share of `steps`.
-    fn steps(&self, positions: usize, share: f64) -> usize {
+    /// SGD steps of an iteration for one cube size, whose self-play added `positions` and whose
+    /// beam search `beam` (its record) and which plays `share` of the games: as many as train every
+    /// self-play position `reuse` times and every copy of a beam position once, or its share of
+    /// `steps`.
+    fn steps(&self, positions: usize, beam: Option<&BeamRecord>, share: f64) -> usize {
         if self.reuse > 0.0 {
-            (self.reuse * positions as f64 / self.hp.batch_size as f64).ceil() as usize
+            let beam_positions = beam.map_or(0, |b| b.positions * self.beam.copies);
+            ((self.reuse * positions as f64 + beam_positions as f64) / self.hp.batch_size as f64).ceil() as usize
         } else {
             (self.hp.train_steps as f64 * share).round() as usize
         }
@@ -961,6 +994,9 @@ struct PracticeRecord {
     sgd_steps: usize,
     policy_kl: f32,
     value_loss: f32,
+    /// This size's beam search phase, if it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    beam: Option<BeamRecord>,
     /// This size's benchmark after the iteration, if there was one: what the network keeps of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bench: Option<BenchRecord>,
@@ -987,7 +1023,8 @@ impl PracticeRecord {
 trait Practice<const I: usize, const P: usize> {
     fn cube(&self) -> usize;
 
-    /// Plays its self-play games into its buffer; the record's losses are still empty.
+    /// Plays its self-play games and searches its beam phase into its buffer; the record's losses
+    /// are still empty.
     fn play(&mut self, s: &Settings, seed: u64) -> PracticeRecord;
 
     /// One SGD step on a batch of its positions.
@@ -1010,6 +1047,8 @@ struct PracticeCube<C: StickerCube<S, I, P>, const S: usize, const I: usize, con
     pool: SelfPlayPool<C, I, P, 1>,
     buffer: ReplayBuffer<I, P, 1>,
     bench: Bench<S>,
+    /// The frontier of its self-play, as last seen (see [`frontier_from`]).
+    frontier: Option<usize>,
     /// Reused between steps: states, policies and values of a batch.
     batch: [Vec<f32>; 3],
 }
@@ -1025,7 +1064,7 @@ impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> Pr
         let service = trainer.build_inference_service_for_cube(C::SIZE, infer_batch, devices).map_err(|e| e.to_string())?;
         let buffer = ReplayBuffer::new(s.practice(C::SIZE).0.buffer_capacity);
         let bench = Bench::parse::<C, I, P>(args)?;
-        Ok(Box::new(Self { service, pool: SelfPlayPool::default(), buffer, bench, batch: Default::default() }))
+        Ok(Box::new(Self { service, pool: SelfPlayPool::default(), buffer, bench, frontier: None, batch: Default::default() }))
     }
 }
 
@@ -1046,14 +1085,26 @@ where
             forget_failed_values(&mut sp);
         }
         self.buffer.add_games(&sp);
+        let self_play = RoundStats::new(&game.rounds, &sp.episodes);
+        let self_play_secs = t.elapsed().as_secs_f64();
+        self.frontier = frontier_from(&self_play, game.rounds.first()).or(self.frontier);
+        let beam = beam_phase::<C, S, I, P>(
+            &Settings { hp, game, ..*s },
+            s.beam.secs_after(self_play_secs, s.mix[C::SIZE]),
+            self.frontier,
+            &self.service,
+            500_000 + seed,
+            &mut self.buffer,
+        );
         PracticeRecord {
             cube: C::SIZE,
-            self_play: RoundStats::new(&game.rounds, &sp.episodes),
+            self_play,
             positions: sp.positions.len(),
-            self_play_secs: t.elapsed().as_secs_f64(),
+            self_play_secs,
             sgd_steps: 0,
             policy_kl: 0.0,
             value_loss: 0.0,
+            beam,
             bench: None,
         }
     }
@@ -1414,6 +1465,8 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let mut tuner: Option<SelfPlayTuner> = None;
     let started_at = records.len();
     let mut unsaved = false;
+    // The frontier of the run's own self-play, as last seen (see `frontier_from`).
+    let mut frontier = None;
     loop {
         // The control file, re-read before every iteration; a broken one changes nothing.
         let before = s;
@@ -1451,15 +1504,19 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         let batch_mean = service.batch_size_stats().mean();
         let self_play_signal = (sp.total_games > 0).then(|| Signal::measure(&service, &sp.positions, self_play_secs));
         buffer.add_games(&sp);
-        let mut practised: Vec<PracticeRecord> = practice.iter_mut().map(|p| p.play(&s, seed + p.cube() as u64)).collect();
-        let practice_secs: f64 = practised.iter().map(|p| p.self_play_secs).sum();
-        let beam = (s.beam.secs > 0.0).then(|| beam_phase::<C, S, I, P>(&s, &service, last_eval.as_ref(), 500_000 + iter as u64 * 7919, &mut buffer));
+        let self_play = RoundStats::new(&sp_settings.rounds, &sp.episodes);
+        frontier = frontier_from(&self_play, sp_settings.rounds.first()).or(frontier);
+        let frontier = last_eval.as_ref().map(RoundStats::frontier).or(frontier);
+        let beam_secs = s.beam.secs_after(self_play_secs, s.own_share());
+        let beam = beam_phase::<C, S, I, P>(&s, beam_secs, frontier, &service, 500_000 + iter as u64 * 7919, &mut buffer);
         let beam_secs = beam.as_ref().map_or(0.0, |b| b.secs);
+        let mut practised: Vec<PracticeRecord> = practice.iter_mut().map(|p| p.play(&s, seed + p.cube() as u64)).collect();
+        let practice_secs: f64 = practised.iter().map(|p| p.self_play_secs + p.beam.as_ref().map_or(0.0, |b| b.secs)).sum();
         let t_sgd = Instant::now();
         let new_positions = sp.positions.len() + beam.as_ref().map_or(0, |b| b.positions * s.beam.copies);
-        let own_steps = s.steps(new_positions, s.own_share());
+        let own_steps = s.steps(sp.positions.len(), beam.as_ref(), s.own_share());
         for p in &mut practised {
-            p.sgd_steps = s.steps(p.positions, s.mix[p.cube]);
+            p.sgd_steps = s.steps(p.positions, p.beam.as_ref(), s.mix[p.cube]);
         }
         let sgd_steps = own_steps + practised.iter().map(|p| p.sgd_steps).sum::<usize>();
         let m = if sgd_steps == 0 || buffer.is_empty() {
@@ -1482,7 +1539,6 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             trainer.save_checkpoint(files.snapshot(iter)).map_err(err)?;
         }
 
-        let self_play = RoundStats::new(&sp_settings.rounds, &sp.episodes);
         let prev = records.last();
         let trained = train_secs + self_play_secs + practice_secs + beam_secs + sgd_secs;
         let record = IterationRecord {
@@ -1535,6 +1591,9 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         );
         for p in &record.practice {
             println!("          {}", p.line());
+            if let Some(b) = &p.beam {
+                println!("          {0}×{0}×{0} {1}", p.cube, b.line());
+            }
         }
         if let Some(t) = &record.tuning {
             println!("          {}", t.line());
