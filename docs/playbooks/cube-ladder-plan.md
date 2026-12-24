@@ -352,7 +352,7 @@ is held for at least 2 epochs before it is judged.
 |---|---|---|
 | Yardstick rising | Nothing | |
 | Stall, averaged weights clearly better | Lower the learning rate 3× | Back if no gain in 2 epochs |
-| Stall, self-play reach still rising | More beam time in training: self-play makes data the yardstick doesn't need | Back if no gain in 2 epochs |
+| Stall, self-play reach still rising | Twice the beam time in training (`beam_secs`, for all sizes together): self-play makes data the yardstick doesn't need | Back if no gain in 2 epochs |
 | Stall, held-out loss rising while the training loss falls | Lower `reuse` | |
 | Stall, none of the above | Fork test over `q_weight`, `reuse`, beam share; continue with the winner | The loser forks are dropped |
 | Stall after a fork test without a winner | Growth step (§5): mixtures first from the 4×4×4 on, then width, then depth | Back to the snapshot if no gain in 3 epochs |

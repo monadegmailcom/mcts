@@ -52,6 +52,11 @@ def solved(bench):
     return sum(bench["solved"]), bench["cubes"] * len(bench["widths"])
 
 
+def beam_time(record):
+    """Seconds of beam search in an iteration, of all the run's sizes together."""
+    return sum((x.get("beam") or {}).get("secs", 0) for x in [record] + record.get("practice", []))
+
+
 def epochs(records):
     """One summary per epoch: the iterations up to and including the one that ended it."""
     out, current = [], []
@@ -76,7 +81,7 @@ def epochs(records):
             "ewa_gain": mean([h["policy_kl"] + h["value_loss"] - h["ewa_policy_kl"] - h["ewa_value_loss"] for h in held]),
             "lr": last["learning_rate"],
             "reuse": mean([x.get("reuse", 0) for x in current]),
-            "beam_secs": (last.get("beam") or {}).get("secs", 0),
+            "beam_time": mean([beam_time(x) for x in current]),
             "kept": {p["cube"]: solved(p["bench"]) for p in last.get("practice", []) if p.get("bench")},
         })
         current = []
@@ -147,9 +152,9 @@ def judge(es, log, gate, budget_hours):
         return stall + ", averaged weights are better", {"lr": e["lr"] / 3}, None
     gain = lambda key: e[key] - before[key] if None not in (e[key], before[key]) else 0.0
     if gain("self_play") > REACH_GAIN:
-        # The beam search adds many positions per iteration: with it, each is trained on once.
-        beam = {"beam_secs": round(e["beam_secs"] * 1.5)} if e["beam_secs"] else {"beam_secs": 30, "reuse": 1}
-        return stall + ", self-play still rising", beam, None
+        # A fixed time for all sizes together, twice what the beam search has now (set, or taken
+        # by `beam_ratio`).
+        return stall + ", self-play still rising", {"beam_secs": max(10, round(2 * max(e["beam_secs"], e["beam_time"])))}, None
     if e["reuse"] > 1 and gain("held_out") > 0 > gain("loss"):
         return stall + ", held-out loss rising while the training loss falls", {"reuse": round(e["reuse"] * 2 / 3, 1)}, None
     forked = sum(1 for x in log if "fork test" in (x.get("proposal") or ""))
@@ -158,14 +163,16 @@ def judge(es, log, gate, budget_hours):
     return stall + " after a fork test", None, "growth step: more mixtures, then width, then depth"
 
 
+def read_control(path):
+    """The settings of the control file at `path`."""
+    if not os.path.exists(path):
+        return {}
+    return dict(word.split("=", 1) for line in open(path) for word in line.split("#")[0].split() if "=" in word)
+
+
 def write_control(path, change, note):
     """Merges `change` into the control file at `path`, keeping its other settings."""
-    settings = {}
-    if os.path.exists(path):
-        for line in open(path):
-            for word in line.split("#")[0].split():
-                key, _, value = word.partition("=")
-                settings[key] = value
+    settings = read_control(path)
     settings.update({k: f"{v:g}" for k, v in change.items()})
     with open(path, "w") as f:
         f.write(f"# {note}\n" + "".join(f"{k}={v}\n" for k, v in settings.items()))
@@ -199,8 +206,10 @@ def main():
         print(f"\nepoch {es[-1]['epoch']} was judged before: {log[-1]['verdict']}")
         return
 
-    verdict, change, proposal = judge(es, log, args.gate, args.budget_hours)
     e = es[-1]
+    # The beam time as set (0: by `beam_ratio`), which an undo goes back to.
+    e["beam_secs"] = float(read_control(path(".control")).get("beam_secs", 0))
+    verdict, change, proposal = judge(es, log, args.gate, args.budget_hours)
     entry = {"time": time.strftime("%F %T"), "epoch": e["epoch"], "hours": round(e["hours"], 2),
              "yardstick": e["yardstick"], "verdict": verdict}
     print(f"\nepoch {e['epoch']}: {verdict}")
