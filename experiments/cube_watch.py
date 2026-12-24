@@ -174,7 +174,8 @@ def judge(es, log, gate, budget_hours, references):
     """The verdict on the last epoch: (what the watcher sees, changes it may make alone, proposal)."""
     e = es[-1]
     y = e["yardstick"]
-    changes = [x for x in log if x.get("change")]
+    # The shares are not among them: they have their own rule and hold (`shares`).
+    changes = [x for x in log if x.get("change") and "mix" not in x["change"]]
     last_change = changes[-1] if changes else None
     since_change = e["epoch"] - last_change["epoch"] if last_change else None
     # One low epoch is within the yardstick's spread from epoch to epoch: a drop has to last two.
