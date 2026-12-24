@@ -101,8 +101,8 @@
 //!   time as a multiple of the time that self-play took, so it follows the machine and the size;
 //!   `0` = off), `beam_secs=0` (`> 0`: a fixed time per iteration instead, split among the run's
 //!   sizes by their shares), `beam_width=512`, `beam_min=0` (shallowest scramble; `0`: automatic,
-//!   the first depth the last evaluation solved less than 95% of, or without an evaluation the
-//!   size's self-play of the iteration; no beam phase once that is past the last round),
+//!   the first depth that neither the last evaluation nor the size's self-play of the iteration
+//!   solved 95% of; no beam phase once that is past the last round),
 //!   `beam_span=8` (depths
 //!   `beam_min..beam_min + beam_span`, at most `rounds`), `beam_copies=1` (times each of its
 //!   positions goes into the buffer), `beam_ranking=value` (`policy`, `top<k>` or `mix<weight>`,
@@ -1506,9 +1506,10 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         buffer.add_games(&sp);
         let self_play = RoundStats::new(&sp_settings.rounds, &sp.episodes);
         frontier = frontier_from(&self_play, sp_settings.rounds.first()).or(frontier);
-        let frontier = last_eval.as_ref().map(RoundStats::frontier).or(frontier);
+        // The deeper of the two: a narrow beam evaluation masters fewer rounds than the self-play does.
+        let beam_from = last_eval.as_ref().map(RoundStats::frontier).max(frontier);
         let beam_secs = s.beam.secs_after(self_play_secs, s.own_share());
-        let beam = beam_phase::<C, S, I, P>(&s, beam_secs, frontier, &service, 500_000 + iter as u64 * 7919, &mut buffer);
+        let beam = beam_phase::<C, S, I, P>(&s, beam_secs, beam_from, &service, 500_000 + iter as u64 * 7919, &mut buffer);
         let beam_secs = beam.as_ref().map_or(0.0, |b| b.secs);
         let mut practised: Vec<PracticeRecord> = practice.iter_mut().map(|p| p.play(&s, seed + p.cube() as u64)).collect();
         let practice_secs: f64 = practised.iter().map(|p| p.self_play_secs + p.beam.as_ref().map_or(0.0, |b| b.secs)).sum();
