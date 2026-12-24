@@ -435,6 +435,25 @@ One brick network learns the 2×2×2, the 3×3×3 and the 4×4×4 at once, from 
 a pod. Nothing new had to be built for the training itself: it is a 4×4×4 run with the two smaller
 sizes in practice (`mix`). What was built is what a long run needs to be steered.
 
+### What it has to reach
+
+Decided on Dec 24: the one network is to replace today's solvers and go into the iOS app, with a
+switch between the three sizes.
+
+| Size | Gate | Today's mark |
+|---|---|---|
+| 2×2×2 | Not worse than the best sticker network: a shortest solution for 56% of 1,000 cubes at width 8 and 89% at width 64 | `cube2_pilot` |
+| 3×3×3 | Not worse than the best sticker network: 296 of 600 random cubes at widths 8 + 16, every cube solved at width 117 or less | `rubiks_best_t2`; it got there with beam search in training |
+| 4×4×4 | A valid solver: every one of 300 random cubes solved, at width 128 or less | none |
+
+Two things stand between this run and those gates, both known before the start:
+
+- **Beam search in training exists for the run's own size only,** the 4×4×4. The best 3×3×3
+  network needed it; self-play alone took it to a plateau far below. A beam phase for every size
+  of a run has to be built before the 3×3×3 can reach its gate.
+- **The brick network is not in the iOS app yet.** The app runs the sticker networks, converted
+  to Core ML; the brick network needs its own conversion.
+
 ### The run
 
 Started and continued with [`docker/cube-joint`](../../docker/cube-joint):
@@ -488,3 +507,16 @@ computed with the old one.
 3. A short look at the speed (simulations per second, seconds per iteration and per size), then
    the settings that depend on the machine: `games`, `in_flight`, `infer_workers`, `threads`.
 4. The run itself, in tmux, in the folder the lab serves: `cd /workspace/mcts && cube-joint`.
+
+### The run `cube234`
+
+Started on Dec 24 at 00:02 UTC on an A40 with 96 cores, from scratch.
+
+- **Machine settings:** `games=1024 in_flight=2048 infer_workers=3`, from six short tries: 647,000
+  simulations per second against 240,000 with the defaults (one inference worker 380,000, two
+  542,000). The GPU is the limit (88% busy), not the cores.
+- **On the pod:** `/workspace/mcts/start-cube234.sh` starts or continues it in the tmux session
+  `cube234`; the log is `/workspace/mcts/cube234.log`, the control file
+  `/workspace/mcts/checkpoints/cube234.control`.
+- **The pod has no volume:** `/workspace` is on the container's disk (30 GB). Whatever is not
+  copied away is gone when the pod stops.
