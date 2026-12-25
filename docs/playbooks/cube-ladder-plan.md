@@ -397,9 +397,33 @@ measure is each size's benchmark: random cubes solved at widths 8 and 16, of 600
 | **Learning** | Has never solved its reference | Stays; gets part of what the kept sizes give up |
 | **Kept** | At its reference in the last two epochs | Falls by a third, every two epochs, down to 2% |
 | **Slipping** | Reached its reference once, below it for two epochs | Rises by half at once, before any other change |
+| **Slipped while learning** | Its self-play score more than 0.15 below its best epoch, for two epochs | Rises by half, once, if the share can be the cause (below) |
+| **Set by hand** | Has no reference in the watcher | Untouched |
 
-- **Who gets the rest:** what a kept size gives up, or takes back, is shared by the sizes still
+- **Who gets the rest:** what a size gives up, or takes, is shared by the other sizes still
   learning and the run's own size, in proportion to their shares. The own size keeps at least 10%.
+- **The slip of a size that is still learning** (in the watcher since Dec 24, 17:46 CET) is read
+  from its self-play score, the scramble depth the network solves by search alone, averaged over
+  the epoch. It is far steadier than the solved cubes: in epochs 14–17 the 3×3×3's solved cubes
+  went 30, 19, 31, 39 while its score rose 9.80, 9.87, 9.91, 9.96. Before, such a loss was only
+  seen in the solved cubes and only proposed ("raise its share").
+  - **The share rises only when it can be the cause:** one smaller cube slipped alone, and no
+    setting other than the shares changed in the four epochs up to the slip. It rises once, when
+    the slip begins; while the size stays below its best the watcher only says so.
+  - **Sizes that slip together** have a cause they share (a setting, a restart): more share for
+    one takes it from the other. The watcher reports it and changes nothing.
+  - **After a change of the settings** it names the change and proposes to undo it. The watcher
+    keeps the control file's settings with every verdict, so a change made by hand is seen too.
+  - **The run's own size** has no share to raise: its slip is reported, with a proposal. With the
+    bandit on, its score also moves with the search settings the bandit tries.
+  - **It cannot see the 2×2×2:** that score is at its ceiling (14.07 of 14). It read 14.01–14.06
+    while the shortest solutions fell from 53% to 50%.
+  - **Replayed on Dec 24's epochs:** at epoch 20 it reports the slip of the 4×4×4 and the 3×3×3
+    after the change of `beam_secs` and `beam_copies` (three epochs before the beam test was
+    reverted by hand), changes no share, and is silent on the plateau of epochs 8–13 and at both
+    restarts. With only the 3×3×3 made to slip, it writes `mix=2:0.05,3:0.561` once.
+  - **A big step for a big share:** half of the 3×3×3's 37% is 19 points, taken from the 4×4×4
+    (58% to 39%).
 - **"At its reference"** allows for the benchmark's noise (1.5 standard errors of the difference).
 - **One change at a time** holds here too: a share that has to rise goes first, one that may fall
   waits for the watcher's other changes.
@@ -407,6 +431,9 @@ measure is each size's benchmark: random cubes solved at widths 8 and 16, of 600
   sharp measure is the share of shortest solutions on 1,000 random positions (`optimal_cube2`,
   on the Mac with a snapshot): 56% at width 8 and 89% at width 64 for `cube2_pilot`. It is
   measured by hand whenever the 2×2×2's share was lowered, and at every change that is read.
+  On Dec 24 it did slip, to 50% and 85% at a share of 2% during the beam test, with 600 of 600 on
+  the benchmark (§13). Until the watcher has a measure that can see this, the 2×2×2 has no
+  reference in it and its share is set by hand.
 - **In the watcher:** `--references 2:600,3:296 --mix <start shares>`. `--act shares` lets it
   write the shares only, while a change made by hand is being measured.
 
@@ -607,13 +634,197 @@ Started on Dec 24 at 00:02 UTC on an A40 with 96 cores, from scratch.
    3×3×3, each trained as often as a self-play position; an iteration takes about 115 seconds
    instead of 57. Read on epochs 19–22 against 14–17, by gain per hour: the depths were already
    rising. If the beam gains nothing, it goes back to `beam_ratio=0.5`.
-2. **The value scale of the 4×4×4,** 0.955 instead of 0.9, with the restart on the new trainer
-   after epoch 22. Expected: some epochs in which the 4×4×4 learns its values anew, then a reach
-   that is no longer held at depth 12. Every epoch's snapshot is the way back.
+
+   **Result: it lost on every measure, and went back** after epoch 23 (iteration 667, 12:56 CET).
+
+   | Epoch | Setting | 4×4×4 self-play | 3×3×3 self-play | 3×3×3 solved of 600 | 4×4×4 reach | Iterations |
+   |---|---|---|---|---|---|---|
+   | 14 | before | 10.84 | 9.80 | 30 | 9.29 | 31 |
+   | 15 | before | 10.91 | 9.87 | 19 | 9.29 | 30 |
+   | 16 | before | 10.97 | 9.91 | 31 | 9.52 | 30 |
+   | 17 | before | 11.01 | 9.96 | 39 | 9.49 | 30 |
+   | 18 | changed inside | 10.98 | 9.97 | 28 | 9.09 | 19 |
+   | 19 | more beam | 10.84 | 9.80 | 15 | 9.06 | 17 |
+   | 20 | more beam | 10.75 | 9.62 | 7 | 9.28 | 16 |
+   | 21 | more beam | 10.66 | 9.54 | 10 | 9.11 | 17 |
+   | 22 | more beam | 10.62 | 9.48 | 1 | 9.21 | 16 |
+
+   Before, both self-play depths gained about 0.055 an epoch; with the beam they lost 0.07 (4×4×4)
+   and 0.11 (3×3×3) an epoch, and the network ended below its level of epoch 13. What the test
+   says is about this dose, not about beam search as such:
+   - **Beam positions were 16% of the 4×4×4's new training positions and about 40% of the
+     3×3×3's** (1,400 and 2,450 positions an iteration, eight copies each, against 59,000 and
+     29,000 from self-play); before, 0.5% and 1.3%. Run 7 trained with about 8%.
+   - Their targets differ from self-play's: one move of one found solution instead of the
+     search's spread over moves (KL 1.2–1.7 against 0.23), and the 3×3×3's training loss rose
+     from 0.22 to 0.6. That this is what hurt self-play is the likely reading, not a measured one.
+   - The 60 seconds halved everything else: 16 iterations an epoch instead of 30, 1.9M instead of
+     3.5M self-play positions of the 4×4×4 an hour.
+   - The beam itself did not get better either: it solved 77% of its 4×4×4 cubes and 85% of its
+     3×3×3 cubes, as before (80%, 88%), from the same depths.
+
+   Not tested, and open: a small dose (one copy, 15–20 seconds), which costs little time.
+   The shares changed at the same iteration, but they gave the 3×3×3 more games and the 4×4×4 as
+   many, so they do not explain the loss.
+
+   **The 2×2×2 slipped under its thresholds** in the same epochs (`optimal_cube2`, the same 1,000
+   positions; solved at width 1 · shortest at width 8 · shortest at width 64): the sticker network
+   97.8 · 56.1 · 88.7%; epoch 14: 98.1 · 53.3 · 88.4%; epoch 22: 94.9 · 49.9 · 85.2%. Its
+   benchmark showed 600 of 600 throughout. With 2% of the games and half the iterations it had a
+   tenth of its training of epoch 14 (33 steps an iteration). Its share is back at 5% by hand
+   (`mix=2:0.05,3:0.374`), and the watcher has no reference for it for now, so it leaves the share
+   alone.
+
+   **The recovery took three epochs,** far quicker than the loss and than ordinary progress
+   (+0.055 an epoch): the buffers turn over in about five iterations, and with them the beam
+   positions leave.
+
+   | Epoch | 4×4×4 self-play | 3×3×3 self-play | 3×3×3 solved of 600 | 4×4×4 reach |
+   |---|---|---|---|---|
+   | 23 (lowest) | 10.58 | 9.38 | 8 | 9.05 |
+   | 24 | 10.67 | 9.54 | 28 | 9.47 |
+   | 25 | 10.87 | 9.79 | 28 | 9.59 |
+   | 26 | 10.96 | 9.86 | 32 | 9.54 |
+
+   The 2×2×2 at epoch 25, with 5% and without the beam: 97.0 · 53.1 · 87.3%, above its
+   thresholds again and close to epoch 14. Which of the two had made it slip, the share of 2% or
+   the beam test, this cannot tell: both were undone within minutes of each other. A share of 2%
+   is therefore untested, not refuted. The beam test cost about four hours of the run (epochs
+   18–26), not counting what those epochs would have gained.
+2. **The value scale of the 4×4×4,** 0.955 instead of 0.9, with a restart on the new trainer.
+   It waited until both self-play depths were back at their level of epochs 14–17 (10.84 and
+   9.80, mean of two epochs), so that its first dip is not mixed with the recovery from the beam
+   test: met after epoch 26 (10.92 and 9.83). **In force since 14:32 CET** (restart at iteration
+   761, `discount=4:0.955` in the control file; the 2×2×2 and 3×3×3 stay at 0.9). The state
+   before is on the pod in `/workspace/mcts/backup-scale/`. To read it against: reach 9.47, 9.59,
+   9.54 and self-play 10.67, 10.87, 10.96 in epochs 24–26. Expected: some epochs in which the
+   4×4×4 learns its values anew, then a reach that is no longer held at depth 12. Every epoch's
+   snapshot is the way back.
+
+   **Read at 18:05 CET, after six epochs: not settled, so the bandit stays off.**
+
+   | Epoch | 4×4×4 self-play | Reach | 3×3×3 self-play | 3×3×3 solved of 600 | 4×4×4 value loss, held out | 4×4×4 policy KL, held out |
+   |---|---|---|---|---|---|---|
+   | 24–26 (0.9) | 10.67, 10.87, 10.96 | 9.47, 9.59, 9.54 | 9.54, 9.79, 9.86 | 28, 28, 32 | 0.016 | 0.22 |
+   | 27 | 11.13 | 9.36 | 9.87 | 29 | 0.039 | 0.262 |
+   | 28 | 11.21 | 9.30 | 9.94 | 34 | 0.043 | 0.277 |
+   | 29 | 11.26 | 9.11 | 9.97 | 21 | 0.044 | 0.283 |
+   | 30 | 11.25 | 9.13 | 9.99 | 42 | 0.045 | 0.287 |
+   | 31 | 11.26 | 9.29 | 9.99 | 34 | 0.044 | 0.286 |
+   | 32 | 11.30 | 9.35 | 10.06 | 38 | 0.044 | 0.290 |
+
+   - **Self-play of the 4×4×4 is up at once and stays up:** 11.3 against 10.96, with the gain at
+     the edge (depth 13 solved in 53% of games against 40%, depth 15 in 25% against 15%). It came
+     within the first ten iterations, so it is likely the search valuing long solutions more
+     (a reading, not measured) and not something the network learned; since epoch 28 it gains
+     0.02 an epoch.
+   - **The reach is lower:** 9.11–9.36 against 9.47–9.59, back up from its low of epoch 29 but not
+     at its old level (the gate was a mean of 9.5 over two epochs; it is 9.32). The reach ranks by
+     the network's values alone, which are being relearned.
+   - **The losses of the 4×4×4 are on a new level and flat,** not falling: value 0.040 in training
+     and 0.044 held out, policy KL 0.25 in training. The held-out KL creeps up (0.262 to 0.290),
+     which widens its gap to training from 0.03 to 0.04; the watcher proposes `reuse=5.3` for it
+     (not taken: one change at a time).
+   - **The smaller cubes did not lose:** the 3×3×3's self-play is at a new best (10.06) and its
+     solved cubes are at 21–42; the 2×2×2 at epoch 32 solves 97.0% at width 1 and finds 53.3%
+     and 86.9% shortest solutions at widths 8 and 64.
+   - **Next read at about 20:05 CET** with the same gate. The options if the reach stays below
+     9.5: go on at 0.955 regardless (self-play and the 3×3×3 are fine), back to 0.9 (a line in
+     the control file and a restart), or the state from before (`backup-scale`).
+
+   **Read at 20:10 CET, after eleven epochs: settled, with a lower reach; the bandit stays off.**
+
+   | Epoch | 4×4×4 self-play | Reach | 3×3×3 self-play | 3×3×3 solved of 600 | 4×4×4 value loss, held out | 4×4×4 policy KL, held out |
+   |---|---|---|---|---|---|---|
+   | 33 | 11.31 | 9.26 | 10.04 | 37 | 0.043 | 0.284 |
+   | 34 | 11.31 | 9.30 | 10.08 | 25 | 0.044 | 0.285 |
+   | 35 | 11.32 | 9.35 | 10.07 | 36 | 0.044 | 0.283 |
+   | 36 | 11.31 | 9.04 | 10.07 | 43 | 0.043 | 0.281 |
+   | 37 | 11.30 | 9.32 | 10.11 | 34 | 0.044 | 0.288 |
+
+   - **Nothing moves any more.** The 4×4×4's self-play is at 11.30–11.32 since epoch 32 (from
+     epoch 28 it gained 0.01 an epoch, against 0.055 in the baseline epochs 14–17); its losses
+     are flat (value 0.039 in training, 0.044 held out; policy KL 0.25 and 0.28–0.29, no longer
+     creeping). Per depth the self-play of epoch 37 solves what epoch 32 solved.
+   - **The reach is steady and about 0.2 to 0.3 lower:** 9.25 on average over the eleven epochs
+     at 0.955, against 9.53 in epochs 24–26 and 9.46 over all seven clean epochs at 0.9 (14–17
+     and 24–26), on the same cubes; 9.04 in epoch 36 was one low reading (9.32 after it). The gate (9.5 over two epochs) is not met and, with no trend, will not be met by
+     waiting. The relearning expected within one or two epochs did not show.
+   - **The beam phase of training says the same with more cubes** (width 512, by value, 219 to
+     1,168 cubes per cell; solved per scramble depth):
+
+     | Depth | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 |
+     |---|---|---|---|---|---|---|---|---|
+     | 0.9 (epochs 14–17, 24–26) | 98% | 96% | 92% | 83% | 74% | 59% | 50% | 39% |
+     | 0.955 (epochs 27–37) | 98% | 94% | 86% | 80% | 70% | 57% | 43% | 33% |
+
+     Lower at every depth from 11 on, by 2 to 7 points (at depth 12: 6.6 ± 1.5). So the lower
+     reach is not the narrow evaluation: the values at 0.955 rank a little worse at the depths
+     the run is at.
+   - **What the scale did, read on its own:** self-play of the 4×4×4 +0.35 at once (within ten
+     iterations of the restart, so the search and not the network), reach about −0.2 to −0.3,
+     beam solve rates a few points lower, no gain in learning pace in 5.5 hours. Whether the run at 0.9 would have gone on rising is not known:
+     its last epochs there (24–26) were still the recovery from the beam test.
+   - **The smaller cubes did not lose:** the 3×3×3's self-play is at a new best (10.11, +0.02 an
+     epoch); the 2×2×2 at epoch 36 solves 96.5% at width 1 and finds 53.6% and 87.7% shortest
+     solutions at widths 8 and 64 (thresholds 51% and 86%), so its share stays at 5%.
+   - **The watcher's first live judgements** (epochs 33–36) carry the settings and left the mix
+     alone. It calls the run stalled and proposes a fork test over `q_weight`, reuse and beam
+     share (`tune_train`) from the last snapshot; its `reuse=5.3` proposal is gone since
+     epoch 34. Neither is decided.
+   - **Nothing was changed on the pod.** Open for the user: (1) keep 0.955 and switch on the
+     bandit from this flat level; (2) back to 0.9 by a line in the control file and a restart,
+     which keeps the 3×3×3's gain, lets the 4×4×4's self-play drop at once for the same reason
+     it rose, and has to be judged on the reach; (3) the state of `backup-scale`, which throws
+     away 5.5 hours. Not measured yet: whether the network of epoch 37 solves scrambled 4×4×4
+     cubes better or worse than that of epoch 26 with the solver's own ranking (policy and
+     value), which is what tells a weaker network from values that only rank differently.
+   - **Recommended: (2), back to 0.9,** then the bandit after two settling epochs. Both
+     value-only measures are lower at 0.955 and nothing was gained in learning. Against it: a
+     restart, and a larger scale will be needed once solutions get longer than 0.9 can tell
+     apart (about 20 moves and more); the run is not there. Either way the scale is not what
+     holds the 4×4×4: taking the jump at the restart as the search, it stands about where it
+     stood at epoch 17 (11.01).
 3. **The bandit** (`tune=sims,c_init,eps`, the 4×4×4's search only), once the value scale has
    settled.
 
 The watcher writes only the shares meanwhile (`--act shares`), by the rule of §8.
+
+**Where the solvers stood, and the stop (Dec 24–25).** The joint network of epoch 42 (21 hours)
+against the sticker networks, 100 cubes each, the same cubes for both (`bench_rubiks seed=2`;
+3×3×3 scrambled with face turns, 4×4×4 with the 18 turns every network knows):
+
+| | Sticker network | Joint network |
+|---|---|---|
+| 2×2×2 random, tuned settings, width 8 to 1024 | 100 solved, 12.0 → 10.8 moves | 100 solved, 12.2 → 10.8 moves |
+| 3×3×3 random, "thorough" settings, width 16 · 64 · 117 · 512 · 2048 | 56 · 98 · 100 · 100 · 100 | 13 · 57 · 79 · 100 · 100 |
+| 3×3×3 moves at width 512 · 2048 | 43.1 · 38.6 | 41.9 · 33.8 with middle turns; 47.3 · 36.9 with face turns only |
+| 4×4×4, 12 turns, width 32 · 256 | 48 · 77 (`cube4_stickers`); 33 · 67 (`cube4_base`) | 76 · 96 |
+| 4×4×4, 16 turns, width 32 · 256 · 1024 | 8 · 27 · –; 2 · 23 · – | 27 · 63 · 80 |
+| 4×4×4, 20 turns, width 32 · 256 | 1 · 5; 0 · 1 | 6 · 18 |
+| 4×4×4 random, width 256 | not run | 0 |
+
+The 2×2×2 has reached its goal. The 3×3×3 is a solver from width 512 on and behind the sticker
+network below that (its settings were tuned for the sticker network). The 4×4×4 beats both
+sticker networks (Mac runs of one and four hours; there never was a finished one) and solves no
+random cube.
+
+The same cubes on the run's snapshots show that the solver stopped improving at hour 7:
+
+| Epoch (hours) | 5 (2.5) | 14 (7) | 25 (12.5) | 32 (16) | 36 (18) | 42 (21) |
+|---|---|---|---|---|---|---|
+| 4×4×4, 16 turns, width 256, mix 0.4 | 40 | 57 | 55 | 57 | – | 63 |
+| 3×3×3 random, width 117 | 48 | 80 | 83 | 81 | 82 | 79 |
+| 3×3×3 random, width 512 (moves) | 97 (58) | 100 (45) | 99 (43) | 100 (43) | 100 (43) | 100 (42) |
+
+On these cubes the value scale made no difference to solving (16 turns, width 256: epoch 25 at
+0.9 solves 55 by mix 0.4 and 35 by value alone, epoch 42 at 0.955 solves 63 and 36), so the
+recommendation of 20:10 to go back to 0.9 rested on differences too small to matter.
+
+On this the user stopped the run: the trainer ended on Dec 25 at 00:33 CET after iteration 1309
+(epoch 45, 22.6 training hours) with `stop=1`; weights, records, log, 45 snapshots and the three
+buffers are on the Pi (checksums equal to the pod's), whose quarter-hour sync is switched off. A
+later run can continue from that state. Open: why the 4×4×4 stays at a score of about 11.
 
 **The same configuration on the Mac** (`cube234_mac`, 40 minutes, a tenth of the pod's speed), as
 a check of the trainer and the first measurement of joint training from scratch. Shares changed

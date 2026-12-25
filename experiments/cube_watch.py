@@ -15,7 +15,17 @@ The shares of the smaller cubes of a run (`mix`) follow their state. A size with
 random cubes a network trained on that size alone solves on the same benchmark, is learning until
 it reaches it. Then it is kept: its share falls by a third at a time, down to a floor, as long as
 it stays at the reference, and rises by half as soon as it is below it for two epochs. What a size
-gives up or takes is shared by the sizes still learning and the run's own size.
+gives up or takes is shared by the other sizes still learning and the run's own size. A size
+without a reference has its share set by hand: the watcher leaves it alone.
+
+A size that loses strength before it has a reference to fall below shows in its self-play score,
+the scramble depth the network solves by search alone, which is far steadier than a count of
+solved cubes. A size has slipped when that score is more than `SLIP` below its best epoch for two
+epochs. If it slipped alone, has a reference, and no setting other than the shares changed in the epochs
+before, its share rises by half, once. Sizes that slip together, or after such a change, have a cause the
+shares cannot cure: the watcher says so and changes nothing. So it does for the run's own size,
+which has no share to raise. The settings in force are kept with every verdict, which is how a
+change made by hand is seen.
 
 Usage:
     python3 experiments/cube_watch.py RUN [--dir checkpoints] [--ssh root@HOST:PORT]
@@ -51,6 +61,8 @@ HOLD = 2  # epochs a change is held before the next one
 EWA_GAIN = 0.003  # held-out loss the averaged weights must be better by to lower the learning rate
 REACH_GAIN = 0.3  # rounds the self-play score must gain over the window to count as still rising
 SHARE_FLOOR = 0.02  # the least share of a size that is kept: enough games to see it unlearn
+SLIP = 0.15  # rounds of its self-play score a size must lose against its best epoch to have slipped
+OWN = 0  # the run's own size among the self-play scores of an epoch
 
 
 def mean(xs):
@@ -65,6 +77,11 @@ def noise(a, b, n):
 
 def solved(bench):
     return sum(bench["solved"]), bench["cubes"] * len(bench["widths"])
+
+
+def score(self_play):
+    """The self-play score of an iteration, if it had games."""
+    return self_play["score"] if self_play["games"] else None
 
 
 def beam_time(record):
@@ -90,7 +107,7 @@ def epochs(records):
             "cubes": n,
             "reach": (last.get("eval") or {}).get("score"),
             "reach_se": (last.get("eval") or {}).get("score_stderr"),
-            "self_play": mean([x["self_play"]["score"] for x in current if x["self_play"]["games"]]),
+            "self_play": mean([score(x["self_play"]) for x in current]),
             "loss": mean([x["policy_kl"] + x["value_loss"] for x in current]),
             "held_out": mean([h["policy_kl"] + h["value_loss"] for h in held]),
             "ewa_gain": mean([h["policy_kl"] + h["value_loss"] - h["ewa_policy_kl"] - h["ewa_value_loss"] for h in held]),
@@ -99,6 +116,9 @@ def epochs(records):
             "beam_time": mean([beam_time(x) for x in current]),
             "kept": {p["cube"]: solved(p["bench"]) for p in last.get("practice", []) if p.get("bench")},
         })
+        sizes = {p["cube"] for x in current for p in x.get("practice", [])}
+        played = {size: mean([score(p["self_play"]) for x in current for p in x.get("practice", []) if p["cube"] == size]) for size in sizes}
+        out[-1]["scores"] = {OWN: out[-1]["self_play"], **played}
         current = []
     return out
 
@@ -117,12 +137,13 @@ def table(es):
     sizes = sorted({size for e in es for size in e["kept"]})
     fmt = lambda x, f: "-" if x is None else format(x, f)
     print("epoch  hours   iter  yardstick   reach  self-play    loss  held-out  EWA gain       lr  reuse"
-          + "".join(f"  kept {s}" for s in sizes))
+          + "".join(f"  kept {s}  play {s}" for s in sizes))
     for e in es:
         print(f"{e['epoch']:5d} {e['hours']:6.2f} {e['iteration']:6d}  {e['yardstick']:4d}/{e['cubes']:<4d}  "
               f"{fmt(e['reach'], '6.2f')}  {fmt(e['self_play'], '9.2f')}  {fmt(e['loss'], '6.3f')}  "
               f"{fmt(e['held_out'], '8.4f')}  {fmt(e['ewa_gain'], '+8.4f')}  {e['lr']:7.5f}  {e['reuse']:5.1f}"
-              + "".join(f"  {e['kept'][s][0]:4d}/{e['kept'][s][1]:<3d}" if s in e["kept"] else "       -" for s in sizes))
+              + "".join((f"  {e['kept'][s][0]:4d}/{e['kept'][s][1]:<3d}" if s in e["kept"] else "       -")
+                        + f"  {fmt(e['scores'].get(s), '6.2f')}" for s in sizes))
 
 
 def parse_sizes(text, number=float):
@@ -136,31 +157,70 @@ def at_reference(e, size, reference):
     return cubes > 0 and solved_now >= reference - noise(solved_now, reference, cubes)
 
 
-def shares(es, log, mix, references):
+def name(size):
+    return f"{size}x{size}x{size}" if size != OWN else "run's own size"
+
+
+def slip(es, size):
+    """The size's slip, if its self-play score is more than `SLIP` below its best epoch for two
+    epochs: (the best score, the score now, the epoch the slip began with)."""
+    scores = [e["scores"].get(size) for e in es]
+    best = max((x for x in scores[:-2] if x is not None), default=None)
+    low = [x is not None and best is not None and x < best - SLIP for x in scores]
+    if not all(low[-2:]):
+        return None
+    return best, scores[-1], next(e["epoch"] for i, e in enumerate(es) if all(low[i:]))
+
+
+def cause(slips, changed):
+    """The change of the settings (`settings_change`) that slips may come from: the last one, if
+    it was seen in the `WINDOW` epochs up to the first of them."""
+    began = min((since for _, _, since in slips.values()), default=None)
+    return changed if changed and began is not None and 0 <= began - changed[0] <= WINDOW else None
+
+
+def settings_change(log, e):
+    """The last change of the settings other than the shares, by the watcher or by hand: (the epoch
+    it was first seen in, the settings that changed), or None."""
+    seen = [(x["epoch"], x["settings"]) for x in log if "settings" in x] + [(e["epoch"], e["settings"])]
+    for (_, a), (epoch, b) in reversed(list(zip(seen, seen[1:]))):
+        if a != b:
+            return epoch, sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))
+    return None
+
+
+def shares(es, log, mix, references, slipped):
     """The shares by the state of each size: (what the watcher sees, the new `mix` or None, whether
-    it is a raise, which does not wait for other changes)."""
+    it is a raise, which does not wait for other changes). `slipped` is the size whose slip a
+    larger share may cure, if any."""
+    if slipped in mix and slipped not in references:
+        return f"the share of the {name(slipped)} is set by hand", None, False
     last_mix = max((x["epoch"] for x in log if "mix" in x.get("change", {})), default=None)
     if last_mix is not None and es[-1]["epoch"] - last_mix < HOLD:
-        return None, None, False
+        return (f"the share of the {name(slipped)} stays, the shares changed in epoch {last_mix}" if slipped in mix else None), None, False
     new, notes, raised = dict(mix), [], False
+    if slipped in mix:
+        new[slipped] = round(mix[slipped] * 1.5, 3)
+        notes.append(f"the share of the {name(slipped)} {mix[slipped]:g} -> {new[slipped]:g}")
+        raised = True
     for size, reference in references.items():
-        if size not in mix or len(es) < 2:
+        if size not in mix or size == slipped or len(es) < 2:
             continue
-        name = f"{size}x{size}x{size}"
         kept = f"{es[-1]['kept'].get(size, (0, 0))[0]} of its reference {reference}"
         recent = [at_reference(e, size, reference) for e in es[-2:]]
         if all(recent) and mix[size] > SHARE_FLOOR:
             new[size] = max(SHARE_FLOOR, round(mix[size] * 2 / 3, 3))
-            notes.append(f"the {name} holds {kept}: share {mix[size]:g} -> {new[size]:g}")
+            notes.append(f"the {name(size)} holds {kept}: share {mix[size]:g} -> {new[size]:g}")
         elif not any(recent) and any(at_reference(e, size, reference) for e in es[:-2]):
             new[size] = round(mix[size] * 1.5, 3)
-            notes.append(f"the {name} fell to {kept}, for two epochs: share {mix[size]:g} -> {new[size]:g}")
+            notes.append(f"the {name(size)} fell to {kept}, for two epochs: share {mix[size]:g} -> {new[size]:g}")
             raised = True
     if new == mix:
         return None, None, False
-    # What the kept sizes give up or take goes to the sizes still learning, by their shares; the
-    # run's own size, which has the rest of the mix, is one of them.
-    learning = [size for size in mix if size not in references or not any(at_reference(e, size, references[size]) for e in es)]
+    # What these sizes give up or take goes to the other sizes still learning, by their shares; the
+    # run's own size, which has the rest of the mix, is one of them. A size without a reference is
+    # not: its share is set by hand.
+    learning = [size for size in references if size in mix and new[size] == mix[size] and not any(at_reference(e, size, references[size]) for e in es)]
     own = 1 - sum(mix.values())
     freed = sum(mix.values()) - sum(new.values())
     for size in learning:
@@ -170,8 +230,10 @@ def shares(es, log, mix, references):
     return "; ".join(notes), ",".join(f"{size}:{share:g}" for size, share in sorted(new.items())), raised
 
 
-def judge(es, log, gate, budget_hours, references):
-    """The verdict on the last epoch: (what the watcher sees, changes it may make alone, proposal)."""
+def judge(es, log, gate, budget_hours, slips, blamed):
+    """The verdict on the last epoch: (what the watcher sees, changes it may make alone, proposal).
+    `slips` are the sizes that slipped (`slip`), `blamed` the change of the settings they may come
+    from (`cause`)."""
     e = es[-1]
     y = e["yardstick"]
     # The shares are not among them: they have their own rule and hold (`shares`).
@@ -196,13 +258,21 @@ def judge(es, log, gate, budget_hours, references):
         if last_change and since_change <= HOLD:
             return f"dropped ({how}) after the change of epoch {last_change['epoch']}", last_change["undo"], None
         return f"dropped ({how})", None, f"go back to the snapshot of epoch {best['epoch']}"
-    for size, (kept, cubes) in e["kept"].items():
-        if size in references and any(at_reference(x, size, references[size]) for x in es):
-            continue  # a size that reached its reference is kept there by its share (`shares`)
-        was = max((x["kept"][size][0] for x in es[:-2] if size in x["kept"]), default=0)
-        # Like a drop of the yardstick, it has to last two epochs.
-        if all(size in x["kept"] and x["kept"][size][0] < was - noise(x["kept"][size][0], was, cubes) for x in es[-2:]):
-            return f"the {size}x{size}x{size} lost strength ({was} -> {kept} of {cubes}, for two epochs)", None, "raise its share of the mix"
+    if slips:
+        new = [since == es[-2]["epoch"] for _, _, since in slips.values()]
+        seen = " and ".join(
+            f"the {name(size)} " + (f"slipped (self-play {was:.2f} -> {now:.2f}, for two epochs)" if since == es[-2]["epoch"]
+                                    else f"is below its best since epoch {since} (self-play {was:.2f} -> {now:.2f})")
+            for size, (was, now, since) in sorted(slips.items()))
+        if blamed:
+            return f"{seen}, after the change of {', '.join(blamed[1])} in epoch {blamed[0]}", None, "undo that change"
+        if not any(new):
+            return seen, None, None  # what there was to do or to propose came when it began
+        if len(slips) > 1:
+            return seen + ", together", None, "look for the cause they share: a share one of them gains, the other loses"
+        if OWN in slips:
+            return seen, None, "lower the shares of the smaller cubes, or go back to a snapshot from before"
+        return seen, None, None  # what happens to its share is said by `shares`
     if len(es) <= WINDOW:
         return "too early to judge", None, None
     before = es[-1 - WINDOW]
@@ -280,9 +350,13 @@ def main():
     # The settings in force, which an undo goes back to: the beam time (0: by `beam_ratio`) and the shares.
     e["beam_secs"] = float(control.get("beam_secs", 0))
     e["mix"] = control.get("mix", args.mix)
-    references = parse_sizes(args.references, int)
-    verdict, change, proposal = judge(es, log, args.gate, args.budget_hours, references)
-    seen, mix, raised = shares(es, log, parse_sizes(e["mix"]), references)
+    e["settings"] = {k: v for k, v in control.items() if k not in ("mix", "stop")}
+    slips = {size: found for size in e["scores"] if (found := slip(es, size))}
+    blamed = cause(slips, settings_change(log, e))
+    verdict, change, proposal = judge(es, log, args.gate, args.budget_hours, slips, blamed)
+    # A share cures the slip of one smaller cube that nothing else explains, and only as it begins.
+    alone = next((size for size, (_, _, since) in slips.items() if since == es[-2]["epoch"] and len(slips) == 1 and not blamed), None)
+    seen, mix, raised = shares(es, log, parse_sizes(e["mix"]), parse_sizes(args.references, int), alone)
     if seen:
         verdict += "; " + seen
     may_write = lambda c: args.act == "all" or (args.act == "shares" and "mix" in c)
@@ -291,7 +365,7 @@ def main():
     changes = [c for c in ((share_change, change) if raised else (change, share_change)) if c]
     change = next((c for c in changes if may_write(c)), changes[0] if changes else None)
     entry = {"time": time.strftime("%F %T"), "epoch": e["epoch"], "hours": round(e["hours"], 2),
-             "yardstick": e["yardstick"], "verdict": verdict}
+             "yardstick": e["yardstick"], "verdict": verdict, "settings": e["settings"]}
     print(f"\nepoch {e['epoch']}: {verdict}")
     if change:
         text = " ".join(f"{k}={v}" if isinstance(v, str) else f"{k}={v:g}" for k, v in change.items())
