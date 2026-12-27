@@ -249,7 +249,7 @@ control file (`<save>.control`) still steers training as before.
 One brick network for the 2×2×2, 3×3×3 and 4×4×4, trained on scrambles alone
 ([cube-ladder-plan.md](playbooks/cube-ladder-plan.md), section 16).
 [vertex/cube-scramble.yaml](../vertex/cube-scramble.yaml) is the job runner on a folder of its
-own, `gs://rosi-487402-mcts/runner-scramble`, so a speed test, the long run and whatever
+own, `gs://rosi-487402-mcts/runner-cube234s`, so a speed test, the long run and whatever
 follows share one machine and one wait for a GPU. The run is `train_rubiks` with scramble steps
 and no games, started by [docker/cube-scramble](../docker/cube-scramble).
 
@@ -257,7 +257,7 @@ and no games, started by [docker/cube-scramble](../docker/cube-scramble).
 run's branch with `gh workflow run docker.yml --ref <branch>`):
 
 ```bash
-export RUNNER_URL=gs://rosi-487402-mcts/runner-scramble
+export RUNNER_URL=gs://rosi-487402-mcts/runner-cube234s
 ```
 
 ```bash
@@ -324,7 +324,11 @@ the steps since the last iteration.
 
 **The run of Dec 27** started as `scramble234` with the trial trainer `fit_scrambles` (image
 `1a803c2`, since removed), whose files are `scramble234.scrambles.jsonl`,
-`scramble234_mNNNN.safetensors` and `scramble234.bench.log`.
+`scramble234_mNNNN.safetensors` and `scramble234.bench.log`. Its job runner's folder is
+`gs://rosi-487402-mcts/runner-scramble`, with the entry `scramble234: cube-scramble batch=2048`.
+A job that reads that folder must run image `1a803c2`: a later image has another
+`cube-scramble`, which would take `batch=2048` for an option of a new run named `cube234s` and
+start that from scratch. So later images have a runner folder of their own.
 
 ## Cost (unverified)
 

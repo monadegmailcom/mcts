@@ -1,7 +1,7 @@
 # Vertex AI custom job: the scramble run, one brick network for the 2x2x2, 3x3x3 and 4x4x4
 # (docker/cube-scramble; docs/vertex-ai.md, "The scramble run"). It is the job runner on a folder
 # of its own, so the speed test, the long run and what follows it share one machine:
-#   export RUNNER_URL=gs://rosi-487402-mcts/runner-scramble
+#   export RUNNER_URL=gs://rosi-487402-mcts/runner-cube234s
 #   vertex/runner add cube234s cube-scramble
 # The run's files are gs://rosi-487402-mcts/checkpoints/cube234s*; steer it with
 # cube234s.control (mix=, lr=, stop=1). Started again after a lost machine, the runner starts
@@ -16,7 +16,7 @@ workerPoolSpecs:
     containerSpec:
       imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
       command: [mcts-runner]
-      args: [/gcs/rosi-487402-mcts/runner-scramble]
+      args: [/gcs/rosi-487402-mcts/runner-cube234s]
       env:
         - name: LD_LIBRARY_PATH
           value: /usr/local/cuda/lib64:/usr/local/nvidia/lib64

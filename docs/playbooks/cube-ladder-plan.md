@@ -1783,10 +1783,33 @@ the trainer's benchmark would replace the script; not built.
 | Control file, stop, start again | `lr=` and `mix=` applied at the next iteration (shares 50 / 10 / 40%), `stop=1` ended the run, the next start went on at iteration 18 with its training time and the control file's settings |
 | An epoch without games | snapshot, evaluation 116 s, benchmark 141 s (93 s of them the 4×4×4 at widths 8 and 16) |
 | Games and scrambles in one run (2×2×2) | both sources train: 121 steps for the games' positions and 100 on scrambles per iteration |
+| `docker/cube-scramble` end to end, from the run's network | an old `stop` taken out, the epoch's snapshot, evaluation (reach 11.66 ± 0.36) and benchmark, the wide-beam block for the snapshot in `<name>.bench.log`; a signal ends the trainer and the benchmark |
 
 On the Mac the feed changes no speed (54,000 positions a second either way): there the GPU is
 what takes the time. Whether it fills the L4 is measured on the L4, before the long run goes on
 there: 146,000 a second is the figure to beat.
+
+**The switch on Vertex** (image `a5a29d3`). Learning per position is the same, so the new
+trainer is better exactly if it trains more positions a second on the L4. The way that never
+pauses the run:
+
+1. A second job on the new image with a runner folder of its own
+   (`gs://rosi-487402-mcts/runner-cube234s`), while `scramble234` trains on. The old folder
+   holds the entry `scramble234: cube-scramble batch=2048`, which the new start script would
+   read as a new run from scratch, so the new image must never read it.
+2. There: the run in small, then 3-minute speed entries from the newest snapshot of
+   `scramble234`, at batch 2048 with 4 and with 7 threads.
+3. Clearly faster: `stop=1` for `scramble234`; when it has ended, read its training minutes T
+   and learning rate from its last record and add
+   `cube-scramble cube234s init=scramble234.safetensors lr=<that rate> minutes=<1440 − T>`,
+   which goes on along the same fall of the learning rate. Its epochs count from 1 again.
+4. Not faster: cancel the new job. The old run never paused.
+
+The thread count is free to choose, it changes no learning. A bigger batch is a second change
+(batch 8192 learned less per position in the speed test above) and three minutes from a
+trained network cannot judge it. An epoch's own evaluation and benchmark stop the training for
+about 4 minutes on the Mac, 93 seconds of them a 4×4×4 benchmark at widths 8 and 16 that
+solves nothing; on the L4 not measured yet.
 
 ### The comparison when the run is done
 
