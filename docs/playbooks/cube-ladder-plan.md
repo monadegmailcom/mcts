@@ -1640,7 +1640,7 @@ search; the benchmark does.
 | Value scale γ | 0.9 / 0.9 / 0.955 | as in sections 13 and 14 |
 | Turns | all 6·n of each size (6, 18, 24) | the rule of section 7; see the check below for the 4×4×4 |
 | Learning rate | 0.001 falling to 0.0001 over the 24 hours, 1000 steps of warm-up | the short runs used 0.001; EfficientCube and CayleyPy keep 0.001 with far larger batches |
-| Batch | 512 | the Mac's check below; decided anew by the speed test on the rented GPU |
+| Batch | 2048 | the speed test on the L4 below (512 on the Mac) |
 | Reports, snapshots | every 20,000 steps; every 60 minutes | a report is where the control file is read |
 
 ### Checks on the Mac before the run (Dec 27)
@@ -1684,18 +1684,34 @@ against its 37), the other one nearly everything (9 against 50). One seed, 100 c
 ±5 per figure. **The run scrambles with all 24 turns**, the rule of section 7. Which of the two
 solves more random cubes after long training is not measured.
 
-### Where it runs
+### Where it runs, and the speed test (Dec 27)
 
-On Vertex AI, on the L4 of section "The scramble run" in [vertex-ai.md](../vertex-ai.md): the
-job runner on a folder of its own, the run's files in the bucket, the control file as the only
-way in. The first entry is the whole run in small (3 minutes with its benchmark), then three
-3-minute speed tests at batch 512, 2048 and 8192, then the long run with the batch they favour.
-A RunPod pod works the same way with `cube-scramble` in tmux ([RUNPOD.md](../../RUNPOD.md)).
+On Vertex AI, on one L4 ([vertex-ai.md](../vertex-ai.md), "The scramble run"): the job runner
+on a folder of its own, the run's files in the bucket, the control file as the only way in.
+The machine came 13 minutes after the job was created (image `1a803c2`). Its first entries
+were the run in small (3 minutes with its benchmark, to see CUDA, the three sizes and the
+benchmark's log) and 3-minute speed tests, each from scratch with the run's settings:
 
-Not known before the speed test: how many positions a second the L4 trains. The Mac trains
-46,000; an L4 ran the sticker network's inference at about 2.5 times the Mac's rate
-(vertex-ai.md, "GPU"). At 100,000 a second, 24 hours are 8.6 billion positions, the amount
-CayleyPy trains its 4×4×4 network on.
+| Batch | Positions per second | 4×4×4 undoes the last turn at depth 4 / 8 / 12 / 16 | 3×3×3 at 4 / 8 / 12 |
+|---|---|---|---|
+| 512 | 44,000 (the Mac: 42,000) | 66 / 48 / 29 / 18% | 72 / 33 / 15% |
+| **2048** | **146,000** | **76 / 59 / 37 / 24%** | **76 / 43 / 26%** |
+| 8192 | 170,000 | 70 / 54 / 35 / 19% | 72 / 32 / 20% |
+
+- **The run uses batch 2048:** 3.3 times the positions of batch 512 and the best network after
+  the same 3 minutes. At 512 the L4 is no faster than the Mac, so there the GPU is not what
+  takes the time; 8192 adds little speed and learns less per position.
+- 146,000 a second are 12.6 billion positions in 24 hours, of which 8.2 billion for the
+  4×4×4. CayleyPy trains its 4×4×4 network on 8 billion.
+- The bigger network (6 blocks of 1024, 64 filters) trained 58,000 positions a second at batch
+  2048 and had learned nothing after 3 minutes (4% at every depth, the level of guessing; on
+  the Mac it learned the 4×4×4 alone at batch 512). Not followed up: it is not part of the run.
+- The benchmark of one snapshot takes about 2.5 minutes on the L4 (320,000 evaluations a
+  second), 4% of an hour.
+
+**The run `scramble234` started on Dec 27 at 13:09 CET** (12:09 UTC), from scratch, with the
+settings above and batch 2048. Its 24 training hours end on Dec 28 at about 13:30 CET; the
+job's own limit is Dec 28, 18:49 CET.
 
 ### The comparison when the run is done
 
