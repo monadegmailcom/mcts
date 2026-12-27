@@ -60,6 +60,21 @@
 //! to solved that tells such a cube from a dead end. A new network starts with every cube at
 //! the worth of a fully scrambled one, where most of its value targets lie.
 //!
+//! With `scramble=<steps>` the run also trains on scrambles alone, without any search
+//! ([`ScrambleWalks`]): cubes walk away from solved turn by turn, and each is a position whose
+//! policy target is the move that undoes its last turn and whose value target is that of its
+//! depth. Every iteration takes that many SGD steps on such batches, split among the run's sizes
+//! by their shares, in random order with the steps on the replay buffers. The positions cost a
+//! turn each and exist at every depth up to `scramble_depth` from the first step on, far beyond
+//! what the searches solve; a depth is an upper bound of the distance, so the values are too low
+//! where a walk took a detour. Three things differ from the rest of the run on purpose. The
+//! scramble batches do not go through the replay buffer: each position is new and trained on
+//! once. Threads of their own make them while the GPU trains on the ones before
+//! ([`BatchFeed`]), which is not the inference service, because no network call is needed to
+//! make them. And the weights' time on them counts as SGD time. `games=0 beam_ratio=0` leaves the
+//! scrambles as the only source: then set `eval_every=0` and an `epoch`, for an evaluation and a
+//! benchmark at fixed marks instead of after every iteration.
+//!
 //! Started again with the same `save`, a run continues where it stopped: its weights, iteration
 //! count, training time and replay buffers (`init` is then ignored). `minutes` is the run's total.
 //! What a stop does not keep: the games in play (each size starts its games anew), the optimizer's
@@ -94,7 +109,7 @@
 //!   scrambled without the turns of the layers that otherwise never turn, see `slices`)
 //! - tidy-up (command line only): `tidy=0` (`> 0`: this share of the games are tidy-up games and
 //!   values have two bands; not with `horizon`, nor on the 3x3x3 without `slices`)
-//! - self-play: `games=512` (`0`: no self-play, the beam search alone makes the training data),
+//! - self-play: `games=512` (`0`: no self-play, the beam search or the scrambles make the training data),
 //!   `sims=200`, `discount=0.9` (values `γ^(moves to solved)`; `discount=3:0.9,4:0.955`: per cube
 //!   size of the run, the sizes not named keep `0.9`; after a change a size's replay buffer holds
 //!   values on the old scale until it has turned over), `horizon=0` (`> 0`: values fall
@@ -107,10 +122,19 @@
 //!   round is solved in one search of `sims`, which plays nothing until its tree reaches the
 //!   solved cube, see [`RubiksSettings::solve`]; the evaluation then searches each cube with
 //!   `eval_sims`; lower `in_flight` for large `sims`, a game's tree holds `16 × sims` nodes)
+//! - scrambles: `scramble=0` (`> 0`: SGD steps per iteration on fresh scrambles, for all sizes
+//!   together; needs libtorch), `scramble_depth=2:14,3:30,4:50` (the deepest scramble by cube size,
+//!   these by default, or one number for every size); they take the batch size of `batch`, the
+//!   value scales of `discount` and the turns of `free_scrambles`; `scramble_threads=0` (command
+//!   line only; `0`: up to 4, a core left free)
 //! - training: `reuse=8` (an iteration takes as many SGD steps as train each new position of its
 //!   self-play this many times on average and each position of its beam search once per copy, so
 //!   runs and cube sizes that make data at different rates train on it alike), or `steps=` for a fixed number of steps per iteration (`reuse` is then `0`
-//!   unless given too); `batch=512`, `lr=0.001`, `wd=0.0001`, `buffer=500000`
+//!   unless given too); `batch=512`, `lr=0.001`, `wd=0.0001`, `buffer=500000`; `lr_end=0` (`> 0`:
+//!   the learning rate falls from `lr` to this by the end of `minutes`, by the same factor every
+//!   minute; an `lr=` in the control file then moves where it falls from), `warmup=0` (in a run
+//!   with `scramble` or `mix`: after every start the learning rate rises over this many SGD
+//!   steps, because the optimizer starts without its moment estimates)
 //! - evaluation: `eval_games=32` (cubes per depth), `eval_sims=400`, `eval_beam=0` (`> 0`: the
 //!   evaluation solves its cubes by beam search of this width and `beam_ranking`, not by MCTS; it
 //!   then also sets the depths of self-play and beam phase), `eval_seed=0` (`> 0`: every
@@ -155,13 +179,13 @@ use mcts::alphazero::{AlphaZeroGame, SelfPlayPool, SelfPlayResult, TrainingPosit
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many, solution_positions};
-use mcts::games::ncube::{Cube2, Cube4, Cube5, CubeTables, FreeCube4, SliceCube3, StickerCube};
+use mcts::games::ncube::{Cube2, Cube4, Cube5, CubeTables, FreeCube4, ScrambleWalks, SliceCube3, StickerCube};
 use mcts::games::rubiks_cube::{RoundGame, RoundStats, RubiksCube, RubiksSettings, TidyStats, forget_failed_values};
 use mcts::hyperparams::{AlphaZeroHyperparams, resolve_threads};
 use mcts::inference::{BatchEvaluator, InferenceService};
 use mcts::mcts::Distance;
 use mcts::nn::AlphaZeroNetConfig;
-use mcts::training::{AlphaZeroTrainer, ReplayBuffer, TrainMetrics};
+use mcts::training::{AlphaZeroTrainer, BatchFeed, BatchSource, ReplayBuffer, TrainMetrics};
 use mcts::tuning::{Param, Spsa};
 
 /// The inference service of a cube's network.
@@ -205,7 +229,7 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 16] = [
+const FIXED: [&str; 17] = [
     "cube",
     "slices",
     "net",
@@ -215,6 +239,7 @@ const FIXED: [&str; 16] = [
     "device",
     "infer_batch",
     "infer_workers",
+    "scramble_threads",
     "save",
     "init",
     "bench_widths",
@@ -254,7 +279,21 @@ struct Settings {
     discounts: [f32; LARGEST_CUBE + 1],
     /// Share of every size's games that are tidy-up games (`0`: none, and values in one band).
     tidy: f64,
+    /// SGD steps of an iteration on fresh scrambles, for all sizes of the run together (`0`: none,
+    /// see [`ScrambleRecord`]).
+    scramble: usize,
+    /// The deepest scramble of those steps, by cube size.
+    scramble_depths: [usize; LARGEST_CUBE + 1],
+    /// The learning rate at the end of `minutes` (`0`: `hp.learning_rate` throughout).
+    lr_end: f64,
+    /// SGD steps after a start over which the learning rate rises to its own (see [`WarmUp`]).
+    warmup: usize,
 }
+
+/// The deepest scramble of the scramble steps by cube size, unless `scramble_depth` says another:
+/// the 2x2x2's longest optimal solution, and beyond the 3x3x3's (26 quarter turns), because a
+/// random walk seldom takes the shortest way.
+const SCRAMBLE_DEPTHS: [usize; LARGEST_CUBE + 1] = [0, 0, 14, 30, 50, 50];
 
 /// What the new network of a tidy-up run values every cube at: a fully scrambled cube's worth, a
 /// tenth of its pairs fitting.
@@ -280,22 +319,26 @@ fn parse_mix(text: &str, own_size: usize) -> Result<[f64; LARGEST_CUBE + 1], Str
     Ok(mix)
 }
 
-/// The value scales of `discount=<γ>` (every size) or `discount=<size>:<γ>,…` (the sizes not named
-/// keep `default`), by cube size.
-fn parse_discounts(text: &str, default: f32) -> Result<[f32; LARGEST_CUBE + 1], String> {
-    if let Ok(discount) = text.parse::<f32>() {
-        return Ok([discount; LARGEST_CUBE + 1]);
+/// The values of `<key>=<value>` (every size) or `<key>=<size>:<value>,…` (the sizes not named keep
+/// their `defaults`), by cube size: the value scales of `discount`, the depths of `scramble_depth`.
+fn parse_by_size<T: std::str::FromStr + Copy>(
+    key: &str,
+    text: &str,
+    defaults: [T; LARGEST_CUBE + 1],
+) -> Result<[T; LARGEST_CUBE + 1], String> {
+    if let Ok(value) = text.parse::<T>() {
+        return Ok([value; LARGEST_CUBE + 1]);
     }
-    let mut discounts = [default; LARGEST_CUBE + 1];
+    let mut values = defaults;
     for part in text.split(',').filter(|p| !p.is_empty()) {
-        let (size, discount) = part
+        let (size, value) = part
             .split_once(':')
-            .and_then(|(size, discount)| Some((size.parse::<usize>().ok()?, discount.parse::<f32>().ok()?)))
+            .and_then(|(size, value)| Some((size.parse::<usize>().ok()?, value.parse::<T>().ok()?)))
             .filter(|&(size, _)| (2..=LARGEST_CUBE).contains(&size))
-            .ok_or_else(|| format!("discount: '{part}' is not <size from 2 to {LARGEST_CUBE}>:<discount>"))?;
-        discounts[size] = discount;
+            .ok_or_else(|| format!("{key}: '{part}' is not <size from 2 to {LARGEST_CUBE}>:<value>"))?;
+        values[size] = value;
     }
-    Ok(discounts)
+    Ok(values)
 }
 
 /// The beam search phase of an iteration (see the module docs).
@@ -1002,8 +1045,10 @@ impl Settings {
         hp.buffer_capacity = ((hp.buffer_capacity as f64 * own_share) as usize).max(1);
         let mut defaults = RubiksSettings::default();
         defaults.rounds.max_rounds = defaults.rounds.max_rounds.min(longest_round(size));
-        let discounts =
-            parse_discounts(&args.get("discount", String::new())?, defaults.discount)?.map(|d| d.clamp(0.5, 1.0));
+        let by_size = |key| args.get(key, String::new());
+        let discounts = parse_by_size("discount", &by_size("discount")?, [defaults.discount; LARGEST_CUBE + 1])?;
+        let discounts = discounts.map(|d| d.clamp(0.5, 1.0));
+        let scramble_depths = parse_by_size("scramble_depth", &by_size("scramble_depth")?, SCRAMBLE_DEPTHS)?;
         let tidy = args.get::<f64>("tidy", 0.0)?.clamp(0.0, 1.0);
         if tidy > 0.0 && args.get("horizon", defaults.horizon)? > 0.0 {
             return Err("tidy: two bands of values need a discount, not a horizon".into());
@@ -1044,6 +1089,43 @@ impl Settings {
             mix,
             discounts,
             tidy,
+            scramble: args.get("scramble", 0)?,
+            scramble_depths: scramble_depths.map(|depth| depth.max(1)),
+            lr_end: args.get::<f64>("lr_end", 0.0)?.max(0.0),
+            warmup: args.get("warmup", 0)?,
+        })
+    }
+
+    /// The learning rate after `train_secs` of training: `lr`, falling to `lr_end` by the end of
+    /// `minutes` if that is set, by the same factor every minute.
+    fn learning_rate(&self, train_secs: f64) -> f64 {
+        let lr = self.hp.learning_rate;
+        if self.lr_end <= 0.0 || lr <= 0.0 {
+            return lr;
+        }
+        lr * (self.lr_end / lr).powf((train_secs / (self.minutes * 60.0)).clamp(0.0, 1.0))
+    }
+
+    /// An iteration's steps on fresh scrambles of the `size`-cube, which has `share` of the run.
+    /// `self` are that size's settings.
+    fn scramble_steps(&self, size: usize, share: f64) -> Option<ScrambleRecord> {
+        let steps = (self.scramble as f64 * share).round() as usize;
+        (steps > 0).then(|| ScrambleRecord {
+            steps,
+            positions: steps * self.hp.batch_size,
+            depth: self.scramble_depths[size],
+            policy_loss: 0.0,
+            value_loss: 0.0,
+        })
+    }
+
+    /// What the walks of the scramble steps are made from, if the run has any.
+    fn walks(&self) -> Option<WalkSettings> {
+        (self.scramble > 0).then_some(WalkSettings {
+            batch: self.hp.batch_size,
+            free: self.game.rounds.free_scrambles,
+            depths: self.scramble_depths,
+            discounts: self.discounts,
         })
     }
 
@@ -1069,7 +1151,9 @@ impl Settings {
     fn practice(&self, size: usize) -> Self {
         let ratio = self.mix[size] / self.own_share();
         let mut hp = self.hp;
-        hp.games_per_iteration = ((hp.games_per_iteration as f64 * ratio).round() as usize).max(1);
+        // At least a game, unless the run plays none.
+        let games = (hp.games_per_iteration as f64 * ratio).round() as usize;
+        hp.games_per_iteration = games.max(hp.games_per_iteration.min(1));
         hp.buffer_capacity = ((hp.buffer_capacity as f64 * ratio) as usize).max(1);
         let mut game = RubiksSettings { discount: self.discounts[size], ..self.game.resolved(None) };
         game.rounds.max_rounds = game.rounds.max_rounds.min(longest_round(size));
@@ -1120,17 +1204,26 @@ impl Settings {
             format!("self-play {} games × {} sims from round {first}", hp.games_per_iteration, hp.simulations_per_move)
         } + &if hp.value_q_weight > 0.0 { format!(" (q weight {})", hp.value_q_weight) } else { String::new() };
         let steps = if self.reuse > 0.0 { format!("steps for {}× reuse", self.reuse) } else { format!("{} steps", hp.train_steps) };
+        let steps = match self.scramble {
+            0 => steps,
+            scramble => format!("{steps} + {scramble} on scrambles"),
+        };
+        let lr = match (self.lr_end, self.warmup) {
+            (0.0, 0) => hp.learning_rate.to_string(),
+            (0.0, warmup) => format!("{} after {warmup} steps", hp.learning_rate),
+            (end, 0) => format!("{} → {end}", hp.learning_rate),
+            (end, warmup) => format!("{} → {end} after {warmup} steps", hp.learning_rate),
+        };
         let search = if self.eval_beam > 0 {
             format!("beam width {} by {}", self.eval_beam, self.beam.ranking)
         } else {
             format!("{} sims", hp.eval_simulations())
         };
         format!(
-            "{self_play} ({}{}) · {steps} × {} (lr {}) · eval every {} on {} cubes per depth × {search} · {} min",
+            "{self_play} ({}{}) · {steps} × {} (lr {lr}) · eval every {} on {} cubes per depth × {search} · {} min",
             self.game.distance(),
             if self.game.min_max { ", min-max Q" } else { "" },
             hp.batch_size,
-            hp.learning_rate,
             self.eval_every,
             hp.eval_games,
             self.minutes
@@ -1166,6 +1259,9 @@ struct PracticeRecord {
     /// This size's beam search phase, if it had one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     beam: Option<BeamRecord>,
+    /// This size's steps on fresh scrambles, if it had any (`sgd_steps` leaves them out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scramble: Option<ScrambleRecord>,
     /// This size's benchmark after the iteration, if there was one: what the network keeps of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bench: Option<BenchRecord>,
@@ -1208,6 +1304,12 @@ trait Practice<const I: usize, const P: usize> {
 
     /// One SGD step on a batch of its positions.
     fn train_step(&mut self, trainer: &mut AlphaZeroTrainer<I, P, 1>, batch: usize, rng: &mut SmallRng) -> Result<TrainMetrics, String>;
+
+    /// Whether its replay buffer holds nothing to train on.
+    fn buffer_is_empty(&self) -> bool;
+
+    /// Scramble walks of this size, for the run's settings `s` (see [`scramble_walks`]).
+    fn scramble_walks(&self, s: &Settings, rng: &mut SmallRng) -> Box<dyn BatchSource>;
 
     /// Has its self-play use the trainer's current weights.
     fn publish(&self) -> Result<(), String>;
@@ -1262,7 +1364,10 @@ where
         let own = s.practice(C::SIZE);
         let (game, [rounds, tidy]) = (own.game, own.games());
         self.buffer.set_capacity(own.hp.buffer_capacity);
-        let mut sp = game.self_play::<C, _, S, I, P>(&self.service, &rounds, seed, &mut self.pool);
+        let mut sp = match rounds.games_per_iteration {
+            0 => SelfPlayResult::empty(),
+            _ => game.self_play::<C, _, S, I, P>(&self.service, &rounds, seed, &mut self.pool),
+        };
         if !s.round_fail_values() {
             forget_failed_values(&mut sp);
         }
@@ -1292,6 +1397,7 @@ where
             value_loss: 0.0,
             tidy,
             beam,
+            scramble: None,
             bench: None,
         }
     }
@@ -1300,6 +1406,14 @@ where
         let [states, policies, values] = &mut self.batch;
         self.buffer.sample_flat_batch(batch, states, policies, values, rng);
         trainer.train_step_flat(states, policies, values, batch).map_err(|e| e.to_string())
+    }
+
+    fn buffer_is_empty(&self) -> bool {
+        self.buffer.is_empty()
+    }
+
+    fn scramble_walks(&self, s: &Settings, rng: &mut SmallRng) -> Box<dyn BatchSource> {
+        scramble_walks::<C, S, I, P>(&s.practice(C::SIZE), rng)
     }
 
     fn publish(&self) -> Result<(), String> {
@@ -1320,9 +1434,104 @@ where
     }
 }
 
-/// SGD steps on batches of one size each, in random order: `own_steps` of the run's own size
-/// (`buffer`) and of each of `practice` the steps in its record, where its losses go too. Then
-/// every size's self-play gets the new weights. Returns the mean losses of the run's own steps.
+/// An iteration's SGD steps on fresh scrambles of one cube size, which need no search: cubes that
+/// walk away from solved turn by turn, each labelled with the move that undoes its last turn and
+/// the value of its depth ([`ScrambleWalks`]). Every position is trained on once, straight from
+/// the threads that make them ([`BatchFeed`]), not from the replay buffer: there are as many new
+/// ones as the steps can take, at every depth up to `depth`, far beyond what a search solves.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct ScrambleRecord {
+    steps: usize,
+    positions: usize,
+    /// The deepest scramble.
+    depth: usize,
+    /// The mean cross-entropy of the policy with the move that undoes the last turn.
+    policy_loss: f32,
+    value_loss: f32,
+}
+
+impl ScrambleRecord {
+    fn line(&self, cube: usize) -> String {
+        format!(
+            "{cube}×{cube}×{cube} scrambles to depth {}: {} steps, policy loss {:.3} · value loss {:.4}",
+            self.depth, self.steps, self.policy_loss, self.value_loss
+        )
+    }
+}
+
+/// What the walks of the scramble steps are made from; other settings make other walks.
+#[derive(Clone, Copy, PartialEq)]
+struct WalkSettings {
+    batch: usize,
+    free: bool,
+    depths: [usize; LARGEST_CUBE + 1],
+    discounts: [f32; LARGEST_CUBE + 1],
+}
+
+/// Scramble walks of cube `C` for a batch each, with `s` the settings of its size.
+fn scramble_walks<C, const S: usize, const I: usize, const P: usize>(
+    s: &Settings,
+    rng: &mut SmallRng,
+) -> Box<dyn BatchSource>
+where
+    C: StickerCube<S, I, P>,
+{
+    let moves = if s.game.rounds.free_scrambles { C::free_moves() } else { (0..P as u8).collect() };
+    let (batch, depth) = (s.hp.batch_size, s.scramble_depths[C::SIZE]);
+    Box::new(ScrambleWalks::<C, S, I, P>::new(batch, moves, depth, s.game.distance(), rng))
+}
+
+/// The feed of the scramble steps: on each of `threads` threads walks of the run's own cube `C`
+/// and of every size in `practice`, in this order.
+fn scramble_feed<C, const S: usize, const I: usize, const P: usize>(
+    s: &Settings,
+    practice: &[Box<dyn Practice<I, P>>],
+    threads: usize,
+    seed: u64,
+) -> BatchFeed
+where
+    C: StickerCube<S, I, P>,
+{
+    let mut rng = SmallRng::seed_from_u64(seed);
+    let mut walks = || {
+        let own = scramble_walks::<C, S, I, P>(s, &mut rng);
+        std::iter::once(own).chain(practice.iter().map(|p| p.scramble_walks(s, &mut rng))).collect()
+    };
+    // A few batches of every size ahead: the sizes take turns at random.
+    BatchFeed::new((0..threads).map(|_| walks()).collect(), 4, seed)
+}
+
+/// The learning rate of an iteration's SGD steps, and its rise over the first steps after a
+/// start: the optimizer has no moment estimates yet and would take its first steps too far (a
+/// run of scramble steps at `lr=0.001` without the rise fell back to guessing).
+struct LearningRate {
+    /// The iteration's rate ([`Settings::learning_rate`]).
+    rate: f64,
+    /// Steps since the start, as far as they count for the rise.
+    warmed: usize,
+}
+
+impl LearningRate {
+    /// Sets the learning rate of the next step while it rises: `rate` after `warmup` steps.
+    fn step<const I: usize, const P: usize>(&mut self, trainer: &mut AlphaZeroTrainer<I, P, 1>, warmup: usize) {
+        if self.warmed < warmup {
+            self.warmed += 1;
+            trainer.set_learning_rate(self.rate * self.warmed as f64 / warmup as f64);
+        }
+    }
+}
+
+/// The run's own SGD steps of an iteration: on its replay buffer and on fresh scrambles.
+struct OwnSteps<'a> {
+    buffer: usize,
+    scramble: &'a mut Option<ScrambleRecord>,
+}
+
+/// SGD steps on batches of one size and one source each, in random order: of the run's own size
+/// `own` and of each of `practice` the steps in its record, where its losses go too. A step's
+/// batch comes from the size's replay buffer (`buffer` for the run's own) or, a scramble step's,
+/// from `feed`. Then every size's self-play gets the new weights. Returns the mean losses of the
+/// run's own steps on its buffer.
 #[allow(clippy::too_many_arguments)]
 fn train_mixed<const I: usize, const P: usize>(
     trainer: &mut AlphaZeroTrainer<I, P, 1>,
@@ -1330,35 +1539,60 @@ fn train_mixed<const I: usize, const P: usize>(
     service: &Service<I, P>,
     practice: &mut [Box<dyn Practice<I, P>>],
     records: &mut [PracticeRecord],
-    own_steps: usize,
-    batch: usize,
+    own: OwnSteps,
+    feed: Option<&BatchFeed>,
+    s: &Settings,
+    lr: &mut LearningRate,
     rng: &mut SmallRng,
 ) -> Result<TrainMetrics, String> {
     let err = |e: candle_core::Error| e.to_string();
-    let mut order: Vec<Option<usize>> = vec![None; own_steps];
+    let batch = s.hp.batch_size;
+    // A step's size (`0`: the run's own, then those of `practice`) and whether it is a scramble step.
+    let mut order: Vec<(usize, bool)> = Vec::new();
+    let mut add = |size: usize, steps: usize, scramble: &Option<ScrambleRecord>| {
+        order.extend(std::iter::repeat_n((size, false), steps));
+        order.extend(std::iter::repeat_n((size, true), scramble.map_or(0, |scramble| scramble.steps)));
+    };
+    add(0, own.buffer, own.scramble);
     for (i, record) in records.iter().enumerate() {
-        order.extend(std::iter::repeat_n(Some(i), record.sgd_steps));
+        add(i + 1, record.sgd_steps, &record.scramble);
     }
     order.shuffle(rng);
-    let mut own = Vec::with_capacity(own_steps);
-    let mut others = vec![Vec::new(); practice.len()];
+    let mut losses = vec![[const { Vec::new() }; 2]; practice.len() + 1];
     let [mut states, mut policies, mut values] = [const { Vec::new() }; 3];
-    for size in order {
-        match size {
-            Some(i) => others[i].push(practice[i].train_step(trainer, batch, rng)?),
-            None => {
-                buffer.sample_flat_batch(batch, &mut states, &mut policies, &mut values, rng);
-                own.push(trainer.train_step_flat(&states, &policies, &values, batch).map_err(err)?);
+    for (size, scramble) in order {
+        lr.step(trainer, s.warmup);
+        let metrics = match (scramble, size) {
+            (true, _) => {
+                let feed = feed.expect("scramble steps have a feed");
+                let made = feed.take(size);
+                let metrics = trainer.train_step_flat(&made.states, &made.policies, &made.values, made.values.len());
+                feed.give_back(made);
+                metrics.map_err(err)?
             }
-        }
+            (false, 0) => {
+                buffer.sample_flat_batch(batch, &mut states, &mut policies, &mut values, rng);
+                trainer.train_step_flat(&states, &policies, &values, batch).map_err(err)?
+            }
+            (false, _) => practice[size - 1].train_step(trainer, batch, rng)?,
+        };
+        losses[size][usize::from(scramble)].push(metrics);
     }
     AlphaZeroTrainer::publish(service).map_err(err)?;
-    for ((p, record), losses) in practice.iter().zip(records).zip(&others) {
+    let mean = |size: usize, scramble: bool| TrainMetrics::mean(&losses[size][usize::from(scramble)]);
+    let scrambles = std::iter::once(own.scramble).chain(records.iter_mut().map(|record| &mut record.scramble));
+    for (size, scramble) in scrambles.enumerate() {
+        if let Some(scramble) = scramble {
+            let m = mean(size, true);
+            (scramble.policy_loss, scramble.value_loss) = (m.policy_loss, m.value_loss);
+        }
+    }
+    for (i, (p, record)) in practice.iter().zip(records).enumerate() {
         p.publish()?;
-        let m = TrainMetrics::mean(losses);
+        let m = mean(i + 1, false);
         (record.policy_kl, record.value_loss) = (m.policy_kl, m.value_loss);
     }
-    Ok(TrainMetrics::mean(&own))
+    Ok(mean(0, false))
 }
 
 /// Losses on held-out positions: of the weights, and of their average over the last steps
@@ -1430,12 +1664,23 @@ struct IterationRecord {
     /// The benchmark after this iteration, if there was one.
     #[serde(default)]
     bench: Option<BenchRecord>,
+    /// The steps on fresh scrambles of the run's own size, if it had any (they count in
+    /// `sgd_steps` and `sgd_secs`, not in `positions`, `reuse` and the losses beside them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scramble: Option<ScrambleRecord>,
     /// The other cube sizes of the mix (their time counts in `train_secs`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     practice: Vec<PracticeRecord>,
     /// The self-play tuning of this iteration, if the run tunes (see [`TuningRecord`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tuning: Option<TuningRecord>,
+}
+
+impl IterationRecord {
+    /// The steps on fresh scrambles of every size of the run.
+    fn scrambles(&self) -> impl Iterator<Item = &ScrambleRecord> {
+        self.scramble.iter().chain(self.practice.iter().filter_map(|p| p.scramble.as_ref()))
+    }
 }
 
 /// The files of run `save` in the checkpoint folder.
@@ -1580,6 +1825,14 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         println!("📦 New run {} from {}", files.save, start_from.display());
     }
     let mut rng = SmallRng::seed_from_u64(7 + records.len() as u64);
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let scramble_threads = match cli.get("scramble_threads", 0)? {
+        0 => cores.saturating_sub(1).clamp(1, 4),
+        threads => threads,
+    };
+    if s.scramble > 0 && !trainer.trains_beside_inference() {
+        return Err("scramble: needs libtorch (backend=tch)".into());
+    }
 
     println!("{device} × {} inference worker(s) · batch {infer_batch} · {net:?}", device.replicas(infer_workers).len());
     let mut tune = TuneSettings::parse(&cli)?;
@@ -1669,6 +1922,9 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let mut unsaved = false;
     // The frontier of the run's own self-play, as last seen (see `frontier_from`).
     let mut frontier = None;
+    // The feed of the scramble steps and what its walks were made from.
+    let mut feed: Option<(WalkSettings, BatchFeed)> = None;
+    let mut lr = LearningRate { rate: s.hp.learning_rate, warmed: 0 };
     loop {
         // The control file, re-read before every iteration; a broken one changes nothing.
         let before = s;
@@ -1681,6 +1937,17 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             break;
         }
         let iter = iter + 1;
+        lr.rate = s.learning_rate(train_secs);
+        trainer.set_learning_rate(lr.rate);
+        if feed.as_ref().map(|(walks, _)| *walks) != s.walks() {
+            // The old threads end before the new ones start.
+            drop(feed.take());
+            let seed = 2000 + iter as u64;
+            feed = s.walks().map(|walks| (walks, scramble_feed::<C, S, I, P>(&s, &practice, scramble_threads, seed)));
+            if let Some((_, feed)) = &feed {
+                println!("   scramble batches of {} from {} threads", s.hp.batch_size, feed.threads());
+            }
+        }
 
         let t = Instant::now();
         service.reset_stats();
@@ -1724,15 +1991,24 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         let t_sgd = Instant::now();
         let game_positions = sp.positions.len() + tidy_positions;
         let new_positions = game_positions + beam.as_ref().map_or(0, |b| b.positions * s.beam.copies);
-        let own_steps = s.steps(game_positions, beam.as_ref(), s.own_share());
-        for p in &mut practised {
-            p.sgd_steps = s.steps(p.game_positions(), p.beam.as_ref(), s.mix[p.cube]);
+        // An empty buffer has no steps, whatever `steps` says: of a run without games, say.
+        let own_steps = if buffer.is_empty() { 0 } else { s.steps(game_positions, beam.as_ref(), s.own_share()) };
+        let mut scramble = s.scramble_steps(size, s.own_share());
+        for (p, practice) in practised.iter_mut().zip(&practice) {
+            let buffer_steps = s.steps(p.game_positions(), p.beam.as_ref(), s.mix[p.cube]);
+            p.sgd_steps = if practice.buffer_is_empty() { 0 } else { buffer_steps };
+            p.scramble = s.practice(p.cube).scramble_steps(p.cube, s.mix[p.cube]);
         }
-        let sgd_steps = own_steps + practised.iter().map(|p| p.sgd_steps).sum::<usize>();
-        let m = if sgd_steps == 0 || buffer.is_empty() {
+        let scrambles = || scramble.iter().chain(practised.iter().filter_map(|p| p.scramble.as_ref()));
+        let scramble_steps: usize = scrambles().map(|scramble| scramble.steps).sum();
+        let scramble_positions: usize = scrambles().map(|scramble| scramble.positions).sum();
+        let sgd_steps = own_steps + practised.iter().map(|p| p.sgd_steps).sum::<usize>() + scramble_steps;
+        let m = if sgd_steps == 0 {
             TrainMetrics::default()
-        } else if !practice.is_empty() {
-            train_mixed(&mut trainer, &buffer, &service, &mut practice, &mut practised, own_steps, s.hp.batch_size, &mut rng)?
+        } else if !practice.is_empty() || scramble_steps > 0 {
+            let own = OwnSteps { buffer: own_steps, scramble: &mut scramble };
+            let (feed, records) = (feed.as_ref().map(|(_, feed)| feed), &mut practised);
+            train_mixed(&mut trainer, &buffer, &service, &mut practice, records, own, feed, &s, &mut lr, &mut rng)?
         } else {
             trainer.train_epoch(&buffer, &service, s.hp.batch_size, sgd_steps, &mut rng).map_err(err)?
         };
@@ -1762,7 +2038,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             sgd_steps,
             sims_per_sec: simulations as f64 / self_play_secs.max(1e-6),
             batch_mean,
-            learning_rate: s.hp.learning_rate,
+            learning_rate: lr.rate,
             discount: s.game.discount,
             reuse: (own_steps * s.hp.batch_size) as f64 / new_positions.max(1) as f64,
             policy_kl: m.policy_kl,
@@ -1772,6 +2048,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             epoch: s.epoch_ended(train_secs, trained),
             eval: None,
             bench: None,
+            scramble,
             practice: practised,
             tuning,
             beam,
@@ -1793,18 +2070,34 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                 self_play_secs
             )
         };
+        // The losses of the run's own steps on its buffer, if it had any.
+        let losses = match own_steps {
+            0 => String::new(),
+            _ => format!(" | KL {:.3} · value loss {:.4}", m.policy_kl, m.value_loss),
+        };
         println!(
-            "iter {iter:>4} | {:>6.1} min | {self_play_line} + SGD {sgd_steps} steps {:.0} s | KL {:.3} · value loss {:.4} | buffer {}",
+            "iter {iter:>4} | {:>6.1} min | {self_play_line} + SGD {sgd_steps} steps {sgd_secs:.0} s{losses} | buffer {}",
             record.train_secs / 60.0,
-            sgd_secs,
-            m.policy_kl,
-            m.value_loss,
             record.buffer
         );
         if let Some(t) = &record.tidy {
             println!("          {}", t.line(size));
         }
+        if scramble_steps > 0 {
+            let rate = scramble_positions as f64 / sgd_secs.max(1e-6) / 1000.0;
+            let lr = record.learning_rate;
+            println!("          scrambles: {scramble_positions} positions, {rate:.0}k per second of SGD · lr {lr:.2e}");
+        }
+        if let Some(scramble) = &record.scramble {
+            println!("          {}", scramble.line(size));
+        }
         for p in &record.practice {
+            if let Some(scramble) = &p.scramble {
+                println!("          {}", scramble.line(p.cube));
+            }
+            if p.self_play.games == 0 && p.sgd_steps == 0 {
+                continue;
+            }
             println!("          {}", p.line());
             if let Some(t) = &p.tidy {
                 println!("          {0}×{0}×{0} {1}", p.cube, t.line(p.cube));
@@ -1900,8 +2193,13 @@ fn print_summary(records: &[IterationRecord]) {
     let mean = |f: fn(&IterationRecord) -> f64| measured.iter().map(f).sum::<f64>() / n;
     let (self_play, sgd) = (mean(|r| r.self_play_secs), mean(|r| r.sgd_secs));
     let games = measured.iter().map(|r| r.self_play.games as f64).sum::<f64>() / n;
+    let positions: usize = measured.iter().flat_map(IterationRecord::scrambles).map(|scramble| scramble.positions).sum();
+    let scrambles = match positions as f64 / (sgd * n).max(1e-6) / 1000.0 {
+        0.0 => String::new(),
+        rate => format!(" · {rate:.0}k scramble positions per second of SGD"),
+    };
     println!(
-        "summary: {} iterations · self-play {self_play:.1} s + SGD {sgd:.1} s per iteration · {:.0} games per train-minute · {:.0}k sims/s · batch {:.0}",
+        "summary: {} iterations · self-play {self_play:.1} s + SGD {sgd:.1} s per iteration · {:.0} games per train-minute · {:.0}k sims/s · batch {:.0}{scrambles}",
         measured.len(),
         games * 60.0 / (self_play + sgd).max(1e-6),
         mean(|r| r.sims_per_sec) / 1000.0,

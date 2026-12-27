@@ -1605,8 +1605,9 @@ with what others publish.
 
 ### What the trainer does now
 
-`fit_scrambles` ([examples/fit_scrambles.rs](../../examples/fit_scrambles.rs)) was a tool for
-short experiments. For a long run it got:
+`fit_scrambles` (`examples/fit_scrambles.rs`, removed on Dec 27 when its training moved into
+`train_rubiks`, see "Into the main trainer" below) was a tool for short experiments. For a long
+run it got:
 
 - **Several sizes in one run.** `mix=2:0.05,3:0.3` gives the 2×2×2 and the 3×3×3 their shares of
   the training steps; the size named by `cube=` has the rest. Every size has its own scramble
@@ -1719,6 +1720,73 @@ benchmark's log) and 3-minute speed tests, each from scratch with the run's sett
 **The run `scramble234` started on Dec 27 at 13:09 CET** (12:09 UTC), from scratch, with the
 settings above and batch 2048. Its 24 training hours end on Dec 28 at about 13:30 CET; the
 job's own limit is Dec 28, 18:49 CET.
+
+**After its first hour** (492 million positions; snapshot `scramble234_m0060`, cubes solved by
+beam search on the L4):
+
+| Size | Cubes | Search | Solved |
+|---|---|---|---|
+| 2×2×2 | 100 full scrambles | width 1 · width 16 | 97 · 100 |
+| 3×3×3 | 100 full scrambles, at most 40 moves | width 117 by mix 0.4 · width 117 by policy · width 1024 by policy | 30 · 65 · 100 |
+| 4×4×4 | 100 cubes of 20 turns | width 2048 by policy | 41 |
+| 4×4×4 | 40 full scrambles, at most 200 moves | width 4096 by policy | 4 |
+
+The same network in `train_rubiks`' own measures (on the Mac): the MCTS evaluation of the
+4×4×4 reaches 11.38 ± 0.40 (the 24-hour MCTS run `cube234` ended at 11.3), and the benchmark at
+widths 8 and 16 solves 143 of 600 3×3×3 cubes (the sticker network: 296), all 600 2×2×2 cubes
+and no 4×4×4 cube.
+
+### Into the main trainer (Dec 27)
+
+The run above showed 63% GPU and 20% CPU use on its machine: `fit_scrambles` made a batch of
+positions on one thread and then trained on it, so each side waited for the other. That was
+never decided, it was a short experiment's loop grown into a trainer, measured for speed on the
+Mac only, where the GPU is what takes the time. It also stood beside the framework: its own
+records, control file, snapshots and benchmark script. **Scramble training is now a data
+source of `train_rubiks`**, and `fit_scrambles` is gone.
+
+| Part | Where | What it is |
+|---|---|---|
+| Scramble walks | `ScrambleWalks` in [src/games/ncube.rs](../../src/games/ncube.rs) | the walks of the long run: a batch of cubes, one turn per batch, labelled with the move that undoes the last turn and the value of the depth; tested against the cube's turns |
+| Batch feed | `BatchFeed` in [src/training.rs](../../src/training.rs) | threads that make batches into a lock-free queue per cube size while the trainer trains on the ones before; a batch trained on goes back to be filled again |
+| The steps | `scramble=<steps>` in [examples/train_rubiks.rs](../../examples/train_rubiks.rs) | that many SGD steps per iteration on fresh scrambles, split among the run's sizes by `mix`, in random order with the steps on the replay buffers; `scramble_depth` per size |
+| Learning rate | `lr_end`, `warmup` | the fall over the run's minutes and the rise after every start, which the trial trainer had and `train_rubiks` did not |
+
+Everything else is `train_rubiks`' own: the control file, the records
+(`<save>.iterations.jsonl`, with a `scramble` entry per size), stop and resume, `init=`, the
+value scale per size, epochs with a snapshot, the MCTS evaluation and the benchmark of every
+size. `games=0 beam_ratio=0` leaves the scrambles as the only source; with games a run has
+both.
+
+**What goes around a proven part, on purpose:**
+
+- **The replay buffer.** A scramble position is new, costs one turn and is trained on once. A
+  buffer would only copy it.
+- **The inference queue.** The batch feed is a second queue beside it, not a use of it: the
+  inference service answers network calls of searches, and making a scramble position needs
+  none. Same construction: a lock-free queue, threads that keep it full, a sleeping thread
+  woken by the other side.
+- **One GPU trains.** As everywhere in the framework so far; more GPUs serve the searches only.
+
+**What stays outside:** [docker/cube-scramble-bench](../../docker/cube-scramble-bench), the
+wide beams per epoch snapshot. It is `bench_rubiks` in a loop, and its rows continue the table
+above. The trainer's own benchmark uses widths 8 and 16 for every size, which says something
+about the 3×3×3 (the 296 of the sticker network) and nothing about the 4×4×4. Widths per size in
+the trainer's benchmark would replace the script; not built.
+
+**Checks on the Mac** (the run's settings, batch 2048):
+
+| Check | Result |
+|---|---|
+| Equal time, 5 minutes from scratch, trial trainer against `train_rubiks` | 16.4M positions each; policy loss 4×4×4 2.629 · 2.629, 3×3×3 2.358 · 2.348; solved of 100: 2×2×2 width 1: 43 · 46, 3×3×3 at 8 and 12 turns (width 64 by policy): 94, 36 · 95, 35, 4×4×4: 87, 32 · 87, 34 |
+| Start from the run's network (`init=scramble234_m0060.safetensors`) | first iteration's policy losses 2.374 / 2.096 / 0.996 for the 4×4×4 / 3×3×3 / 2×2×2; the run's own record says 2.384 / 2.100 / 0.996 |
+| Control file, stop, start again | `lr=` and `mix=` applied at the next iteration (shares 50 / 10 / 40%), `stop=1` ended the run, the next start went on at iteration 18 with its training time and the control file's settings |
+| An epoch without games | snapshot, evaluation 116 s, benchmark 141 s (93 s of them the 4×4×4 at widths 8 and 16) |
+| Games and scrambles in one run (2×2×2) | both sources train: 121 steps for the games' positions and 100 on scrambles per iteration |
+
+On the Mac the feed changes no speed (54,000 positions a second either way): there the GPU is
+what takes the time. Whether it fills the L4 is measured on the L4, before the long run goes on
+there: 146,000 a second is the figure to beat.
 
 ### The comparison when the run is done
 

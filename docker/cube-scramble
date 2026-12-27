@@ -1,23 +1,28 @@
 #!/usr/bin/env bash
 # One brick network for the 2x2x2, the 3x3x3 and the 4x4x4, trained on scrambles alone, without
-# any search (fit_scrambles; docs/playbooks/cube-ladder-plan.md, "The scramble run"). Starts the
-# run, or continues it where it stopped: weights, steps and training time.
+# any search: train_rubiks with scramble steps and no games (see its `scramble` option, and
+# docs/playbooks/cube-ladder-plan.md, "The scramble run"). Starts the run, or continues it where
+# it stopped: weights, iterations and training time.
 #
-# Usage: cube-scramble [<name>] [key=value ...]     (default name: scramble234)
+# Usage: cube-scramble [<name>] [key=value ...]     (default name: cube234s)
 #   Run it where the checkpoints are (on a pod: /workspace/mcts), in tmux. Options go to
-#   fit_scrambles before the ones below and override them, e.g. `batch=512 minutes=2880`.
+#   train_rubiks before the ones below and override them, e.g. `batch=512 minutes=2880`, or
+#   `init=scramble234.safetensors lr=0.0006 minutes=1100` for a new run from another's network.
 #
-# While it runs, <checkpoints>/<name>.control is read at every report:
-#   mix=2:0.05,3:0.3     the shares of the 2x2x2 and the 3x3x3; the 4x4x4 has the rest
-#   lr=0.0003            holds the learning rate there, in place of its fall from lr to lr_end
-#   stop=1               stops after that report, the weights saved
+# An iteration is 20000 steps, a few minutes; every 60 minutes of training an epoch ends with a
+# snapshot, the evaluation by MCTS and the benchmark of every size at widths 8 and 16.
+# While it runs, <checkpoints>/<name>.control is read before every iteration:
+#   mix=2:0.05,3:0.3      the shares of the 2x2x2 and the 3x3x3; the 4x4x4 has the rest
+#   lr=0.0003 lr_end=0    holds the learning rate there, in place of its fall from lr to lr_end
+#   stop=1                stops after the iteration, the weights saved
 # The file holds all overrides at once: an option taken out of it is back at its value below.
 # A stop that ended the last start is taken out here, so that this start runs.
 #
-# Beside the training, cube-scramble-bench solves fixed cubes with every snapshot (BENCH=0: not).
+# Beside the training, cube-scramble-bench solves fixed cubes with wide beams for every epoch's
+# snapshot (BENCH=0: not).
 set -euo pipefail
 
-name="scramble234"
+name="cube234s"
 if [[ $# -gt 0 && $1 != *=* ]]; then
     name="$1"
     shift
@@ -35,9 +40,9 @@ if [[ ${BENCH:-1} != 0 ]]; then
     cube-scramble-bench "$name" &
     bench=$!
 fi
-"${FIT_SCRAMBLES:-fit_scrambles}" "$@" cube=4 slices=1 net=bricks free_scrambles=0 mix=2:0.05,3:0.3 \
-    depth=50 discount=0.955 batch=2048 lr=0.001 lr_end=0.0001 warmup=1000 minutes=1440 snapshot=60 report=20000 \
-    save="$name" &
+"${TRAIN_RUBIKS:-train_rubiks}" "$@" cube=4 slices=1 net=bricks free_scrambles=0 mix=2:0.05,3:0.3 \
+    games=0 beam_ratio=0 eval_every=0 scramble=20000 scramble_depth=2:14,3:30,4:50 discount=4:0.955 \
+    batch=2048 lr=0.001 lr_end=0.0001 warmup=1000 minutes=1440 epoch=60 save="$name" &
 fit=$!
 end() { kill -TERM -- "-$1" 2> /dev/null || true; }
 trap 'end "$fit"; [[ -n $bench ]] && end "$bench"; exit 143' TERM INT

@@ -3,10 +3,15 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle, Thread};
+use std::time::Duration;
 
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap, ops::log_softmax};
-use rand::prelude::RngExt;
+use crossbeam_queue::ArrayQueue;
+use rand::prelude::{RngExt, SeedableRng, SmallRng};
 
 use crate::alphazero::{SelfPlayResult, TrainingPosition};
 use crate::inference::InferenceService;
@@ -806,10 +811,133 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
     }
 }
 
+/// A batch of training positions as [`AlphaZeroTrainer::train_step_flat`] takes it: the states,
+/// policies and values of its positions, one position after the other.
+#[derive(Default)]
+pub struct FlatBatch {
+    /// Which of a [`BatchFeed`]'s kinds of batches this is.
+    pub source: usize,
+    pub states: Vec<f32>,
+    pub policies: Vec<f32>,
+    pub values: Vec<f32>,
+}
+
+/// Makes training batches whose labels need no search (e.g. cubes scrambled from solved, see
+/// [`crate::games::ncube::ScrambleWalks`]).
+pub trait BatchSource: Send {
+    /// The next batch, into `batch`'s states, policies and values (resized as needed).
+    fn fill(&mut self, batch: &mut FlatBatch, rng: &mut SmallRng);
+}
+
+/// Batches of several kinds, made on threads of their own while the trainer's thread trains on
+/// the ones before, so that the GPU does not wait for the positions of its next step: the
+/// counterpart for search-free data of what the [`InferenceService`] is for self-play. Each kind
+/// has a lock-free queue of a few batches that the makers keep full; a batch trained on goes
+/// back to be filled again. A thread with nothing to do sleeps until the other side wakes it
+/// (`park` keeps a wake-up that came first, so none is lost).
+pub struct BatchFeed {
+    shared: Arc<FeedShared>,
+    makers: Vec<JoinHandle<()>>,
+}
+
+struct FeedShared {
+    /// Per kind, the batches made and not yet taken.
+    made: Box<[ArrayQueue<FlatBatch>]>,
+    /// Batches to fill again.
+    spare: ArrayQueue<FlatBatch>,
+    ended: AtomicBool,
+    /// The thread that takes the batches.
+    taker: Thread,
+}
+
+impl BatchFeed {
+    /// A feed for the calling thread, of as many kinds of batches as each maker has sources (a
+    /// thread per element of `makers`, each with its own source of every kind, in the same
+    /// order), with `queued` batches of every kind made ahead.
+    pub fn new(makers: Vec<Vec<Box<dyn BatchSource>>>, queued: usize, seed: u64) -> Self {
+        let kinds = makers.first().map_or(0, Vec::len);
+        assert!(makers.iter().all(|sources| sources.len() == kinds), "every maker has a source of every kind");
+        let shared = Arc::new(FeedShared {
+            made: (0..kinds).map(|_| ArrayQueue::new(queued.max(1))).collect(),
+            spare: ArrayQueue::new(kinds * queued.max(1) + makers.len() + 1),
+            ended: AtomicBool::new(false),
+            taker: thread::current(),
+        });
+        let spawn = |(i, sources): (usize, Vec<Box<dyn BatchSource>>)| {
+            let (shared, rng) = (Arc::clone(&shared), SmallRng::seed_from_u64(seed.wrapping_add(i as u64)));
+            thread::spawn(move || shared.make(sources, rng))
+        };
+        let makers = makers.into_iter().enumerate().map(spawn).collect();
+        Self { shared, makers }
+    }
+
+    /// The threads that make the batches.
+    pub const fn threads(&self) -> usize {
+        self.makers.len()
+    }
+
+    /// The next batch of kind `source`; waits for it. For the thread the feed was made on.
+    pub fn take(&self, source: usize) -> FlatBatch {
+        debug_assert_eq!(thread::current().id(), self.shared.taker.id(), "the feed's own thread takes its batches");
+        loop {
+            if let Some(batch) = self.shared.made[source].pop() {
+                self.makers.iter().for_each(|maker| maker.thread().unpark());
+                return batch;
+            }
+            // A maker ends before the feed does only by a panic: say so instead of waiting for ever.
+            assert!(!self.makers.iter().any(JoinHandle::is_finished), "a thread that makes the feed's batches ended");
+            thread::park_timeout(Duration::from_secs(1));
+        }
+    }
+
+    /// Takes back a batch that was trained on, to be filled again.
+    pub fn give_back(&self, batch: FlatBatch) {
+        // There is room for every batch of the feed; one more is dropped.
+        let _ = self.shared.spare.push(batch);
+    }
+}
+
+impl Drop for BatchFeed {
+    fn drop(&mut self) {
+        self.shared.ended.store(true, Ordering::Release);
+        for maker in self.makers.drain(..) {
+            maker.thread().unpark();
+            let _ = maker.join();
+        }
+    }
+}
+
+impl FeedShared {
+    /// Keeps the queues full from `sources`, one per kind, until the feed is dropped.
+    fn make(&self, mut sources: Vec<Box<dyn BatchSource>>, mut rng: SmallRng) {
+        while !self.ended.load(Ordering::Acquire) {
+            let mut made_one = false;
+            for (kind, (queue, source)) in self.made.iter().zip(&mut sources).enumerate() {
+                if queue.is_full() {
+                    continue;
+                }
+                let mut batch = self.spare.pop().unwrap_or_default();
+                batch.source = kind;
+                source.fill(&mut batch, &mut rng);
+                match queue.push(batch) {
+                    Ok(()) => {
+                        made_one = true;
+                        self.taker.unpark();
+                    }
+                    // Another maker was faster: its batch is as good.
+                    Err(batch) => drop(self.spare.push(batch)),
+                }
+            }
+            if !made_one {
+                thread::park();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::prelude::{SeedableRng, SmallRng};
 
     fn tagged(v: f32) -> TrainingPosition<1, 1, 1> {
         TrainingPosition { state: [v], policy: [1.0], value: [0.0] }
@@ -1442,5 +1570,61 @@ mod tests {
             eval_summary.wins[0] + eval_summary.draws >= 16,
             "expected trained AlphaZeroPlayer to dominate RandomPlayer, got {eval_summary:?}"
         );
+    }
+
+    /// Batches that count up: every position of a batch holds its source's number and its count.
+    struct Counting {
+        kind: f32,
+        made: f32,
+    }
+
+    impl BatchSource for Counting {
+        fn fill(&mut self, batch: &mut FlatBatch, _: &mut SmallRng) {
+            self.made += 1.0;
+            (batch.states, batch.policies, batch.values) = (vec![self.kind; 4], vec![self.made; 2], vec![0.0; 2]);
+        }
+    }
+
+    #[test]
+    fn a_feed_hands_out_batches_of_the_kind_asked_for_from_every_maker() {
+        let source = |kind| Box::new(Counting { kind: kind as f32, made: 0.0 }) as Box<dyn BatchSource>;
+        let maker = || (0..3).map(source).collect();
+        let feed = BatchFeed::new(vec![maker(), maker()], 2, 1);
+        assert_eq!(feed.threads(), 2);
+        // Far more of one kind than the queues hold, and no kind in step with another.
+        let mut latest = [0.0f32; 3];
+        for step in 0..3000 {
+            let kind = [0, 0, 0, 0, 2, 1, 0][step % 7];
+            let batch = feed.take(kind);
+            assert_eq!((batch.source, batch.states.as_slice()), (kind, [kind as f32; 4].as_slice()));
+            assert_eq!(batch.policies.len(), 2);
+            latest[kind] = latest[kind].max(batch.policies[0]);
+            feed.give_back(batch);
+        }
+        assert!(latest.iter().all(|&count| count > 1.0), "every kind was made more than once: {latest:?}");
+    }
+
+    struct Failing;
+
+    impl BatchSource for Failing {
+        fn fill(&mut self, _: &mut FlatBatch, _: &mut SmallRng) {
+            panic!("no batch");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "a thread that makes the feed's batches ended")]
+    fn a_feed_whose_maker_ended_does_not_wait_for_ever() {
+        BatchFeed::new(vec![vec![Box::new(Failing) as Box<dyn BatchSource>]], 1, 3).take(0);
+    }
+
+    #[test]
+    fn dropping_a_feed_ends_its_makers() {
+        let source = || vec![Box::new(Counting { kind: 0.0, made: 0.0 }) as Box<dyn BatchSource>];
+        let feed = BatchFeed::new(vec![source(), source(), source()], 1, 2);
+        let first = feed.take(0);
+        assert_eq!(first.source, 0);
+        // The makers sleep on full queues by now or are about to: the drop wakes and joins them.
+        drop(feed);
     }
 }

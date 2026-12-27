@@ -2,9 +2,9 @@
 # (docker/cube-scramble; docs/vertex-ai.md, "The scramble run"). It is the job runner on a folder
 # of its own, so the speed test, the long run and what follows it share one machine:
 #   export RUNNER_URL=gs://rosi-487402-mcts/runner-scramble
-#   vertex/runner add scramble234 cube-scramble
-# The run's files are gs://rosi-487402-mcts/checkpoints/scramble234*; steer it with
-# scramble234.control (mix=, lr=, stop=1). Started again after a lost machine, the runner starts
+#   vertex/runner add cube234s cube-scramble
+# The run's files are gs://rosi-487402-mcts/checkpoints/cube234s*; steer it with
+# cube234s.control (mix=, lr=, stop=1). Started again after a lost machine, the runner starts
 # the unfinished entry again and the run goes on from its weights and records.
 # Replace IMAGE_TAG with the short commit hash of the image build.
 workerPoolSpecs:

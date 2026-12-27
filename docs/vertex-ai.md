@@ -246,11 +246,12 @@ control file (`<save>.control`) still steers training as before.
 
 ## The scramble run
 
-One brick network for the 2×2×2, 3×3×3 and 4×4×4, trained on scrambles alone for about 24 hours
+One brick network for the 2×2×2, 3×3×3 and 4×4×4, trained on scrambles alone
 ([cube-ladder-plan.md](playbooks/cube-ladder-plan.md), section 16).
 [vertex/cube-scramble.yaml](../vertex/cube-scramble.yaml) is the job runner on a folder of its
-own, `gs://rosi-487402-mcts/runner-scramble`, so the speed test, the long run and whatever
-follows share one machine and one wait for a GPU.
+own, `gs://rosi-487402-mcts/runner-scramble`, so a speed test, the long run and whatever
+follows share one machine and one wait for a GPU. The run is `train_rubiks` with scramble steps
+and no games, started by [docker/cube-scramble](../docker/cube-scramble).
 
 **Start** (after [Before a job](#before-a-job), steps 1, 2 and 4; build the image from the
 run's branch with `gh workflow run docker.yml --ref <branch>`):
@@ -260,7 +261,7 @@ export RUNNER_URL=gs://rosi-487402-mcts/runner-scramble
 ```
 
 ```bash
-vertex/runner add smoke cube-scramble smoke234 minutes=3 snapshot=3 report=3000 warmup=300
+vertex/runner add smoke cube-scramble smoke234 minutes=4 epoch=2 scramble=3000 warmup=300
 ```
 
 ```bash
@@ -268,54 +269,62 @@ gcloud ai custom-jobs create --region=europe-west4 --display-name=cube-scramble 
 ```
 
 The smoke entry is the whole run in small: its log must name `tch CUDA`, show a line per size
-at every report and end with `smoke234.bench.log` in the checkpoint folder. Then the long run:
+in every iteration with the positions per second, an epoch with its evaluation and benchmark,
+and end with `smoke234.bench.log` in the checkpoint folder. Then the long run:
 
 ```bash
-vertex/runner add scramble234 cube-scramble
+vertex/runner add cube234s cube-scramble
 ```
 
-Options after `cube-scramble` override its settings (`minutes=2880`, `batch=512`). Image
-`1a803c2`, which the run of Dec 27 started with, has batch 512 as its setting: there every
-entry of the run needs `batch=2048` (on the L4: 146,000 positions a second against 44,000).
+Options after `cube-scramble` override its settings (`minutes=2880`, `batch=512`).
 
 **Reading it** (all in `gs://rosi-487402-mcts/checkpoints/`):
 
 | File | Holds |
 |---|---|
-| `scramble234.scrambles.jsonl` | a record per report: step, training minutes, learning rate and per size its share, positions, losses and, per scramble depth, how often the network undoes the last turn |
-| `scramble234.bench.log` | per snapshot: cubes solved by a beam search, for every size |
-| `scramble234_mNNNN.safetensors` | the snapshot after NNNN training minutes (hourly) |
-| `scramble234.safetensors` | the weights of the last report |
+| `cube234s.iterations.jsonl` | a record per iteration (20,000 steps): training minutes, learning rate and per size its scramble steps and losses (`scramble`, and `practice[].scramble`); at an epoch's end the evaluation by MCTS (`eval`) and the benchmark at widths 8 and 16 (`bench`) |
+| `cube234s.bench.log` | per epoch snapshot: cubes solved by wide beam searches, for every size |
+| `cube234s_epochNNN.safetensors` | the snapshot at the end of epoch NNN (every 60 training minutes) |
+| `cube234s.safetensors` | the weights after the last iteration |
 
 ```bash
-vertex/runner log scramble234
+vertex/runner log cube234s
 ```
 
 ```bash
-gcloud storage cat gs://rosi-487402-mcts/checkpoints/scramble234.bench.log | tail -n 20
+gcloud storage cat gs://rosi-487402-mcts/checkpoints/cube234s.bench.log | tail -n 20
 ```
 
-**Steering it:** the control file is read at every report (every 20,000 steps) and holds all
-overrides at once; an option taken out of it is back at the run's setting.
+**Steering it:** the control file is read before every iteration and holds all overrides at
+once; an option taken out of it is back at the run's setting.
 
 ```bash
-echo "mix=2:0.03,3:0.3" | gcloud storage cp - gs://rosi-487402-mcts/checkpoints/scramble234.control
+echo "mix=2:0.03,3:0.3" | gcloud storage cp - gs://rosi-487402-mcts/checkpoints/cube234s.control
 ```
 
 - `mix=2:<share>,3:<share>`: the shares of the 2×2×2 and the 3×3×3; the 4×4×4 has the rest.
-- `lr=<rate>`: holds the learning rate there, in place of its fall from 0.001 to 0.0001.
-- `stop=1`: ends the run after that report, the weights saved. The runner then goes on with
+- `lr=<rate> lr_end=0`: holds the learning rate there, in place of its fall from `lr` to
+  `lr_end` over the run's minutes.
+- `stop=1`: ends the run after the iteration, the weights saved. The runner then goes on with
   the queue, or ends the job after 45 idle minutes. A later start takes the `stop` out itself.
 
-**Going on after a stop or beyond the 24 hours:** a queue entry runs once, so add the run again
-under a new id with the same options (`vertex/runner add scramble234b cube-scramble
-batch=2048`); it goes on from the files of `scramble234`. For more than 24 hours add
-`minutes=<total>` and put `lr=0.0001` into the control file: the learning rate's fall is
-spread over the run's minutes, so a longer total alone would raise it again.
+**Going on after a stop or beyond its minutes:** a queue entry runs once, so add the run again
+under a new id with the same options (`vertex/runner add cube234s-b cube-scramble cube234s`);
+it goes on from the run's files. For more minutes add `minutes=<total>` and put
+`lr=0.0001 lr_end=0` into the control file: the learning rate's fall is spread over the run's
+minutes, so a longer total alone would raise it again.
+
+**A new run from another run's network:** `vertex/runner add <id> cube-scramble <name>
+init=<other>.safetensors lr=<rate> minutes=<minutes>`. The new run's clock starts at 0, so give
+it the learning rate the other run had reached and the minutes that are left.
 
 **After a lost machine or the job's time limit** (30 hours): create the job again. The runner
 starts the unfinished entry again and the run goes on from its weights and records; it loses
-the steps since the last report.
+the steps since the last iteration.
+
+**The run of Dec 27** started as `scramble234` with the trial trainer `fit_scrambles` (image
+`1a803c2`, since removed), whose files are `scramble234.scrambles.jsonl`,
+`scramble234_mNNNN.safetensors` and `scramble234.bench.log`.
 
 ## Cost (unverified)
 

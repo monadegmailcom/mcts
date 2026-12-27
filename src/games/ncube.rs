@@ -36,12 +36,14 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::sync::OnceLock;
 
-use rand::prelude::{Rng, RngExt};
+use rand::prelude::{Rng, RngExt, SmallRng};
 
 use crate::alphazero::AlphaZeroGame;
 use crate::game::{Game, GameRules, GameStatus, PlayerIndex};
 use crate::hyperparams::AlphaZeroHyperparams;
+use crate::mcts::Distance;
 use crate::nn::AlphaZeroNetConfig;
+use crate::training::{BatchSource, FlatBatch};
 
 /// Face letters in sticker order.
 pub const FACE_LETTERS: [char; 6] = ['U', 'D', 'L', 'R', 'F', 'B'];
@@ -311,6 +313,92 @@ impl CubeLayout {
     }
 }
 
+/// The next quarter turn of a scramble out of `moves`, after the turns `before` and then `last`:
+/// never the one that undoes `last`, nor a third turn of the same layer the same way (both lead
+/// to a cube that is nearer another way).
+fn scramble_turn(moves: &[u8], last: Option<u8>, before: Option<u8>, rng: &mut impl Rng) -> u8 {
+    loop {
+        let mv = moves[rng.random_range(0..moves.len() as u8) as usize];
+        if last != Some(mv ^ 1) && !(last == Some(mv) && before == Some(mv)) {
+            return mv;
+        }
+    }
+}
+
+/// A cube on its way from solved: its stickers, its turns so far and the latest two of them.
+#[derive(Clone, Copy)]
+struct Walk<const S: usize> {
+    stickers: [u8; S],
+    turns: usize,
+    last: Option<u8>,
+    before: Option<u8>,
+}
+
+/// Training positions from scrambles alone, without any search: cubes that walk away from
+/// solved, one random quarter turn per batch ([`StickerCube::scramble_with`]'s turns), each
+/// from solved again after `depth` turns. A cube after `k` turns is solved by undoing them, so
+/// its policy target is the move that undoes its last turn and its value target that of `k`
+/// moves to go (`k` is an upper bound of the distance: a random walk may reach its cube a
+/// shorter way). The labels cost a turn per position and exist at every depth `1..=depth`
+/// equally often, also far beyond what a search with the network solves.
+pub struct ScrambleWalks<C, const S: usize, const I: usize, const P: usize> {
+    moves: Vec<u8>,
+    depth: usize,
+    distance: Distance,
+    walks: Vec<Walk<S>>,
+    cube: std::marker::PhantomData<fn() -> C>,
+}
+
+impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> ScrambleWalks<C, S, I, P> {
+    /// `cubes` walks of quarter turns out of `moves`, up to `depth` of them, valued by `distance`;
+    /// begun at depths that `rng` spreads evenly, so that the first batches hold every depth too.
+    pub fn new(cubes: usize, moves: Vec<u8>, depth: usize, distance: Distance, rng: &mut impl Rng) -> Self {
+        let depth = depth.max(1);
+        let mut walks = Self { moves, depth, distance, walks: Vec::with_capacity(cubes), cube: std::marker::PhantomData };
+        for _ in 0..cubes {
+            let mut walk = Walk { stickers: C::solved(), turns: 0, last: None, before: None };
+            for _ in 0..rng.random_range(0..depth) {
+                walks.turn(&mut walk, rng);
+            }
+            walks.walks.push(walk);
+        }
+        walks
+    }
+
+    /// One more turn of `walk`, from solved again after `depth` turns; returns the turn.
+    fn turn(&self, walk: &mut Walk<S>, rng: &mut impl Rng) -> u8 {
+        if walk.turns == self.depth {
+            *walk = Walk { stickers: C::solved(), turns: 0, last: None, before: None };
+        }
+        let mv = scramble_turn(&self.moves, walk.last, walk.before, rng);
+        walk.stickers = C::turn(&walk.stickers, mv);
+        (walk.before, walk.last, walk.turns) = (walk.last, Some(mv), walk.turns + 1);
+        mv
+    }
+}
+
+impl<C, const S: usize, const I: usize, const P: usize> BatchSource for ScrambleWalks<C, S, I, P>
+where
+    C: StickerCube<S, I, P>,
+{
+    /// Every cube one turn on; the batch holds a position of each.
+    fn fill(&mut self, batch: &mut FlatBatch, rng: &mut SmallRng) {
+        let mut walks = std::mem::take(&mut self.walks);
+        batch.states.resize(walks.len() * I, 0.0);
+        batch.policies.clear();
+        batch.policies.resize(walks.len() * P, 0.0);
+        batch.values.resize(walks.len(), 0.0);
+        let labels = batch.policies.as_chunks_mut::<P>().0.iter_mut().zip(&mut batch.values);
+        for ((walk, state), (policy, value)) in walks.iter_mut().zip(batch.states.as_chunks_mut::<I>().0).zip(labels) {
+            let last = self.turn(walk, rng);
+            C::encode_stickers(&walk.stickers, state);
+            policy[usize::from(last ^ 1)] = 1.0;
+            *value = self.distance.value(walk.turns as u32);
+        }
+        self.walks = walks;
+    }
+}
+
 /// A cube that the round game ([`super::rubiks_cube::RoundGame`]), the beam search
 /// ([`super::rubiks_beam`]) and `train_rubiks` work with: `S` stickers coloured `0..6`, `P`
 /// quarter-turn moves (move `m`'s inverse is `m ^ 1`) and a one-hot input of `I` floats.
@@ -378,12 +466,7 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
     fn scramble_with(moves: &[u8], depth: usize, rng: &mut impl Rng) -> [u8; S] {
         let (mut stickers, mut last, mut before) = (Self::solved(), None, None);
         for _ in 0..depth {
-            let mv = loop {
-                let mv = moves[rng.random_range(0..moves.len() as u8) as usize];
-                if last != Some(mv ^ 1) && !(last == Some(mv) && before == Some(mv)) {
-                    break mv;
-                }
-            };
+            let mv = scramble_turn(moves, last, before, rng);
             stickers = Self::turn(&stickers, mv);
             (before, last) = (last, Some(mv));
         }
@@ -845,5 +928,38 @@ mod tests {
         // `U` and `D` clockwise turn opposite ways about their common axis.
         let moves = CubeLayout::new(3, 12).moves;
         assert_eq!((moves[0] % 2, moves[2] % 2), (0, 1));
+    }
+
+    #[test]
+    fn scramble_walks_label_every_cube_with_the_way_back_and_its_depth() {
+        const DEPTH: usize = 5;
+        let distance = Distance::Discount(0.9);
+        let mut rng = SmallRng::seed_from_u64(4);
+        let moves = Cube4::free_moves();
+        let mut walks = ScrambleWalks::<Cube4, 96, 576, 24>::new(64, moves.clone(), DEPTH, distance, &mut rng);
+        let cubes = |batch: &FlatBatch| -> Vec<[u8; 96]> {
+            batch.states.as_chunks::<576>().0.iter().map(Cube4::decode_stickers).collect()
+        };
+        let mut batch = FlatBatch::default();
+        walks.fill(&mut batch, &mut rng);
+        let (mut before, mut depths) = (cubes(&batch), vec![[0usize; DEPTH + 1]; 64]);
+        for _ in 0..3 * DEPTH {
+            walks.fill(&mut batch, &mut rng);
+            assert_eq!((batch.states.len(), batch.policies.len(), batch.values.len()), (64 * 576, 64 * 24, 64));
+            let now = cubes(&batch);
+            for (i, (cube, policy)) in now.iter().zip(batch.policies.chunks_exact(24)).enumerate() {
+                let back: Vec<usize> = (0..24).filter(|&mv| policy[mv] > 0.0).collect();
+                assert_eq!((back.len(), policy[back[0]]), (1, 1.0), "one move is the target");
+                assert!(moves.contains(&(back[0] as u8 ^ 1)), "the last turn was one of the scramble's");
+                let depth = distance.moves(batch.values[i]).round() as usize;
+                assert!((1..=DEPTH).contains(&depth), "depth {depth}");
+                depths[i][depth] += 1;
+                // The target leads to the cube of the turn before: the solved one after a new start.
+                let from = if depth == 1 { Cube4::solved() } else { before[i] };
+                assert_eq!(Cube4::turn(cube, back[0] as u8), from, "cube {i} at depth {depth}");
+            }
+            before = now;
+        }
+        assert!(depths.iter().all(|seen| seen[1..] == [3; DEPTH]), "every cube was at every depth each round");
     }
 }
