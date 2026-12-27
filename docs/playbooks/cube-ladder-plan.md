@@ -1595,3 +1595,177 @@ Values of single cubes (true value `0.9^moves`; one cube each, so an illustratio
   half of the arm's positions and carry almost uniform policy targets (KL about 0.14).
 - **MCTS solve score.** With 200 simulations the scramble network (which never saw a search)
   scores 10.81 against 10.18 for the MCTS network: level within the error, on 200 cubes.
+
+## 16. The scramble run: one network for the 2×2×2, 3×3×3 and 4×4×4 (from Dec 27)
+
+The comparison of section 15 left one method standing: training on scrambles alone. This
+section is its long run: one brick network for all three sizes, about 24 hours on a rented GPU,
+then a beam search tuned for that network, then the comparison with the sticker networks and
+with what others publish.
+
+### What the trainer does now
+
+`fit_scrambles` ([examples/fit_scrambles.rs](../../examples/fit_scrambles.rs)) was a tool for
+short experiments. For a long run it got:
+
+- **Several sizes in one run.** `mix=2:0.05,3:0.3` gives the 2×2×2 and the 3×3×3 their shares of
+  the training steps; the size named by `cube=` has the rest. Every size has its own scramble
+  depth and value scale (below), its own held-out cubes and its own line in every report.
+- **Positions by walks.** Each of the batch's cubes walks one turn per step away from solved and
+  starts again after `depth` turns, so a position costs one turn instead of a whole scramble.
+  Depths stay evenly spread. Checked against fresh scrambles below.
+- **A run that can stop and go on.** Weights and a record per report
+  (`<save>.scrambles.jsonl`, written whole, since a bucket cannot append) are saved at every
+  report; a start with the same `save` goes on from them with its steps and training minutes.
+  Snapshots `<save>_mNNNN.safetensors` every `snapshot` minutes.
+- **A control file** `<save>.control`, read at the start and at every report: `mix=` changes the
+  shares, `lr=` holds the learning rate, `stop=1` ends the run after that report. It holds all
+  overrides at once.
+- **A learning rate that falls** from `lr` to `lr_end` by the same factor every minute over the
+  run's `minutes`.
+
+[docker/cube-scramble](../../docker/cube-scramble) starts the run with the settings below, and
+runs [docker/cube-scramble-bench](../../docker/cube-scramble-bench) beside it: every snapshot
+solves the same cubes of every size with a beam search, into `<save>.bench.log`. The losses and
+the "undoes the last turn" figures of a report do not show what the network is worth to a
+search; the benchmark does.
+
+### Settings
+
+| Setting | Value | Why |
+|---|---|---|
+| Network | brick network, 3.3M weights (as before) | the bigger one cost 3.4× per position and was level at equal Mac time (section 14); the speed test on the rented GPU may reopen this |
+| Shares of the steps | 2×2×2: 5%, 3×3×3: 30%, 4×4×4: 65% | the 2×2×2 learns in minutes, the 4×4×4 is the open problem; changeable in the control file |
+| Scramble depth | 14 / 30 / 50 turns at most | beyond the longest shortest solutions (14, 26, unknown but under 50 for most cubes) |
+| Value scale γ | 0.9 / 0.9 / 0.955 | as in sections 13 and 14 |
+| Turns | all 6·n of each size (6, 18, 24) | the rule of section 7; see the check below for the 4×4×4 |
+| Learning rate | 0.001 falling to 0.0001 over the 24 hours, 1000 steps of warm-up | the short runs used 0.001; EfficientCube and CayleyPy keep 0.001 with far larger batches |
+| Batch | 512 | the Mac's check below; decided anew by the speed test on the rented GPU |
+| Reports, snapshots | every 20,000 steps; every 60 minutes | a report is where the control file is read |
+
+### Checks on the Mac before the run (Dec 27)
+
+**The three sizes in one run.** Four minutes from scratch with the run's settings: every size
+learns from the first report on (after 3.8M positions the network undoes the last turn of a
+4-turn scramble in 65%, 91% and 67% of the 4×4×4, 2×2×2 and 3×3×3 cubes). Stopped by `stop=1`
+and started again it went on at its step with its learning rate; a control file with `lr=` and
+`mix=` took effect at the next report and, left in place, at the next start.
+`docker/cube-scramble` ran end to end with its benchmark: options after the name override its
+settings, an old `stop` is taken out, and a signal ends the trainer and the benchmark.
+
+**Walks against fresh scrambles** (3×3×3 with 10% 2×2×2, batch 512, the settings of section
+15's scramble arm; the network undoes the last turn at depths 4 / 8 / 12, in % of 512 cubes):
+
+| | Positions per second | After 3 min | After 6 min |
+|---|---|---|---|
+| Fresh scrambles (night before) | 46,000 | 74 / 41 / 22 | 76 / 47 / 27 |
+| Walks | 46,000 | 77 / 39 / 23 | 77 / 48 / 27 |
+| Walks, batch 4096 | 65,000 | 75 / 36 / 19 | 77 / 44 / 26 |
+
+Walks train as fresh scrambles do, and no faster on the Mac: the turns were never what took
+the time. They stay because they spread the depths exactly. A batch of 4096 trains 1.4 times
+the positions and is level at best at equal time, so the batch stays 512 unless the rented GPU
+gains far more from a bigger one.
+
+**All 24 turns or the 18 free ones for the 4×4×4's scrambles.** Two networks, 15 minutes each
+on the 4×4×4 alone, on test cubes of both kinds (solved of 100, ranking by policy at width
+2048 · mix 0.4 at width 256):
+
+| Trained on scrambles of | 16 free turns | 20 free turns | 16 of all 24 | 20 of all 24 |
+|---|---|---|---|---|
+| the 18 free turns | 50 · 35 | 25 · 17 | 9 · 6 | 2 · 0 |
+| all 24 turns | 38 · 21 | 14 · 10 | 37 · 26 | 2 · 3 |
+
+(The first row repeats section 14's 15-minute column, 50 · 38 and 24 · 17.) Each network is
+ahead on its own kind of cubes, so neither column decides. A scramble of 16 of all 24 turns
+is the harder one: a turn of the fourth layer of an axis is the other three turned back, so it
+is worth up to three free turns. The network of all 24 turns loses little away from home (38
+against its 37), the other one nearly everything (9 against 50). One seed, 100 cubes, about
+±5 per figure. **The run scrambles with all 24 turns**, the rule of section 7. Which of the two
+solves more random cubes after long training is not measured.
+
+### Where it runs
+
+On Vertex AI, on the L4 of section "The scramble run" in [vertex-ai.md](../vertex-ai.md): the
+job runner on a folder of its own, the run's files in the bucket, the control file as the only
+way in. The first entry is the whole run in small (3 minutes with its benchmark), then three
+3-minute speed tests at batch 512, 2048 and 8192, then the long run with the batch they favour.
+A RunPod pod works the same way with `cube-scramble` in tmux ([RUNPOD.md](../../RUNPOD.md)).
+
+Not known before the speed test: how many positions a second the L4 trains. The Mac trains
+46,000; an L4 ran the sticker network's inference at about 2.5 times the Mac's rate
+(vertex-ai.md, "GPU"). At 100,000 a second, 24 hours are 8.6 billion positions, the amount
+CayleyPy trains its 4×4×4 network on.
+
+### The comparison when the run is done
+
+1. **Tune the beam** for the final network, per size (`tune_beam`: width, ranking, margin, mass),
+   at a width a phone can hold.
+2. **Against our sticker networks, on the same cubes with the same limits:**
+   - 2×2×2 against `cube2_pilot` (`optimal_cube2`, its 1000 positions): solved at width 1,
+     shortest solutions at widths 8 and 64. Reference: 97.8%, 56.1%, 88.7%.
+   - 3×3×3 against `rubiks_best_t2`: 100 random cubes at width 117 with each network's tuned
+     settings (the sticker network solves 100 of 100), and the 600 cubes at widths 8 + 16
+     (296). The sticker network counts 12 face turns, the brick network 18 turns: solution
+     lengths are compared in face turns, a middle turn counted as two.
+   - Per row: cubes solved, moves, network evaluations per cube, and the network's size.
+3. **Against the published solvers** (below): the network's size, the positions it was trained
+   on, and the beam width and evaluations a solved cube costs. Their test cubes and move counts
+   differ from ours, so this is a frame, not a ranking.
+
+### What other implementations report (read on Dec 27)
+
+Collected from the papers' PDF text by a search agent. Read a second time in that text: the
+result columns of DeepCubeA, EfficientCube and the flow network, EfficientCube's training
+amount, and CayleyPy's 4×4×4 rows (49.0, the beam-width row, the tiny network) and one-layer
+row. As reported by the agent only: DeepCube 2018, the hardware and hours, the long run, the
+5×5×5 and 6×6×6. Different move counts, test cubes, hardware and limits: a frame for our
+numbers, not a ranking. Every system below trains **one network per cube size** (or an ensemble per size); no
+published solver was found that serves several sizes with one network.
+
+Sources: DeepCube 2018 (arxiv.org/abs/1805.07470); DeepCubeA 2019 (Nature Machine
+Intelligence, Table 5 and Methods); EfficientCube (arxiv.org/abs/2106.03157, Sec. 4 and Table
+1); CayleyPy (arxiv.org/abs/2502.13266 Tables I–III, and its NeurIPS 2025 version, Table 4 and
+App. B); Morozov et al. 2026, flow networks (arxiv.org/abs/2603.01786, Table 1).
+
+**3×3×3** (12 face quarter turns, longest shortest solution 26; DeepCubeA's 1000 test cubes
+except for DeepCube):
+
+| System | Network | Trained on | Search | Result |
+|---|---|---|---|---|
+| DeepCube 2018 | about 12.5M weights (computed from its layers) | about 8 billion cubes, 44 h, 3 GPUs | MCTS, median 10 min a cube | 100% within 60 min, median 30 moves |
+| DeepCubeA 2019 | about 14.7M | 10 billion states, 36 h, 2 + 6 GPUs | weighted A*, 6.6M nodes, 24 s on 4 GPUs | 100%, mean 21.5 moves, 60% shortest |
+| EfficientCube 2023 (scrambles only, as ours) | about 14.7M | 2M steps of 26,000 = 52 billion states | beam; 100% solved from width 128; at width 262,144: 4.2M nodes | mean 21.3, 70% shortest |
+| CayleyPy 2025 | 4M | 8 billion states, about 3 h on one H100 | beam 262,144, 9 s on an H100 | mean 21.1, 75% shortest |
+| CayleyPy, one layer | 0.34M | 8 billion | beam 16.8M | mean 20.8, 90% shortest |
+| Flow network 2026 | about 25M | 1M steps of 2048 | beam 64 / 4096 / 262,144 | 100% from width 64; mean 25.3 / 22.4 / 21.2 |
+
+**4×4×4** (all 24 single-layer quarter turns, as our `Cube4`; 43 test scrambles of a Kaggle
+contest whose best hand-made entry averaged 53.5 moves):
+
+| System | Network | Trained on | Search | Result |
+|---|---|---|---|---|
+| CayleyPy | 4M | 8 billion states, about 3 h on one H100 | beam 16.8M, at most 200 steps | 43 of 43, mean 49.0 moves |
+| CayleyPy, by beam width (the first 20 scrambles) | 4M | 8 billion | 65,536 / 262,144 / 1M / 4M / 16.8M | solved 55% / 85% / 100% / 100% / 100%; mean 60 / 57 / 55 / 53 / 51 |
+| CayleyPy, long run | 4M | 524 billion, 7.7 days on one H100 | beam 16.8M | 48.6 (43 of 43) |
+| CayleyPy, tiny | about 1M | 128M states, 1.5 min on an H100 | beam 1M | 94% solved, mean 65 |
+| Flow network | 6 blocks of 2048 | 1M steps of 2048 | beam 4096 / 262,144 / 2M, at most 100 steps | 100% solved; mean 64.1 / 57.3 / 53.9; 51 s at 2M on an H200 |
+
+**2×2×2:** CayleyPy 0.15M weights, 8 billion states, beam 262,144: every solution shortest
+(mean 10.67 of 14 at most). Flow network: 100% solved at width 1, mean 11.6; shortest at
+width 64. **5×5×5:** CayleyPy only (an ensemble of 69 networks: mean 92.2; the tiny network
+solves 22% at beam 1M). **6×6×6:** 2 of 6 solved.
+
+What this says for our run:
+
+- **The amounts of data are within reach of a pod day.** 8 billion states are 93,000 a second
+  over 24 hours; the Mac trains 47,000 a second. CayleyPy's own throughput is 0.8 to 1.4
+  million a second on an H100, with a plain network and very large batches.
+- **Our network size is in the published range** (3.3M against 4M for CayleyPy's 4×4×4), while
+  it has to hold three sizes.
+- **The published 4×4×4 results rest on beams of 65,000 to 16.8 million cubes.** Ours so far:
+  85 of 100 at width 16,384 after 605M positions (§14). A solver for a phone needs the same
+  cubes at a width of a few thousand, which nobody reports; the flow network's 100% at width
+  4096 (mean 64 moves) is the nearest.
+- **Solution lengths** near 49–51 moves on the 4×4×4 need the widest beams; at narrow widths 60
+  to 65 moves are the published level.
