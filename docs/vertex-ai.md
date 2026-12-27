@@ -12,7 +12,7 @@ keeps goes to a bucket.
 | Machine | `g2-standard-8` (8 vCPUs, 32 GB) + 1 L4 |
 | Bucket | `gs://rosi-487402-mcts`, mounted in the job at `/gcs/rosi-487402-mcts` |
 | Image | `europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:<commit>` |
-| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml), [cube-bench](../vertex/cube-bench.yaml), [cube-train-beam](../vertex/cube-train-beam.yaml), [cube-runner](../vertex/cube-runner.yaml) |
+| Job configs | [cube-test](../vertex/cube-test.yaml), [cube-sweep](../vertex/cube-sweep.yaml), [cube-train](../vertex/cube-train.yaml), [cube-bench](../vertex/cube-bench.yaml), [cube-train-beam](../vertex/cube-train-beam.yaml), [cube-runner](../vertex/cube-runner.yaml), [cube-scramble](../vertex/cube-scramble.yaml) |
 
 The plan has three stages:
 
@@ -43,6 +43,9 @@ The plan has three stages:
   the request (Cloud Quotas preference `vertex-l4-europe-west4`, quota
   `CustomModelTrainingL4GPUsPerProjectPerRegion`). The job configs use it; to go back to the T4,
   change `machineType` and `acceleratorType`.
+- **An L4 is not always free:** on Dec 1 and 2, 2026 four jobs in a row failed after 30 to 50
+  minutes of waiting with "Resources are insufficient in region: europe-west4"; the fifth got its
+  machine. A job that waits costs nothing.
 - **Test result** (L4, image `ceb088f`, the defaults of `train_rubiks`): 313k sims/s, 23 s of
   self-play + 5 s of SGD per iteration, mean inference batch 387. The M4 does 110–140k sims/s and
   about 80 s per iteration. The machine came within a minute; the first job's image pull took
@@ -240,6 +243,71 @@ control file (`<save>.control`) still steers training as before.
   start while another machine's status is fresh (updated within three polls).
 - **On RunPod** the same runner works on a local folder, see [RUNPOD.md](../RUNPOD.md); there SSH
   is the direct way to steer, the runner only queues runs.
+
+## The scramble run
+
+One brick network for the 2×2×2, 3×3×3 and 4×4×4, trained on scrambles alone for about 24 hours
+([cube-ladder-plan.md](playbooks/cube-ladder-plan.md), section 16).
+[vertex/cube-scramble.yaml](../vertex/cube-scramble.yaml) is the job runner on a folder of its
+own, `gs://rosi-487402-mcts/runner-scramble`, so the speed test, the long run and whatever
+follows share one machine and one wait for a GPU.
+
+**Start** (after [Before a job](#before-a-job), steps 1, 2 and 4; build the image from the
+run's branch with `gh workflow run docker.yml --ref <branch>`):
+
+```bash
+export RUNNER_URL=gs://rosi-487402-mcts/runner-scramble
+```
+
+```bash
+vertex/runner add smoke cube-scramble smoke234 minutes=3 snapshot=3 report=3000 warmup=300
+```
+
+```bash
+gcloud ai custom-jobs create --region=europe-west4 --display-name=cube-scramble --config=vertex/cube-scramble.yaml
+```
+
+The smoke entry is the whole run in small: its log must name `tch CUDA`, show a line per size
+at every report and end with `smoke234.bench.log` in the checkpoint folder. Then the long run:
+
+```bash
+vertex/runner add scramble234 cube-scramble
+```
+
+Options after `cube-scramble` override its settings (`batch=2048 report=5000`, `minutes=2880`).
+
+**Reading it** (all in `gs://rosi-487402-mcts/checkpoints/`):
+
+| File | Holds |
+|---|---|
+| `scramble234.scrambles.jsonl` | a record per report: step, training minutes, learning rate and per size its share, positions, losses and, per scramble depth, how often the network undoes the last turn |
+| `scramble234.bench.log` | per snapshot: cubes solved by a beam search, for every size |
+| `scramble234_mNNNN.safetensors` | the snapshot after NNNN training minutes (hourly) |
+| `scramble234.safetensors` | the weights of the last report |
+
+```bash
+vertex/runner log scramble234
+```
+
+```bash
+gcloud storage cat gs://rosi-487402-mcts/checkpoints/scramble234.bench.log | tail -n 20
+```
+
+**Steering it:** the control file is read at every report (every 20,000 steps) and holds all
+overrides at once; an option taken out of it is back at the run's setting.
+
+```bash
+echo "mix=2:0.03,3:0.3" | gcloud storage cp - gs://rosi-487402-mcts/checkpoints/scramble234.control
+```
+
+- `mix=2:<share>,3:<share>`: the shares of the 2×2×2 and the 3×3×3; the 4×4×4 has the rest.
+- `lr=<rate>`: holds the learning rate there, in place of its fall from 0.001 to 0.0001.
+- `stop=1`: ends the run after that report, the weights saved. The runner then goes on with
+  the queue, or ends the job after 45 idle minutes. A later start takes the `stop` out itself.
+
+**After a lost machine or the job's time limit** (30 hours): create the job again. The runner
+starts the unfinished entry again and the run goes on from its weights and records; it loses
+the steps since the last report.
 
 ## Cost (unverified)
 

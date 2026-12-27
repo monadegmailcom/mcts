@@ -1,0 +1,35 @@
+# Vertex AI custom job: the scramble run, one brick network for the 2x2x2, 3x3x3 and 4x4x4
+# (docker/cube-scramble; docs/vertex-ai.md, "The scramble run"). It is the job runner on a folder
+# of its own, so the speed test, the long run and what follows it share one machine:
+#   export RUNNER_URL=gs://rosi-487402-mcts/runner-scramble
+#   vertex/runner add scramble234 cube-scramble
+# The run's files are gs://rosi-487402-mcts/checkpoints/scramble234*; steer it with
+# scramble234.control (mix=, lr=, stop=1). Started again after a lost machine, the runner starts
+# the unfinished entry again and the run goes on from its weights and records.
+# Replace IMAGE_TAG with the short commit hash of the image build.
+workerPoolSpecs:
+  - replicaCount: 1
+    machineSpec:
+      machineType: g2-standard-8
+      acceleratorType: NVIDIA_L4
+      acceleratorCount: 1
+    containerSpec:
+      imageUri: europe-west4-docker.pkg.dev/rosi-487402/ghcr/monadegmailcom/mcts-runpod:IMAGE_TAG
+      command: [mcts-runner]
+      args: [/gcs/rosi-487402-mcts/runner-scramble]
+      env:
+        - name: LD_LIBRARY_PATH
+          value: /usr/local/cuda/lib64:/usr/local/nvidia/lib64
+        - name: MCTS_CHECKPOINT_DIR
+          value: /gcs/rosi-487402-mcts/checkpoints
+        - name: OMP_NUM_THREADS
+          value: "1"
+        - name: RUNNER_POLL
+          value: "60"
+        # Time to read the speed test and add the long run before the idle machine ends the job.
+        - name: RUNNER_IDLE_MINUTES
+          value: "45"
+scheduling:
+  # 24 hours of training, its hourly benchmarks beside it, the speed test before it; the idle exit
+  # ends the job earlier. A run cut off here goes on in a new job.
+  timeout: 108000s

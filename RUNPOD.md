@@ -48,8 +48,32 @@ Under **Templates → New Template**:
 | Expose HTTP ports | `8080` |
 | Expose TCP ports | `22` |
 
-Put your public SSH key under **Settings → SSH Public Keys**. RunPod passes it to the container
-as `PUBLIC_KEY`.
+Put your public SSH keys under **Settings → SSH Public Keys**, one per line (the Mac's, and the
+Raspberry Pi's if it is to copy a run off the pod). RunPod passes them to the container as
+`PUBLIC_KEY`, and the container adds them to `/root/.ssh/authorized_keys` when it starts.
+
+### When a new pod refuses the SSH login
+
+A pod now and then starts without `PUBLIC_KEY` (the login then ends with "Permission denied
+(publickey)"). Add the keys by hand, which needs no restart:
+
+1. On the Mac, copy the line for the pod to the clipboard (the Mac's public key and the Pi's;
+   public keys are not secret):
+
+   ```bash
+   echo "mkdir -p ~/.ssh && printf '%s\n' '$(cut -d' ' -f1,2 ~/.ssh/id_rsa.pub)' '$(ssh rosi "cut -d' ' -f1,2 ~/.ssh/id_ed25519.pub")' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" | pbcopy
+   ```
+
+   Without the Pi (or when it is not reachable):
+
+   ```bash
+   echo "mkdir -p ~/.ssh && echo '$(cut -d' ' -f1,2 ~/.ssh/id_rsa.pub)' >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys" | pbcopy
+   ```
+
+2. In RunPod open the pod, **Connect → Web Terminal**, paste the line there and press Enter.
+3. Log in with the IP and port from **Connect → SSH over exposed TCP**: `ssh root@<ip> -p <port>`.
+
+The port changes whenever the pod restarts; the keys stay as long as the pod's container does.
 
 When deploying, pick a GPU whose host supports **CUDA 12.8** or newer (the CUDA version filter
 in the deploy dialog). Older drivers cannot run the CUDA 12.8 libraries.

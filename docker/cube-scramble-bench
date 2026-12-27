@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Solves fixed cubes of every size with each snapshot of a cube-scramble run, as it appears, and
+# keeps the results in <checkpoints>/<name>.bench.log: what the network is worth to a beam search,
+# which its training losses do not show. cube-scramble starts it beside the training, with which
+# it shares the GPU for a few minutes per snapshot.
+#
+# Usage: cube-scramble-bench [<name>] [once]     (default name: scramble234)
+#   once: the snapshots that are there now, then it ends.
+#   The cubes and limits are those of docs/playbooks/cube-ladder-plan.md: the 2x2x2 and 3x3x3
+#   rows of "The comparison", the 4x4x4 rows of section 14 (scrambled with its 18 free turns).
+#   Wide beams rank by policy, which evaluates only the cubes a beam keeps: a snapshot costs
+#   about 50 million evaluations at most.
+set -uo pipefail
+
+name="${1:-scramble234}"
+dir="${MCTS_CHECKPOINT_DIR:-checkpoints}"
+bench="${BENCH_RUBIKS:-bench_rubiks}"
+log="$dir/$name.bench.log"
+# The log is kept here and copied whole, since storage like Cloud Storage FUSE cannot append.
+mine="$(mktemp)"
+[[ -f $log ]] && cp "$log" "$mine"
+free4="turns=U,R,F,2U,2D,2L,2R,2F,2B"
+solved() { grep -E "solved [0-9]" || true; }
+while true; do
+    for snapshot in "$dir/${name}"_m[0-9][0-9][0-9][0-9].safetensors; do
+        model="$(basename "$snapshot")"
+        [[ -f $snapshot ]] && ! grep -qxF "=== $model" "$mine" || continue
+        out="${model%.safetensors}"
+        {
+            echo "=== $model"
+            echo "--- 2x2x2: 100 full scrambles"
+            "$bench" cube=2 model="$model" scramble=100 cubes=100 plan=beam:1,beam:16 out="${out}_c2" | solved
+            echo "--- 3x3x3: 100 full scrambles, at most 40 moves"
+            "$bench" cube=3 slices=1 model="$model" scramble=100 cubes=100 budget_max=40 \
+                plan=beam:117,beam:117:policy,beam:1024:policy out="${out}_c3" | solved
+            echo "--- 4x4x4: 100 cubes of 20 turns"
+            "$bench" cube=4 slices=1 model="$model" $free4 scramble=20 cubes=100 seed=2 \
+                plan=beam:2048:policy out="${out}_c4_20" | solved
+            echo "--- 4x4x4: 40 full scrambles, at most 200 moves"
+            "$bench" cube=4 slices=1 model="$model" $free4 scramble=100 cubes=40 seed=2 budget_max=200 \
+                plan=beam:4096:policy out="${out}_c4" | solved
+            echo "done $(date -u '+%F %T')"
+        } >> "$mine" 2>&1
+        cp "$mine" "$log.tmp" && mv -f "$log.tmp" "$log"
+    done
+    [[ ${2:-} == once ]] && break
+    sleep 60
+done
