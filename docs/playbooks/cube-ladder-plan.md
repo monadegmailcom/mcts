@@ -1704,8 +1704,15 @@ benchmark's log) and 3-minute speed tests, each from scratch with the run's sett
 - 146,000 a second are 12.6 billion positions in 24 hours, of which 8.2 billion for the
   4×4×4. CayleyPy trains its 4×4×4 network on 8 billion.
 - The bigger network (6 blocks of 1024, 64 filters) trained 58,000 positions a second at batch
-  2048 and had learned nothing after 3 minutes (4% at every depth, the level of guessing; on
-  the Mac it learned the 4×4×4 alone at batch 512). Not followed up: it is not part of the run.
+  2048, 0.4 times the small one. Its policy fell to guessing (policy loss 3.178 = ln 24, 2.890
+  = ln 18, 1.792 = ln 6) and stayed there for the 3 minutes: this start had the full learning
+  rate 0.001 from the first step, without warm-up. That says nothing about the network (on
+  the Mac it learned the 4×4×4 alone at batch 512), only that its speed is the one figure this
+  test gives. **The same three losses are the sign to watch for in the long run.**
+- At batch 8192 a step takes 48 ms for 8192 positions, and making the positions (one thread:
+  a turn and the encoding per cube) is likely most of it, with seven of the machine's eight
+  cores idle. Not measured. If so, making positions on several threads is the lever for more
+  than 170,000 a second, for a later run.
 - The benchmark of one snapshot takes about 2.5 minutes on the L4 (320,000 evaluations a
   second), 4% of an hour.
 
@@ -1732,8 +1739,8 @@ job's own limit is Dec 28, 18:49 CET.
 ### What other implementations report (read on Dec 27)
 
 Collected from the papers' PDF text by a search agent. Read a second time in that text: the
-result columns of DeepCubeA, EfficientCube and the flow network, EfficientCube's training
-amount, and CayleyPy's 4×4×4 rows (49.0, the beam-width row, the tiny network) and one-layer
+result columns of DeepCubeA and EfficientCube, the flow network's table with its widths,
+EfficientCube's training amount, and CayleyPy's 4×4×4 rows (49.0, the beam-width row, the tiny network) and one-layer
 row. As reported by the agent only: DeepCube 2018, the hardware and hours, the long run, the
 5×5×5 and 6×6×6. Different move counts, test cubes, hardware and limits: a frame for our
 numbers, not a ranking. Every system below trains **one network per cube size** (or an ensemble per size); no

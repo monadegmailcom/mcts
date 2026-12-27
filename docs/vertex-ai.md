@@ -274,7 +274,9 @@ at every report and end with `smoke234.bench.log` in the checkpoint folder. Then
 vertex/runner add scramble234 cube-scramble
 ```
 
-Options after `cube-scramble` override its settings (`batch=2048 report=5000`, `minutes=2880`).
+Options after `cube-scramble` override its settings (`minutes=2880`, `batch=512`). Image
+`1a803c2`, which the run of Dec 27 started with, has batch 512 as its setting: there every
+entry of the run needs `batch=2048` (on the L4: 146,000 positions a second against 44,000).
 
 **Reading it** (all in `gs://rosi-487402-mcts/checkpoints/`):
 
@@ -304,6 +306,12 @@ echo "mix=2:0.03,3:0.3" | gcloud storage cp - gs://rosi-487402-mcts/checkpoints/
 - `lr=<rate>`: holds the learning rate there, in place of its fall from 0.001 to 0.0001.
 - `stop=1`: ends the run after that report, the weights saved. The runner then goes on with
   the queue, or ends the job after 45 idle minutes. A later start takes the `stop` out itself.
+
+**Going on after a stop or beyond the 24 hours:** a queue entry runs once, so add the run again
+under a new id with the same options (`vertex/runner add scramble234b cube-scramble
+batch=2048`); it goes on from the files of `scramble234`. For more than 24 hours add
+`minutes=<total>` and put `lr=0.0001` into the control file: the learning rate's fall is
+spread over the run's minutes, so a longer total alone would raise it again.
 
 **After a lost machine or the job's time limit** (30 hours): create the job again. The runner
 starts the unfinished entry again and the run goes on from its weights and records; it loses

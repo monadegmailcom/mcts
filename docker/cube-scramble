@@ -5,7 +5,7 @@
 #
 # Usage: cube-scramble [<name>] [key=value ...]     (default name: scramble234)
 #   Run it where the checkpoints are (on a pod: /workspace/mcts), in tmux. Options go to
-#   fit_scrambles before the ones below and override them, e.g. `batch=2048 minutes=2880`.
+#   fit_scrambles before the ones below and override them, e.g. `batch=512 minutes=2880`.
 #
 # While it runs, <checkpoints>/<name>.control is read at every report:
 #   mix=2:0.05,3:0.3     the shares of the 2x2x2 and the 3x3x3; the 4x4x4 has the rest
@@ -36,7 +36,8 @@ if [[ ${BENCH:-1} != 0 ]]; then
     bench=$!
 fi
 "${FIT_SCRAMBLES:-fit_scrambles}" "$@" cube=4 slices=1 net=bricks free_scrambles=0 mix=2:0.05,3:0.3 \
-    depth=50 discount=0.955 lr=0.001 lr_end=0.0001 warmup=1000 minutes=1440 snapshot=60 report=20000 save="$name" &
+    depth=50 discount=0.955 batch=2048 lr=0.001 lr_end=0.0001 warmup=1000 minutes=1440 snapshot=60 report=20000 \
+    save="$name" &
 fit=$!
 end() { kill -TERM -- "-$1" 2> /dev/null || true; }
 trap 'end "$fit"; [[ -n $bench ]] && end "$bench"; exit 143' TERM INT
