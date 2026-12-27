@@ -272,7 +272,11 @@ where
             assign_masked_softmax_priors(children, |mv| {
                 resp.policy_logits[R::move_to_policy_index(mv)] * inverse_temperature
             });
-            Poll::Ready(relative_to_absolute_values(game.current_player(), &resp.value))
+            let mut value = resp.value;
+            if let Some(standing) = R::standing(game.state()) {
+                value[0] = value[0].max(standing);
+            }
+            Poll::Ready(relative_to_absolute_values(game.current_player(), &value))
         } else {
             Poll::Pending
         }
@@ -793,6 +797,8 @@ struct PendingTurn<const G: usize, const P: usize, const N: usize> {
     policy: [f32; P],
     /// Visit-weighted root value estimate for `actor` after the search.
     root_q: f32,
+    /// What the state is worth to `actor` at least ([`GameRules::standing`]).
+    standing: Option<f32>,
 }
 
 struct CompletedSelfPlayGame<const G: usize, const P: usize, const N: usize> {
@@ -941,13 +947,21 @@ where
 
     /// Labels the positions of the finished episode with its outcome `payoffs`: a position `k`
     /// moves before the end gets `payoffs` taken back `k` moves ([`SelfPlayConfig::distance`]),
-    /// blended with the search value by `value_q_weight`.
+    /// blended with the search value by `value_q_weight`. Where states have a standing
+    /// ([`GameRules::standing`]), a position is worth at least the best standing from it on,
+    /// each taken back the moves to it.
     fn finish_episode(&mut self, payoffs: [f32; N]) {
         let record = &mut self.record;
         let len = record.pending_turns.len();
         let (max_w, schedule, distance) = (self.value_q_weight, self.value_q_schedule, self.distance);
+        let mut in_hand = vec![f32::NEG_INFINITY; len];
+        for index in (0..len).rev() {
+            let later = in_hand.get(index + 1).map_or(f32::NEG_INFINITY, |&v| distance.back(v, 1));
+            in_hand[index] = record.pending_turns[index].standing.map_or(later, |own| own.max(later));
+        }
         record.positions.extend(record.pending_turns.drain(..).enumerate().map(|(index, turn)| {
             let mut value = absolute_to_relative_values(turn.actor, &payoffs).map(|v| distance.back(v, (len - index) as u32));
+            value[0] = value[0].max(in_hand[index]);
             let w = schedule.weight(max_w, index, len);
             if w > 0.0 {
                 // `root_q` is the value of the positions one move later.
@@ -987,6 +1001,7 @@ where
             state: encoded_root,
             policy: policy_target,
             root_q: self.search.root_value_estimate(),
+            standing: R::standing(self.search.root_game().state()),
         });
 
         self.record.episode_moves += 1;

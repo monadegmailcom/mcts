@@ -524,6 +524,27 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
         }
     }
 
+    /// Sets the bias of the value head's last layer, in the weights and their average. A new
+    /// network, whose last layers are zero, then values every state at `tanh(bias)` instead of
+    /// `0`: for value targets that mostly lie far from `0`, which would otherwise pull all its
+    /// weights one way until the bias has caught up.
+    pub fn set_value_bias(&mut self, bias: f32) -> Result<()> {
+        match &mut self.imp {
+            TrainerImpl::Candle(t) => {
+                let _metal = metal_guard(&t.device);
+                for varmap in [&t.varmap, &t.ewa_varmap] {
+                    let vars = varmap.data().lock().expect("the variables' lock");
+                    for (_, var) in vars.iter().filter(|(name, _)| name.ends_with("value_fc2.bias")) {
+                        var.set(&Tensor::full(bias, var.shape(), var.device())?)?;
+                    }
+                }
+            }
+            #[cfg(feature = "tch")]
+            TrainerImpl::Tch(t) => t.set_value_bias(f64::from(bias)),
+        }
+        Ok(())
+    }
+
     /// Changes the AdamW weight decay (keeps the optimizer's moment estimates).
     pub fn set_weight_decay(&mut self, weight_decay: f64) {
         match &mut self.imp {

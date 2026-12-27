@@ -12,7 +12,7 @@
 //! beyond what MCTS solves with the same network, and [`solution_positions`] turns them into
 //! training positions (expert iteration): the network then learns from cubes its own search fails.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
@@ -37,7 +37,9 @@ pub type Solution = Vec<u8>;
 /// No move: the start of a search.
 const NO_MOVE: u8 = u8::MAX;
 
-/// A fast hash for sticker arrays (the default SipHash dominated the search's CPU time).
+/// A fast hash for sticker arrays (the default SipHash dominated the search's CPU time). Every
+/// sticker reaches every bit of the hash, since [`SeenCubes`] keeps the hash in place of the cube:
+/// each word is multiplied to 128 bits, whose halves are folded together.
 #[derive(Clone, Copy, Default)]
 struct StickerHasher(u64);
 
@@ -46,7 +48,9 @@ impl Hasher for StickerHasher {
         for chunk in bytes.chunks(8) {
             let mut word = [0u8; 8];
             word[..chunk.len()].copy_from_slice(chunk);
-            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word)).wrapping_mul(0x517c_c1b7_2722_0a95);
+            let mixed = self.0.rotate_left(5) ^ u64::from_le_bytes(word) ^ 0x9e37_79b9_7f4a_7c15;
+            let product = u128::from(mixed) * 0x517c_c1b7_2722_0a95_u128;
+            self.0 = (product >> 64) as u64 ^ product as u64;
         }
     }
 
@@ -60,7 +64,62 @@ impl Hasher for StickerHasher {
     }
 }
 
-type StickerSet<const S: usize> = HashSet<[u8; S], BuildHasherDefault<StickerHasher>>;
+/// Passes a `u64` through: the cubes' hashes are spread already.
+#[derive(Clone, Copy, Default)]
+struct HashAsIs(u64);
+
+impl Hasher for HashAsIs {
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("only u64 keys")
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// The cubes a search has seen, as 64-bit hashes of their stickers: a wide beam on a big cube sees
+/// tens of millions, whose stickers would not fit in memory (40 million cubes of the 4×4×4 take
+/// 4 GB, their hashes 0.5 GB). Two of that many cubes share a hash, so that a new one is dropped
+/// as seen, in about one of 20,000 searches.
+#[derive(Default)]
+struct SeenCubes {
+    hashes: HashSet<u64, BuildHasherDefault<HashAsIs>>,
+    /// Per remembered step the hashes it added, oldest first; empty when every step is remembered.
+    steps: VecDeque<Vec<u64>>,
+}
+
+impl SeenCubes {
+    /// Notes `stickers`; `false` if the search has seen them before.
+    fn insert<const S: usize>(&mut self, stickers: &[u8; S]) -> bool {
+        let mut hasher = StickerHasher::default();
+        hasher.write(stickers);
+        let hash = hasher.finish();
+        let new = self.hashes.insert(hash);
+        if new && let Some(step) = self.steps.back_mut() {
+            step.push(hash);
+        }
+        new
+    }
+
+    /// Starts a step of a search that remembers the cubes of its `memory` latest steps, this one
+    /// included, and forgets the older ones. The cubes from before the first step stay.
+    fn start_step(&mut self, memory: usize) {
+        if memory == usize::MAX {
+            return;
+        }
+        while self.steps.len() >= memory.max(1) {
+            for hash in self.steps.pop_front().into_iter().flatten() {
+                self.hashes.remove(&hash);
+            }
+        }
+        self.steps.push_back(Vec::new());
+    }
+}
 
 /// How beam search ranks the new cubes of a step, to keep the best `width` of them.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,20 +138,32 @@ pub enum BeamRanking {
     /// By `ln value + weight × Σ ln p(move)`: the value, with paths the policy finds unlikely
     /// pushed down.
     Mix(f32),
+    /// By `ln value(parent) + weight × Σ ln p(move)`: [`Self::Mix`] with the value of the cube
+    /// before the move, which the search has evaluated already. Like [`Self::Policy`] it ranks the
+    /// new cubes before evaluating them, at the same evaluations, and adds how near to solved the
+    /// path had come one move earlier.
+    Parent(f32),
 }
 
 impl BeamRanking {
     fn uses_policy(self) -> bool {
         self != Self::Value
     }
+
+    /// Whether the new cubes are ranked from what is known of their parents, so that only the kept
+    /// ones are evaluated.
+    fn ranks_before_evaluating(self) -> bool {
+        matches!(self, Self::Policy | Self::Parent(_))
+    }
 }
 
 impl std::str::FromStr for BeamRanking {
     type Err = String;
 
-    /// `value`, `policy`, `top<k>` (e.g. `top4`) or `mix<weight>` (e.g. `mix0.5`).
+    /// `value`, `policy`, `top<k>` (e.g. `top4`), `mix<weight>` (e.g. `mix0.5`) or `parent<weight>`.
     fn from_str(s: &str) -> Result<Self, String> {
-        let bad = || format!("beam ranking '{s}' is not value, policy, top<k> or mix<weight>");
+        let bad = || format!("beam ranking '{s}' is not value, policy, top<k>, mix<weight> or parent<weight>");
+        let weight = |w: &str| w.parse().ok().filter(|w: &f32| w.is_finite() && *w >= 0.0);
         match s {
             "value" => Ok(Self::Value),
             "policy" => Ok(Self::Policy),
@@ -100,7 +171,9 @@ impl std::str::FromStr for BeamRanking {
                 if let Some(k) = s.strip_prefix("top") {
                     k.parse().ok().filter(|&k: &usize| k >= 1).map(Self::Top).ok_or_else(bad)
                 } else if let Some(w) = s.strip_prefix("mix") {
-                    w.parse().ok().filter(|w: &f32| w.is_finite() && *w >= 0.0).map(Self::Mix).ok_or_else(bad)
+                    weight(w).map(Self::Mix).ok_or_else(bad)
+                } else if let Some(w) = s.strip_prefix("parent") {
+                    weight(w).map(Self::Parent).ok_or_else(bad)
                 } else {
                     Err(bad())
                 }
@@ -116,6 +189,7 @@ impl fmt::Display for BeamRanking {
             Self::Policy => write!(f, "policy"),
             Self::Top(k) => write!(f, "top{k}"),
             Self::Mix(w) => write!(f, "mix{w}"),
+            Self::Parent(w) => write!(f, "parent{w}"),
         }
     }
 }
@@ -135,6 +209,13 @@ impl fmt::Display for BeamRanking {
 ///   the units of [`Self::value_score`]: a narrow beam where one cube stands out, up to `width`
 ///   where many look alike.
 ///
+/// `memory` is the number of latest steps whose new cubes a search remembers, to drop a cube it
+/// reaches again: `usize::MAX` (the default) remembers them all, so the search never walks in
+/// circles; `1` only drops a cube reached twice in the same step. A short memory keeps a wide
+/// beam's memory from growing with the length of the search, and must still cover the short
+/// loops (four times the same turn comes back after four steps): ranked by policy on random
+/// 4×4×4 cubes, 1 or 2 steps solved 2 of 100 where 8 steps and all solved 22.
+///
 /// `distance` is how the network's values measure the moves to solved (as in its training).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BeamSearch {
@@ -144,12 +225,13 @@ pub struct BeamSearch {
     pub mass: f32,
     pub margin: f32,
     pub max_evaluations: u64,
+    pub memory: usize,
     pub distance: Distance,
 }
 
 impl BeamSearch {
     /// `width` cubes per step by `ranking`, every move expanded, no margin, no evaluation limit,
-    /// for a network trained on values `0.9^(moves to solved)` (the cube's default).
+    /// every cube remembered, for a network trained on values `0.9^(moves to solved)` (the cube's default).
     pub const fn new(width: usize, ranking: BeamRanking, max_batch: usize) -> Self {
         Self {
             width,
@@ -158,16 +240,20 @@ impl BeamSearch {
             mass: 1.0,
             margin: f32::INFINITY,
             max_evaluations: u64::MAX,
+            memory: usize::MAX,
             distance: Distance::Discount(0.9),
         }
     }
 
     /// A network value as the beam weighs it against log-probabilities and margins: `ln value`
     /// for values `γ^(moves to solved)` (so `ln γ` per move), minus the moves to solved for a
-    /// linear distance (so `1` per move).
+    /// linear distance (so `1` per move). Of two bands, the lower continues below the least
+    /// value of the upper, by the logarithm of the worth a value stands for.
     fn value_score(&self, value: f32) -> f32 {
+        const LEAST: f32 = 1e-6;
         match self.distance {
-            Distance::Discount(_) => value.max(1e-6).ln(),
+            Distance::Bands(_) if value <= 0.0 => LEAST.ln() + (value + 1.0).max(LEAST).ln(),
+            Distance::Discount(_) | Distance::Bands(_) => value.max(LEAST).ln(),
             Distance::Linear { .. } => -self.distance.moves(value),
         }
     }
@@ -180,19 +266,20 @@ impl BeamSearch {
     fn log_score(&self, score: f32) -> f32 {
         match self.ranking {
             BeamRanking::Value | BeamRanking::Top(_) => self.value_score(score),
-            BeamRanking::Policy | BeamRanking::Mix(_) => score,
+            BeamRanking::Policy | BeamRanking::Mix(_) | BeamRanking::Parent(_) => score,
         }
     }
 }
 
 /// A cube of a beam: its stickers, the move that led to it, the log-probability of the path to
-/// it, and the log-probabilities of its next moves (all 0 when the ranking doesn't use the
-/// policy).
+/// it, the network's value of it, and the log-probabilities of its next moves (value 1 and
+/// log-probabilities 0 when the ranking doesn't use them).
 #[derive(Clone, Copy)]
 struct Node<const S: usize, const P: usize> {
     stickers: [u8; S],
     last: u8,
     log_p: f32,
+    value: f32,
     priors: [f32; P],
 }
 
@@ -203,7 +290,7 @@ struct Beam<const S: usize, const P: usize> {
     frontier: Vec<Node<S, P>>,
     /// Per step, per kept cube: its parent's index in the step before, and the move from there.
     levels: Vec<Vec<(u32, u8)>>,
-    seen: StickerSet<S>,
+    seen: SeenCubes,
     budget: usize,
     /// Cubes of this search the network has evaluated.
     evaluations: u64,
@@ -301,7 +388,7 @@ where
     E: BatchEvaluator<I, P, 1>,
 {
     let solved_stickers = C::solved();
-    let BeamSearch { width, ranking, max_batch, mass, margin, max_evaluations, .. } = search;
+    let BeamSearch { width, ranking, max_batch, mass, margin, max_evaluations, memory, .. } = search;
     let width = width.max(1);
     let mut net = Net::<C, E, I, P> {
         cube: std::marker::PhantomData,
@@ -323,10 +410,13 @@ where
         .map(|(i, t)| {
             let solved = t.stickers == solved_stickers;
             let priors = priors.get(i).copied().unwrap_or([0.0; P]);
+            let value = values.get(i).copied().unwrap_or(1.0);
+            let mut seen = SeenCubes::default();
+            seen.insert(&t.stickers);
             Beam {
-                frontier: vec![Node { stickers: t.stickers, last: NO_MOVE, log_p: 0.0, priors }],
+                frontier: vec![Node { stickers: t.stickers, last: NO_MOVE, log_p: 0.0, value, priors }],
                 levels: vec![vec![(u32::MAX, NO_MOVE)]],
-                seen: StickerSet::from_iter([t.stickers]),
+                seen,
                 budget: t.budget,
                 evaluations: u64::from(search.uses_priors()),
                 solved: solved.then(Vec::new),
@@ -349,6 +439,7 @@ where
                 beam.alive = false;
                 continue;
             }
+            beam.seen.start_step(memory);
             'expand: for (parent, node) in beam.frontier.iter().enumerate() {
                 moves.clear();
                 moves.extend((0..P as u8).filter(|&mv| node.last == NO_MOVE || mv != node.last ^ 1));
@@ -374,7 +465,7 @@ where
                         beam.alive = false;
                         break 'expand;
                     }
-                    if beam.seen.insert(stickers) {
+                    if beam.seen.insert(&stickers) {
                         let log_p = node.log_p + node.priors[mv as usize];
                         children.push(Child { beam: b, stickers, mv, parent: parent as u32, log_p });
                     }
@@ -383,18 +474,20 @@ where
         }
         children.retain(|c| beams[c.beam].alive);
 
-        // Rank the new cubes; the policy ranks them before any evaluation, the others after it.
-        if ranking != BeamRanking::Policy {
+        // Rank the new cubes: from their parents before any evaluation, or by their own values.
+        if !ranking.ranks_before_evaluating() {
             children.iter().for_each(|c| beams[c.beam].evaluations += 1);
         }
         values.clear();
         priors.clear();
-        if ranking == BeamRanking::Policy {
-            scores.clear();
+        scores.clear();
+        if let BeamRanking::Parent(weight) = ranking {
+            let parent_value = |c: &Child<S>| beams[c.beam].frontier[c.parent as usize].value;
+            scores.extend(children.iter().map(|c| search.value_score(parent_value(c)) + weight * c.log_p));
+        } else if ranking == BeamRanking::Policy {
             scores.extend(children.iter().map(|c| c.log_p));
         } else {
             net.evaluate(children.iter().map(|c| c.stickers), &mut values, &mut priors);
-            scores.clear();
             scores.extend(children.iter().zip(&values).map(|(c, &v)| match ranking {
                 BeamRanking::Mix(weight) => search.value_score(v) + weight * c.log_p,
                 _ => v,
@@ -421,24 +514,24 @@ where
             kept.extend(order);
             start = end;
         }
-        // The policy ranking evaluates only the cubes it keeps: their policies rank the next step.
-        let kept_priors: Vec<[f32; P]> = if ranking == BeamRanking::Policy {
+        // A ranking from the parents evaluates only the cubes it keeps: they rank the next step.
+        let (kept_values, kept_priors): (Vec<f32>, Vec<[f32; P]>) = if ranking.ranks_before_evaluating() {
             kept.iter().for_each(|&i| beams[children[i].beam].evaluations += 1);
             net.evaluate(kept.iter().map(|&i| children[i].stickers), &mut values, &mut priors);
-            std::mem::take(&mut priors)
+            (std::mem::take(&mut values), std::mem::take(&mut priors))
         } else if search.uses_priors() {
-            kept.iter().map(|&i| priors[i]).collect()
+            kept.iter().map(|&i| (values[i], priors[i])).unzip()
         } else {
-            vec![[0.0; P]; kept.len()]
+            (vec![1.0; kept.len()], vec![[0.0; P]; kept.len()])
         };
         for beam in beams.iter_mut().filter(|b| b.alive) {
             beam.frontier.clear();
             beam.levels.push(Vec::new());
         }
-        for (&i, &node_priors) in kept.iter().zip(&kept_priors) {
+        for ((&i, &value), &priors) in kept.iter().zip(&kept_values).zip(&kept_priors) {
             let c = &children[i];
             let beam = &mut beams[c.beam];
-            beam.frontier.push(Node { stickers: c.stickers, last: c.mv, log_p: c.log_p, priors: node_priors });
+            beam.frontier.push(Node { stickers: c.stickers, last: c.mv, log_p: c.log_p, value, priors });
             beam.levels.last_mut().expect("a level per step").push((c.parent, c.mv));
         }
         for (beam, &got) in beams.iter_mut().zip(&got_children) {
@@ -595,12 +688,45 @@ mod tests {
     }
 
     #[test]
+    fn a_short_memory_forgets_the_cubes_of_older_steps_and_still_solves() {
+        let mut seen = SeenCubes::default();
+        assert!(seen.insert(&[0u8; 4]), "the start");
+        for step in 1..=3u8 {
+            seen.start_step(2);
+            assert!(seen.insert(&[step; 4]) && !seen.insert(&[step; 4]));
+        }
+        // Steps 2 and 3 are remembered and the start is, step 1 is forgotten.
+        assert!(!seen.insert(&[0; 4]) && !seen.insert(&[2; 4]) && !seen.insert(&[3; 4]));
+        assert!(seen.insert(&[1; 4]));
+        // A search that remembers everything keeps no list of steps.
+        let mut all = SeenCubes::default();
+        (1..=3u8).for_each(|step| {
+            all.start_step(usize::MAX);
+            all.insert(&[step; 4]);
+        });
+        assert!(!all.insert(&[1; 4]) && all.steps.is_empty());
+
+        let mut rng = SmallRng::seed_from_u64(3);
+        let task = |d| BeamTask { stickers: RubiksState::scrambled(d, 0, &mut rng).stickers, budget: 10 };
+        let tasks: Vec<BeamTask<NUM_STICKERS>> = (1..=4).map(task).collect();
+        for memory in [1, 2, usize::MAX] {
+            let search = BeamSearch { memory, ..BeamSearch::new(64, BeamRanking::Policy, 1000) };
+            let (solved, _) = beam_solve::<RubiksCube, _, _, _, _>(&lookahead(), 0, &tasks, search);
+            for (task, moves) in tasks.iter().zip(&solved) {
+                let moves = moves.as_ref().unwrap_or_else(|| panic!("memory {memory} solves a short scramble"));
+                assert_eq!(replay(task.stickers, moves), SOLVED_STICKERS);
+            }
+        }
+    }
+
+    #[test]
     fn every_ranking_returns_valid_solutions_and_the_policy_needs_fewer_evaluations() {
         let mut rng = SmallRng::seed_from_u64(7);
         let tasks: Vec<BeamTask<NUM_STICKERS>> =
             (0..8).map(|i| BeamTask { stickers: RubiksState::scrambled(2 + i % 3, 0, &mut rng).stickers, budget: 10 }).collect();
         let mut evaluations = Vec::new();
-        for ranking in [BeamRanking::Value, BeamRanking::Policy, BeamRanking::Top(4), BeamRanking::Mix(0.5)] {
+        let parent = BeamRanking::Parent(0.5);
+        for ranking in [BeamRanking::Value, BeamRanking::Policy, BeamRanking::Top(4), BeamRanking::Mix(0.5), parent] {
             let (solved, n) = beam_solve::<RubiksCube, _, _, _, _>(&lookahead(), 0, &tasks, BeamSearch::new(64, ranking, 1000));
             for (task, moves) in tasks.iter().zip(&solved) {
                 let moves = moves.as_ref().unwrap_or_else(|| panic!("{ranking} solves a short scramble"));
@@ -610,6 +736,8 @@ mod tests {
         }
         // The policy ranking evaluates only the cubes it keeps, `top4` 4 of 11 moves per cube.
         assert!(evaluations[1] < evaluations[0] / 2 && evaluations[2] < evaluations[0] / 2, "{evaluations:?}");
+        // Ranking by the parent's value evaluates only the kept cubes too.
+        assert!(evaluations[4] < evaluations[0] / 2, "{evaluations:?}");
     }
 
     #[test]
@@ -650,11 +778,22 @@ mod tests {
     }
 
     #[test]
+    fn of_two_bands_the_beam_ranks_every_way_to_solved_above_every_tidy_cube() {
+        let search = BeamSearch { distance: Distance::Bands(0.9), ..BeamSearch::new(16, BeamRanking::Value, 0) };
+        let scores = [-1.0, -0.9, -0.1, 0.0, 1e-4, 0.3, 1.0].map(|value| search.value_score(value));
+        assert!(scores.is_sorted_by(|a, b| a <= b) && scores.iter().all(|score| score.is_finite()), "{scores:?}");
+        assert!(scores[2] < scores[4], "the tidiest cube without a way lies below the farthest with one");
+        // Within the upper band as the discount ranks: `ln γ` per move.
+        let step = search.value_score(Distance::Bands(0.9).value(4)) - search.value_score(Distance::Bands(0.9).value(5));
+        assert!((step + 0.9f32.ln()).abs() < 1e-5);
+    }
+
+    #[test]
     fn rankings_parse_and_print() {
-        for s in ["value", "policy", "top4", "mix0.5"] {
+        for s in ["value", "policy", "top4", "mix0.5", "parent0.5"] {
             assert_eq!(s.parse::<BeamRanking>().map(|r| r.to_string()), Ok(s.to_string()));
         }
-        for s in ["", "top0", "mix-1", "values"] {
+        for s in ["", "top0", "mix-1", "parent", "values"] {
             assert!(s.parse::<BeamRanking>().is_err(), "{s}");
         }
     }

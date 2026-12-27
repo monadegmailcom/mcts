@@ -21,6 +21,16 @@
 //!
 //! Moves are numbered face by face (`U D L R F B`), outer layer first (a middle layer is counted
 //! from `U`, `R` or `F`), each clockwise then counter-clockwise: move `m`'s inverse is `m ^ 1`.
+//!
+//! ### Tidiness
+//! How much of a cube looks in order, without knowing how cubes are solved: two bricks side by
+//! side fit when the stickers they show on each face they share have one colour, and a cube's
+//! tidiness is the share of its pairs of neighbours that fit ([`CubeTables::tidiness`]; 12, 48,
+//! 108 pairs on the 2-, 3- and 4-cube). Only the solved cube has all of them, but tidiness is no
+//! distance: two corners twisted in place leave 42 of the 3×3×3's 48 pairs, 14 turns from solved,
+//! and every turn from there loses some. A tidy-up game ([`StickerCube::tidy_game`]) therefore
+//! scores it below any way to the solved cube: a cube left unsolved is worth its tidiness minus
+//! 1, in the lower band of [`Distance::Bands`](crate::mcts::Distance::Bands).
 
 use std::cmp::Ordering;
 use std::fmt;
@@ -87,8 +97,23 @@ fn rotate_cw(v: [i8; 3], axis: [i8; 3]) -> [i8; 3] {
     ]
 }
 
+/// The `n`-cube's pairs of bricks side by side: for each, the stickers the two show on every face
+/// they share.
+fn neighbours(n: usize) -> Vec<Vec<(u16, u16)>> {
+    let mut pairs = std::collections::BTreeMap::<([i8; 3], [i8; 3]), Vec<(u16, u16)>>::new();
+    for index in 0..6 * n * n {
+        let (pos, normal) = sticker_geometry(n, index);
+        for axis in (0..3).filter(|&a| normal[a] == 0 && pos[a] < n as i8 - 1) {
+            let mut next = pos;
+            next[axis] += 2;
+            pairs.entry((pos, next)).or_default().push((index as u16, sticker_index(n, next, normal) as u16));
+        }
+    }
+    pairs.into_values().collect()
+}
+
 /// An `n`-cube's moves: each one's face, depth (0: the face's own layer) and gather permutation
-/// (`next[i] = current[perm[i]]`).
+/// (`next[i] = current[perm[i]]`); and its bricks side by side.
 pub struct CubeTables {
     pub n: usize,
     pub layers: Vec<(usize, usize)>,
@@ -96,6 +121,8 @@ pub struct CubeTables {
     /// never turn otherwise.
     pub free: Vec<u8>,
     perms: Vec<Vec<u16>>,
+    /// For every two bricks side by side, their stickers on each face both show, paired.
+    neighbours: Vec<Vec<(u16, u16)>>,
 }
 
 impl CubeTables {
@@ -130,7 +157,7 @@ impl CubeTables {
             perms.push(ccw);
         }
         let free = (0..layers.len()).filter(|&l| !fixed(layers[l].0, layers[l].1)).flat_map(|l| [2 * l as u8, 2 * l as u8 + 1]).collect();
-        Self { n, layers, free, perms }
+        Self { n, layers, free, perms, neighbours: neighbours(n) }
     }
 
     /// The tables of the `n`-cube with [`move_count`]`(n)` moves, built on first use.
@@ -148,6 +175,23 @@ impl CubeTables {
 
     pub fn moves(&self) -> usize {
         self.perms.len()
+    }
+
+    /// The pairs of neighbouring bricks of `stickers` that fit, of [`Self::pairs`] (see the
+    /// module's notes on tidiness).
+    pub fn fitting_pairs<const S: usize>(&self, stickers: &[u8; S]) -> usize {
+        let fits = |pair: &&Vec<(u16, u16)>| pair.iter().all(|&(a, b)| stickers[a as usize] == stickers[b as usize]);
+        self.neighbours.iter().filter(fits).count()
+    }
+
+    /// The pairs of neighbouring bricks.
+    pub fn pairs(&self) -> usize {
+        self.neighbours.len()
+    }
+
+    /// The share of the pairs of neighbouring bricks of `stickers` that fit: `1` when solved.
+    pub fn tidiness<const S: usize>(&self, stickers: &[u8; S]) -> f32 {
+        self.fitting_pairs(stickers) as f32 / self.pairs() as f32
     }
 
     /// `stickers` after move `mv`.
@@ -294,6 +338,16 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
     /// A game on the cube `stickers` with `budget` moves left and every move allowed next.
     fn game(stickers: [u8; S], budget: usize) -> Game<Self, 1>;
 
+    /// [`Self::game`] as a tidy-up game: a cube short of solved is worth its tidiness minus 1
+    /// instead of nothing, at every move and when the moves run out
+    /// ([`GameRules::standing`](crate::game::GameRules::standing)).
+    fn tidy_game(stickers: [u8; S], budget: usize) -> Game<Self, 1>;
+
+    /// The share of the cube's pairs of neighbouring bricks that fit ([`CubeTables::tidiness`]).
+    fn tidiness(stickers: &[u8; S]) -> f32 {
+        CubeTables::get(Self::SIZE).tidiness(stickers)
+    }
+
     /// The network input of the cube `stickers`: one-hot colours, sticker by sticker (`I = 6 S`),
     /// unless the cube has another.
     fn encode_stickers(stickers: &[u8; S], out: &mut [f32; I]) {
@@ -301,6 +355,11 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
         for (i, &color) in stickers.iter().enumerate() {
             out[i * 6 + color as usize] = 1.0;
         }
+    }
+
+    /// The cube a network input of [`Self::encode_stickers`] shows.
+    fn decode_stickers(input: &[f32; I]) -> [u8; S] {
+        std::array::from_fn(|i| (0..6).find(|&color| input[i * 6 + color] > 0.5).expect("one colour per sticker") as u8)
     }
 
     /// The solved cube after `depth` random quarter turns, never undoing the last one nor turning
@@ -358,12 +417,14 @@ pub fn cube2_distances() -> std::collections::HashMap<[u8; 24], u8> {
 /// No move played yet.
 pub const NO_MOVE: u8 = u8::MAX;
 
-/// A position of the `N`-cube: its stickers, the moves left, and the last move (not undone next).
+/// A position of the `N`-cube: its stickers, the moves left, the last move (not undone next), and
+/// whether the game is a tidy-up game ([`StickerCube::tidy_game`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct NCubeState<const S: usize> {
     pub stickers: [u8; S],
     pub remaining_steps: u16,
     pub last_move: u8,
+    pub tidy: bool,
 }
 
 /// The numbers of moves the `n`-cube can have, the usual one first: `6 n` with every layer
@@ -446,6 +507,7 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize> GameRules<1
             stickers: Self::turn(&state.stickers, mv),
             remaining_steps: state.remaining_steps - 1,
             last_move: mv,
+            tidy: state.tidy,
         }
     }
 
@@ -453,10 +515,14 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize> GameRules<1
         if state.stickers == Self::solved() {
             GameStatus::Terminal([1.0])
         } else if state.remaining_steps == 0 {
-            GameStatus::Terminal([0.0])
+            GameStatus::Terminal([Self::standing(state).unwrap_or(0.0)])
         } else {
             GameStatus::Ongoing
         }
+    }
+
+    fn standing(state: &Self::State) -> Option<f32> {
+        state.tidy.then(|| Self::tables().tidiness(&state.stickers) - 1.0)
     }
 }
 
@@ -527,7 +593,12 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize> StickerCube
 
     fn game(stickers: [u8; S], budget: usize) -> Game<Self, 1> {
         let remaining_steps = budget.min(u16::MAX as usize) as u16;
-        Game::new(PlayerIndex::P0, NCubeState { stickers, remaining_steps, last_move: NO_MOVE })
+        Game::new(PlayerIndex::P0, NCubeState { stickers, remaining_steps, last_move: NO_MOVE, tidy: false })
+    }
+
+    fn tidy_game(stickers: [u8; S], budget: usize) -> Game<Self, 1> {
+        let classic = Self::game(stickers, budget);
+        Game::new(PlayerIndex::P0, NCubeState { tidy: true, ..*classic.state() })
     }
 }
 
@@ -624,6 +695,39 @@ mod tests {
         let solved = Cube4::game(Cube4::solved(), 5);
         assert!(matches!(Cube4::status(solved.state(), PlayerIndex::P0), GameStatus::Terminal([1.0])));
         assert_eq!(Cube4::valid_moves(solved.state(), PlayerIndex::P0).count(), 0);
+    }
+
+    #[test]
+    fn only_the_solved_cube_has_every_pair_of_neighbours_fitting() {
+        assert_eq!([2, 3, 4, 5].map(|n| CubeTables::get(n).pairs()), [12, 48, 108, 192]);
+        assert_eq!(Cube2::tidiness(&Cube2::solved()), 1.0);
+        assert_eq!(Cube4::tidiness(&Cube4::solved()), 1.0);
+        let fitting = |moves: &str| {
+            let moves = SliceCube3::parse_moves(moves).unwrap();
+            let turned = moves.iter().fold(SliceCube3::solved(), |s, &mv| SliceCube3::turn(&s, mv));
+            (CubeTables::get(3).fitting_pairs(&turned), turned)
+        };
+        assert_eq!(fitting("").0, 48);
+        assert_eq!(fitting("R").0, 40);
+        assert_eq!(fitting("2R").0, 32);
+        // Two corners twisted in place, 14 turns from solved: tidier than one face turn away,
+        // and every turn makes it less tidy.
+        let (twisted, cube) = fitting("R U R' U' R U R' U' D U R U' R' U R U' R' D'");
+        assert_eq!(twisted, 42);
+        assert!((0..18).all(|mv| CubeTables::get(3).fitting_pairs(&SliceCube3::turn(&cube, mv)) < 42));
+    }
+
+    #[test]
+    fn a_tidy_up_game_is_worth_its_tidiness_short_of_solved() {
+        let [u, back, d] = ["U", "U'", "D"].map(|name| SliceCube3::parse_moves(name).unwrap()[0]);
+        let turned = SliceCube3::turn(&SliceCube3::solved(), u);
+        let (classic, tidy) = (SliceCube3::game(turned, 1), SliceCube3::tidy_game(turned, 1));
+        assert_eq!(SliceCube3::standing(classic.state()), None);
+        assert_eq!(SliceCube3::standing(tidy.state()), Some(40.0 / 48.0 - 1.0));
+        let payoff = |game: Game<SliceCube3, 1>| game.status().payoffs();
+        // Out of moves: nothing, or the tidiness minus 1; solved: 1 either way.
+        assert_eq!((payoff(classic.apply(d)), payoff(tidy.apply(d))), (Some([0.0]), Some([32.0 / 48.0 - 1.0])));
+        assert_eq!((payoff(classic.apply(back)), payoff(tidy.apply(back))), (Some([1.0]), Some([1.0])));
     }
 
     /// The 2×2×2's size and longest optimal solution are known: 3,674,160 positions, 14 quarter turns.

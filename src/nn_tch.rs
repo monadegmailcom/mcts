@@ -68,6 +68,9 @@ fn linear(p: nn::Path, i: usize, o: usize) -> nn::Linear {
 }
 
 /// Final policy/value layer, zero-initialized like `crate::nn::linear_zero`.
+/// The bias of the value head's last layer, by the end of its name in a [`nn::VarStore`].
+const VALUE_BIAS: &str = "value_fc2.bias";
+
 fn linear_zero(p: nn::Path, i: usize, o: usize) -> nn::Linear {
     let cfg = nn::LinearConfig {
         ws_init: nn::Init::Const(0.0),
@@ -657,6 +660,15 @@ impl TchTrainer {
 
     pub fn shared_model(&self) -> SharedModel {
         Arc::clone(&self.model)
+    }
+
+    /// See [`crate::training::AlphaZeroTrainer::set_value_bias`].
+    pub fn set_value_bias(&mut self, bias: f64) {
+        let m = lock(&self.model);
+        let _mps = mps_guard(m.device);
+        let variables = [&m.vs, &self.ewa.vs].into_iter().flat_map(nn::VarStore::variables);
+        let biases = variables.filter(|(name, _)| name.ends_with(VALUE_BIAS));
+        tch::no_grad(|| biases.for_each(|(_, mut value_bias)| drop(value_bias.fill_(bias))));
     }
 
     pub fn set_learning_rate(&mut self, lr: f64) {

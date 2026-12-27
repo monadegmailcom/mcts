@@ -178,6 +178,15 @@ pub trait GameRules<const N: usize>: Sized {
 
     /// Evaluates whether `(state, current_player)` is `Ongoing` or `Terminal([f32; N])`.
     fn status(state: &Self::State, current_player: PlayerIndex<N>) -> GameStatus<N>;
+
+    /// The least `state` is worth to the player whatever follows, in a one-player game that has
+    /// such a value: a puzzle scored by the best state it passes through has every state's own
+    /// score in hand. `None` (the default) where only the end decides. Neither the network values of a
+    /// search nor the value targets of self-play fall below it.
+    #[inline]
+    fn standing(_state: &Self::State) -> Option<f32> {
+        None
+    }
 }
 
 /// Pairs the active `PlayerIndex<N>` with `R::State` (port of C++ `Game<MoveT, StateT>`).

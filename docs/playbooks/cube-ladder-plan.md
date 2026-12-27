@@ -844,3 +844,754 @@ goes to the smaller cubes. The 2×2×2 was solved from epoch 2 on (100 of 100 at
 the solutions shortest at width 64). The 3×3×3 had only 290,000 positions and solved 4 of 300.
 One run; after epoch 2 a test and the benchmarks ran beside it, so its times from there are not
 comparable, its positions are.
+
+## 14. Why the 4×4×4 stays at a score of 11 (night of Dec 25)
+
+Status: **findings of one night on the Mac**, after the joint run was stopped (§13). Code of this
+section is not committed.
+
+### What the run trained on
+
+From the last 60 iterations of `cube234` (35,400 games of the 4×4×4, 3.76M positions):
+
+| Where the 4×4×4's positions came from | Share |
+|---|---|
+| Solved rounds 1–10, which the network solves in 90–100% of the games | 49.5% |
+| Failed rounds: every game ends with one, at its full budget of `2n + 10` moves, each position with the value label 0 | 32.4% |
+| Solved rounds 11 and deeper | 18.1% (round 14 and deeper: 1.8%) |
+| Beam solutions (not in the 100% above) | 0.4% more: about 260 positions per iteration beside 62,700 |
+
+- **A game climbs from round 1** (`first_round=1` in `cube-joint`), so half the data repeats what
+  is known, and a deep round is reached only by the games that solved all before it: round 13
+  by 46%, round 16 by 2.5%, round 19 by 2 games of 35,400.
+- **From round 12 on the label 0 outnumbers the solved positions** (round 13: 278,000 against
+  122,000; round 15: 100,000 against 14,000). The run had `fail_values=1`; run 7, the 3×3×3 that
+  worked, had `fail_values=0` and 8% beam positions (`vertex/cube-train-beam.yaml`), because the
+  label 0 and the beam's positive labels for the same kind of cube fight (`docs/vertex-ai.md`).
+  Both were left out of `cube-joint` when it was written.
+- **Nothing is ever labelled beyond depth 17:** the beam phase works the 8 depths from 9 or 10.
+- **The beam cannot carry it:** 15–30 solved cubes per iteration. When the test of Dec 24 raised
+  it to 15–39% by copies, with the label 0 still in force, every measure fell.
+- **The score is a chained product:** solve rates of 81%, 68% and 53% at rounds 11–13 already
+  give 11.3. It is no wall at depth 11; the solve rate falls off steadily from round 9 to 16.
+
+### What the network learned from it
+
+`fit_scrambles cube=4 model=cube234_final.safetensors minutes=0` on fresh scrambles (512 per
+depth): how often the likeliest move undoes the last turn, and the mean value in moves.
+
+| Scramble turns | 4 | 8 | 12 | 16 | 20 | 30 | 40 | 60 |
+|---|---|---|---|---|---|---|---|---|
+| Undoes the last turn (chance: 4%) | 81% | 66% | 37% | 19% | 18% | 8% | 5% | 5% |
+| Mean value, in moves at γ 0.955 | 4 | 20 | 39 | 57 | 74 | 100 | 120 | 140 |
+
+The value is not a distance: it is the distance times the chance that the run's own search
+solves the cube, so it collapses right behind the frontier (12 turns are valued like 39 moves).
+The policy knows the way back for about 8 turns. (The undo move is not a fair yardstick for this
+network: it was never trained on it, and another good move counts as a miss. The beam tests below
+are the comparison.)
+
+### What published solvers do (search of Dec 25, sources in the session's report)
+
+- **None needs a solved game to make a label.** DeepCubeA: one-step Bellman targets on cubes
+  scrambled 1–30 times, 10 billion examples. EfficientCube: the policy predicts the last scramble
+  move, scrambles of 26 (the 3×3×3's diameter). CayleyPy (the only one with results on the
+  4×4×4 and 5×5×5 besides a 2026 flow-network paper): the network regresses the number of steps
+  of a random walk from solved, up to 45 on the 4×4×4.
+- **The beam is the lever on big cubes:** CayleyPy calls the beam width its most important
+  parameter and solves the 4×4×4 with widths of 2^18 to 2^24 (ranking by value); the flow-network
+  paper, ranking by policy, reports 74% at 2^9 and all from 2^12. Our tests used 32 to 1024.
+- **A wall near 11 is reported for the 3×3×3 too** (FrugalCube, Dec 2026): the top move is right
+  for 98% of scrambles up to 9 turns, 72% at 12, 45% at 16, and more data, a bigger network and
+  exact labels did not move it; the wide beam crosses the gap. The same paper reports that
+  search labels (expert iteration) lose to scramble labels at equal time, a search label
+  costing about a thousand times as much.
+- A random 4×4×4 is estimated at about 48 quarter turns from solved in our 18 free turns (not
+  proven); best known solutions are 46–49 moves. The 3×3×3: 26 at most, 21 typically.
+
+So the 3×3×3 worked with our recipe because a network good for 10 turns and a beam of a few
+hundred cover its 21; the 4×4×4 needs labels out to about 45 turns and a far wider beam, and our
+training gives labels only where its own search succeeds.
+
+### The test: the 4×4×4 trained on scrambles alone
+
+`examples/fit_scrambles.rs` trains the same brick network without any search: every position is a
+fresh scramble of 1–50 of the 18 free turns (length drawn evenly), the policy target is the move
+that undoes the last turn, the value target `γ^length` (γ 0.955). Learning rate 0.001, batch 512,
+on the Mac 40,000 positions per second (144M an hour; the pod's self-play made 3.4M an hour).
+
+Solved of 100, on the cubes of §13 (`bench_rubiks seed=2`, free turns, the solver with 24 turns):
+
+| Test | Pod network (22.6 h) | Scrambles, 15 min | 30 min | 75 min (181M positions) | Pod network + 30 min of scrambles |
+|---|---|---|---|---|---|
+| 16 turns, width 256, mix 0.4 | 61 | 38 | 45 | 68 | 66 |
+| 16 turns, width 2048, policy | 57 | 50 | 63 | 86 | 79 |
+| 20 turns, width 256, mix 0.4 | 18 | 17 | 24 | 47 | 39 |
+| 20 turns, width 2048, policy | 17 | 24 | 36 | 59 | 61 |
+| 30 turns, width 2048, policy | 0 | 0 | 0 | 12 | 6 |
+| Random (100 turns), width 2048, policy | 0 | – | – | 16 | 0 |
+| Random, width 4096, policy | – | – | – | 24 | – |
+
+- **75 minutes on the Mac beat the pod run** from 20 turns on (16 turns at width 256 is a tie),
+  and solved the first random 4×4×4 cubes of this project; the gain had not levelled off
+  (15 → 30 → 75 minutes).
+- **The data was the limit for getting off zero:** it is the same BrickNet of 3.3M weights.
+  Whether this network reaches all random cubes at a width a phone can run (24 of 100 at 4096)
+  is open; the single move did not get much better (see the MCTS score below), the beam did.
+- **The pod network is a head start of roughly half an hour of this training,** not more: with 30
+  minutes on top it lies between the 30- and 75-minute networks, and solves no random cube.
+- **How often the top move undoes the last turn** (pod network → 75 minutes of scrambles): 8
+  turns 66 → 76%, 12 turns 37 → 62%, 16 turns 19 → 45%, 20 turns 18 → 37%, 30 turns 8 → 17%.
+  The value is now a distance (16 turns valued as 17.9 moves, 30 as 30.9, 50 as 36.9).
+- **The MCTS score does not show it:** MCTS with 200 simulations on 32 cubes per depth scores
+  9.02 ± 0.30 with the pod network and 8.45 ± 0.24 with the scramble network. The narrow search
+  is limited by the single move; the beam is what turns the network into a solver.
+- One run per column, 100 cubes per cell (± 5 to 10). A beam of width 16,384 by policy did not
+  finish in four hours and width 4096 took 5.5 times as long as 2048 for twice the evaluations.
+  The cause was memory, not the search (see "The beam's width and its memory" below).
+
+### More scramble training, and the 2×2×2 against exact distances
+
+Three more hours on the Mac from the 75-minute network (141M positions an hour), solved of 100
+at width 2048 by policy:
+
+| Scramble training in all | 20 turns | 30 turns | Random cubes |
+|---|---|---|---|
+| 75 min (181M positions) | 59 | 12 | 16 |
+| 135 min (323M) | 68 | 18 | 18 |
+| 195 min (463M) | 75 | 17 | 20 |
+| 255 min (605M) | 76 | 26 | 22 |
+
+Still rising, but slowly: about 2 random cubes per hour, each step within the noise. The share
+of top moves that undo the last turn has stopped (16 turns 45 → 48%, 30 turns 17 → 21%). More of
+the same data will not make this network a solver at width 2048; the next tests are the
+network's size and the beam's width.
+
+**Is it more than a guesser of scramble moves?** The 2×2×2, brick network from scratch, 10
+minutes of scrambles of 1–14 turns (30M positions, γ 0.9), on the 1000 positions of the 2×2×2
+guard (`optimal_cube2`, mix 0.4):
+
+| Network | Trained | Width 1: solved, moves | Width 8: shortest | Width 64: shortest | Value: mean error, pairs ordered right |
+|---|---|---|---|---|---|
+| `cube2_pilot` (stickers, MCTS) | 60 min self-play | 97.8%, 18.7 | 56.1% | 88.7% | 1.26 moves, 56.3% |
+| `cube234_final` (bricks, MCTS, joint) | 22.6 h on the pod | 97.4%, 19.3 | 53.4% | 86.9% | 1.24 moves, 52.8% |
+| Scrambles only (bricks) | 10 min on the Mac | **100%, 13.9** | **83.5%** | **98.3%** | 0.99 moves, 63.9% |
+
+(The shortest solution has 10.65 moves on average.) With no beam to repair a wrong step, the
+scramble network solves every position and in 5 moves fewer; its values order the true
+distances better. So it learns distances, not the scramble. The 2×2×2 is the easy case: its
+scrambles cover the whole puzzle (diameter 14).
+
+### The beam's width and its memory (Dec 25, afternoon)
+
+**Why the wide beam hung.** A search kept every cube it had seen with all 96 stickers, to drop
+a cube it reaches again. `bench_rubiks` runs 10 searches at once; at width 16,384 each sees up
+to 28 million cubes in 100 steps, together far more than the Mac's 16 GB. `rubiks_beam.rs` now
+keeps a 64-bit hash per cube (`SeenCubes`), and the old results came back exactly (26 at 30
+turns, 22 on random cubes, the same evaluations). Afterwards the hash itself was made stronger
+as a precaution (it folds a 128-bit product per 8 stickers, so that every sticker reaches every
+bit); with it every row with all cubes remembered came back once more with the same numbers
+(26 at 30 turns; 22, 64 and 85 on random cubes at widths 2048, 8192 and 16,384). Only the
+`parent` rows below ran with the first hash alone.
+
+**Width**, `s4_long3` (the small network after 255 minutes of scrambles), random cubes, ranking
+by policy, 100 cubes, 10 at a time:
+
+| Width | Solved of 100 | Evaluations per cube | Moves of a solution | Seconds per cube | Peak memory |
+|---|---|---|---|---|---|
+| 2048 | 22 | 195k | 87.8 | 1.1 | 1.8 GB |
+| 4096 | 36 | 382k | 87.2 | 2.1 | 2.9 GB |
+| 8192 | 64 | 725k | 86.1 | 4.0 | 5.4 GB |
+| 16,384 | 85 | 1.35M | 83.0 | 7.5 | 6.3 GB |
+
+(Seconds: the run's wall time over its 100 cubes, 10 searched at once on the Mac.) Each
+doubling of the width adds 14 to 28 cubes at twice the evaluations, and the curve has not bent
+yet at 16,384. This is what the published solvers report too (beams of 2^12 to 2^24): the
+network that looked stuck at 22 solves 85 of 100 random 4×4×4 cubes with 1.35M evaluations each.
+
+The solutions are long: 83 to 88 moves where a random cube is estimated at about 48, and 60
+moves for scrambles of 30 turns (limit 70). The search stops after 100 steps, and this limit is
+what many unsolved cubes ran into. The same cubes with a limit of 200 (`budget_max=200`):
+
+| Width | Limit 100 | Limit 200 | Evaluations per cube | Moves of a solution | Peak memory |
+|---|---|---|---|---|---|
+| 2048 | 22 | 51 | 315k | 113.8 | 2.4 GB |
+| 4096 | 36 | 69 | 547k | 107.3 | 4.4 GB |
+| 8192, 16 steps remembered | 64 (61 with 8 steps) | 89 | 869k | 97.7 | 2.7 GB |
+
+So part of the width curve above was "wide enough to finish within 100 moves": a wider beam
+finds shorter solutions. With room for 200 moves, width 4096 (the phone app's cap) solves 69 of
+100 and width 8192 solves 89 for 869k evaluations, fewer than the 1.35M of width 16,384 at
+limit 100 (85). The solutions are about twice as long as the estimated shortest ones. The
+tables of scrambles of 30 turns (limit 70) were under the same kind of limit; not rerun.
+
+**How long to remember** (`memory<n>`: the cubes of the latest n steps), width 2048, random
+cubes:
+
+| Steps remembered | Solved of 100 | Peak memory |
+|---|---|---|
+| all | 22 | 1.8 GB |
+| 8 | 22 | 0.63 GB |
+| 5 | 18 | 0.51 GB |
+| 2 | 2 | 0.53 GB |
+| 1 (only the same step) | 2 | 0.42 GB |
+
+The expectation "a path back to an old cube ranks last anyway" was wrong for short loops:
+without memory the beam fills with cubes from a few steps back. Eight steps are close to all:
+
+| Width | All remembered | 16 steps | 8 steps |
+|---|---|---|---|
+| 2048 | 22, 1.8 GB | – | 22, 0.63 GB |
+| 8192 | 64, 5.4 GB | – | 61, 1.8 GB |
+| 16,384 | 85, 6.3 GB | 84, 4.7 GB | 81, 3.0 GB |
+
+Three and four cubes fewer at the wide beams are each inside the noise of 100 cubes, but both
+point the same way, and 16 steps lie between (84), so a short memory seems to cost a few cubes
+at wide beams: half the memory for about four cubes of 100. The memory then no longer grows
+with the length of the search, which is what bigger cubes need. The default stays "all". (All
+of these are the whole process with 10 searches at once.) Ranked by value at 16 turns and width
+256 the memory made no difference (80, 80 and 78 of 100 for all, 8 and 1 steps); that is
+one easy case, not a test of the value ranking on long searches.
+
+**The parent's value in the ranking** (`parent<w>`: `ln value(parent) + w × Σ ln p`, no extra
+evaluations), width 2048:
+
+| Ranking | 30 turns | Random cubes |
+|---|---|---|
+| policy | 26 | 22 |
+| parent 0.3 | 28 | 21 |
+| parent 0.1 | 33 | 21 |
+| parent 0.03 | 26 | 7 |
+
+No gain on random cubes; a heavy value weight hurts, since the value flattens beyond 30 turns.
+
+### A bigger network (Dec 25, afternoon)
+
+BrickNet with 6 blocks of 1024 and 64 mixtures (`blocks=6 width=1024 filters=64`; the small one
+has 4 blocks of 512 and 32 mixtures), from scratch on scrambles of 1–50, 75 minutes on the Mac.
+It trains at 0.70M positions a minute against 2.4M. Solved of 100 at width 2048 by policy:
+
+| Training time | Small: positions | 20 turns | 30 turns | Random | Big: positions | 20 turns | 30 turns | Random |
+|---|---|---|---|---|---|---|---|---|
+| 15 min | 36M | 24 | 0 | – | 10M | 18 | 0 | 0 |
+| 30 min | 72M | 36 | 0 | – | 21M | 22 | 1 | 0 |
+| 75 min | 181M | 59 | 12 | 16 | 52M | 47 | 3 | 7 |
+
+- **At equal time the big network is behind, at equal positions ahead:** its 52M positions are
+  the small network's 22 minutes, which lie between 24 and 36 at 20 turns.
+- **It had not levelled off:** the policy loss and the share of top moves undoing the last turn
+  were still rising at the end (16 turns 44%, 20 turns 38%, 30 turns 18–20%: the small
+  network's level after 75 minutes, on 3.5 times fewer positions).
+- So whether the network's size is the limit was open; the run went on for three more hours.
+
+Continued to 255 minutes (`s4_big2`, snapshots every hour), against the small network's rows
+from above:
+
+| Training time | Small: positions | 20 turns | 30 turns | Random | Big: positions | 20 turns | 30 turns | Random |
+|---|---|---|---|---|---|---|---|---|
+| 135 min | 323M | 68 | 18 | 18 | 95M | 74 | 7 | 11 |
+| 195 min | 463M | 75 | 17 | 20 | 138M | 76 | 14 | 24 |
+| 255 min | 605M | 76 | 26 | 22 | 181M | 76 | 18 | 29 |
+| 255 min, width 8192 | | | | 64 | | | | 60 |
+
+- **At equal time the two are level** (76 against 76, 18 against 26, 29 against 22, 60 against
+  64 at width 8192: the differences go both ways and are inside the noise).
+- **At equal positions (181M) the big one is clearly ahead:** 76 / 18 / 29 against 59 / 12 / 16.
+  It learns more from each position and pays for it with 3.4 times the time per position.
+- **It was still rising faster at the end** (random cubes 11 → 24 → 29 over the last two hours,
+  the small one 18 → 20 → 22), so it may overtake with more time; not shown yet.
+- **A search costs three times as long** with it: 1202 s against 396 s for the 100 random cubes at
+  width 8192, the same evaluations.
+- **The share of top moves that undo the last turn ends at the same level in both** (16 turns
+  45–47%, 30 turns 19–20%). A guess, not tested: that is a ceiling of the label, since at 16
+  turns and more several last turns are equally plausible for the same cube. The share is not
+  what the beam lives on either: at equal positions the big network has the same share and
+  solves more.
+
+So after 255 minutes on the Mac the bigger network bought nothing; its trend is the better one,
+and beyond that it is undecided. What moved the result today were the beam's width and its move
+limit (22 → 89 with the same small network). For a phone, the small network is the better
+choice so far: the big one needs three times as long per search for the same cubes.
+
+### MCTS training against scramble training, on the same beams (read on Dec 26)
+
+No new runs: the rows of this section and of §13 side by side, with the cost of a search. 100
+cubes per cell, the same cubes for both networks.
+
+**4×4×4**, the pod network (`cube234_final`: MCTS with beam labels, 22.6 hours on the pod) against
+scramble networks (`s4_scratch`: 75 minutes on the Mac; `s4_long3`: 255 minutes). Solved of 100,
+evaluations per cube, moves of a solution:
+
+| Test | Pod network (MCTS) | Scrambles, 75 min | Scrambles, 255 min |
+|---|---|---|---|
+| 16 turns, width 256, policy | 26 · 9k · 22.7 | 58 · 7k · 19.7 | – |
+| 16 turns, width 256, mix 0.4 | 61 · 136k · 18.8 | 68 · 134k · 19.6 | – |
+| 16 turns, width 2048, policy | 57 · 60k · 24.0 | 86 · 43k · 20.7 | – |
+| 20 turns, width 256, policy | 5 · 12k · 25.6 | 43 · 10k · 29.7 | – |
+| 20 turns, width 256, mix 0.4 | 18 · 235k · 23.3 | 47 · 213k · 29.8 | – |
+| 20 turns, width 2048, policy | 17 · 92k · 31.1 | 59 · 72k · 28.7 | 76 · 67k · 30.3 |
+| 30 turns, width 2048, policy | 0 | 12 · 137k · 59.2 | 26 · 134k · 59.8 |
+| Random, width 2048, policy | 0 | 16 · 198k · 91.8 | 22 · 195k · 87.8 |
+| MCTS alone, 200 simulations: score | 9.02 ± 0.30 | 8.45 ± 0.24 | – |
+
+**2×2×2**: the table under "More scramble training" above (10 minutes of scrambles: 100% solved
+at width 1 in 13.9 moves, 83.5% shortest at width 8; both MCTS networks: 97–98% in 19 moves,
+53–56% shortest).
+
+- **On every beam the scramble network is the stronger one**, most clearly where the beam ranks
+  by policy alone; where the ranking leans on the value (mix 0.4 at 16 turns) the two are
+  close. Each at its best ranking: the pod network's mix 0.4 at width 256 (61 at 136k
+  evaluations, 18 at 235k) against the scramble network's policy at width 2048 (86 at 43k, 59 at
+  72k). In MCTS itself the two are level within the noise (0.57 apart, 1.5 standard errors).
+- **This does not show that MCTS training cannot learn the 4×4×4.** The pod run was the one
+  configuration of §13, with `first_round=1`, `fail_values=1` and 0.4% beam positions, all three
+  mistakes of its setup (see "What the run trained on"). What holds without them: a position
+  from self-play cost about 40 times as much as a scramble (3.4M an hour on the pod against
+  144M on the Mac), and a search labels only the cubes it solves.
+- **The 3×3×3 was never trained on scrambles.** Its two networks are both from MCTS
+  (`rubiks_best_t2` with stickers: 100 of 100 random cubes from width 117 with the tuned
+  settings, 14k evaluations per cube; the joint brick network: from width 512). Whether a
+  scramble network needs a wider beam than these on the 3×3×3 is open; it is the one size where
+  MCTS training reached a narrow-beam solver, so it is the size that can decide it.
+- **One network for all three sizes from scrambles is not shown either:** every scramble
+  network so far had one size.
+
+### What of the beam is tuned and what is not (Dec 26)
+
+Beam work is paused here by decision, and so is the bigger network (three times the time per
+search and no gain at equal training time).
+
+Measured on the scramble network of the 4×4×4 (`s4_long3`, ranking by policy):
+
+| Setting | What was measured | Result |
+|---|---|---|
+| Width | 2048 to 16,384 on random cubes, limit 100 | Each doubling adds 14–28 cubes of 100; no bend up to 16,384 |
+| Move limit (`budget_max`) | 100 and 200 | 200 more than doubles the solved cubes at width 2048 (22 → 51) |
+| Memory window (`memory<n>`) | 1, 2, 5, 8, 16 steps and all | 8 steps: a third to half the memory, about 4 cubes of 100 fewer at wide beams; 1–2 steps: collapse |
+| Fingerprint in place of the cube | 64 bits against 96 stickers | Same results; a hash of 8 bytes in place of 96 stickers (with the table an estimated 20–40 bytes a cube) |
+| `parent<w>` | 0.03, 0.1, 0.3 at width 2048 | No gain |
+| Ranking `mix 0.4` | Width 256 at 16 and 20 turns, on the 75-minute network | Fewer solved than policy at width 2048, for three times the evaluations |
+| Ranking by value | One point (16 turns, width 256) | Not a test |
+
+Not measured on a scramble network:
+
+- **`mass` and `margin`.** Both were off in every run above. They were tuned (`tune_beam`) for
+  the sticker networks only: the 3×3×3's phone presets (width 117, mix 0.01, mass 0.58, margin
+  17.29) and the 2×2×2's (width 155, mix 0.053, mass 0.998, margin 4.77). With ranking by policy
+  a `margin` would narrow the beam where one cube stands out and save evaluations; `mass` would
+  cut the children per cube and with them the cubes to remember.
+- **A sweep of `mix`, `top<k>`, and the value ranking** on long searches.
+- **Move limits** other than 100 and 200, and the 30-turn tables with a longer limit (theirs was
+  70).
+- **A smaller fingerprint.** 32 bits, or a table of fixed size with a few bits per cube (a
+  Bloom filter), in place of a growing set of 64-bit hashes. A collision only drops a new cube
+  wrongly; it cannot give a wrong solution, since a solution is a list of turns. Estimate, not
+  measured: the set costs 20–40 bytes per cube today (8 for the hash, the rest the table's
+  slack and its growth), so 32 bits save less than half and a fixed bit table up to ten times.
+  With a window of 8 steps the set is small anyway (about 20 MB per search at width 2048).
+- **The memory of one search.** Every figure above is the whole process with 10 searches at
+  once, of which about 0.4 GB is there before any search. The phone runs one search.
+- **Look-ahead per candidate** (a short MCTS in place of the one-step prior); only its one-step
+  stand-in `mix` ran.
+- **The length of the solutions** (about twice the estimated shortest).
+- **The phone's solver** is its own code (`ios/CubeCore/Sources/CubeCore/BeamSearch.swift`): it
+  keeps whole cubes in a set, has no window and a limit of 100 moves, and knows no 4×4×4.
+
+## 15. Focus from Dec 26, and tidy-up training
+
+Status: **built and compared once** (one hour per arm on the Mac, Dec 27): scrambles win, tidy-up
+beats MCTS on full scrambles with a wide beam under a 40-move limit, nothing clears the bar. See the last subsection.
+
+### Focus
+
+- **An n-cube solver means one network that solves every size up to n.** The working case is
+  the 3-cube solver: 2×2×2 and 3×3×3 trained together, each with a share of the data, so that
+  the smaller size is not unlearned while the bigger one still improves. The 2×2×2 alone is too
+  easy to decide anything, the 4×4×4 too slow.
+- **Pending comparison:** the same 2+3 network trained three ways: by MCTS, by scrambles alone
+  (the move that undoes the last turn), and by tidy-up training. Measured by the solve score and
+  by the share of 100 random 3×3×3 cubes a beam solves at the same widths, and by probes of what
+  each network knows. The scramble arm needs `fit_scrambles` to mix sizes.
+- Beam tuning and the bigger network are paused (§14).
+
+### The matching points
+
+Two bricks are neighbours when they touch along an edge of the surface grid. A pair of
+neighbours has a matching point when the stickers on both sides of their border show the same
+colour, on every face where they meet (a corner and an edge meet on two faces, an edge and a
+centre on one). The cube's tidiness is its number of matching pairs. It depends only on what
+lies next to what, not on where on the cube it lies, and it is defined alike for every size.
+
+| Size | Pairs | Which |
+|---|---|---|
+| 2×2×2 | 12 | corner–corner |
+| 3×3×3 | 48 | 24 corner–edge, 24 edge–centre |
+| 4×4×4 | 108 | 36 meeting on two faces, 72 on one |
+| 5×5×5 | 192 | 48 and 144 |
+
+All pairs match exactly when every face is of one colour. On the 3×3×3 a corner has 3 edges as
+neighbours, an edge 2 corners and 2 centres, a centre 4 edges; edges next to edges and centres
+next to centres come from the 4×4×4 on.
+
+### What the raw metric does on its own (probe of Dec 26, no network, no training)
+
+A stand-alone program (the 3×3×3 with its 12 face turns unless said otherwise; its own random
+cubes, not those of `bench_rubiks`; every solution replayed).
+
+**Tidiness against distance.** One face turn from solved: 40 of 48. Two corners twisted in
+place, which takes a long sequence to repair: 42. Every edge flipped in place (24 quarter turns
+from solved): 0. By scramble depth, mean of 5000 cubes:
+
+| Turns | 1 | 2 | 3 | 4 | 6 | 8 | 10 | 12 | 15 | 20 | 30 | random |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| Matching pairs of 48 | 40.0 | 32.7 | 27.3 | 23.0 | 17.1 | 13.2 | 10.6 | 8.8 | 7.2 | 5.9 | 5.2 | 5.0 ± 2.2 |
+
+**Climbing by look-ahead.** From a random cube, take the sequence of at most k turns that ends
+tidiest, repeat until none gains (200 cubes; 100 for 6 turns, 40 for 7):
+
+| Look-ahead in turns | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|
+| Stalls at, of 48 | 13.0 | 16.7 | 21.1 | 26.7 | 30.0 | 34.2 | 36.3 |
+| Turns made | 5 | 8 | 13 | 20 | 24 | 29 | 32 |
+| Solved | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+**A beam ranked by tidiness alone**, 100 random cubes, at most 100 turns (4×4×4: 200):
+
+| Cube, turns allowed | Width 64 | Width 256 | Width 2048 | Width 16,384 |
+|---|---|---|---|---|
+| 3×3×3, 12 face turns | 28 (63 turns) | 74 (54) | 100 (35.1) | 100 (27.9) |
+| 3×3×3, all 18 turns | – | – | 68 (50.6) | – |
+| 2×2×2, all 12 turns | 7 | – | 100 (29.2) | – |
+| 4×4×4, all 24 turns, of 50 | – | – | 0; peaks at 82 of 108 | – |
+
+(Width 2048 on the 3×3×3 scores 650,000 cubes per solve; scoring a cube takes no network.) The
+4×4×4 scrambled by 16 turns: 8 of 50 at width 2048.
+
+- **The metric is a real guide.** Every further turn of look-ahead ends tidier, which is the
+  user's point about sequences of turns; and a beam of width 2048 on it alone solves every
+  random 3×3×3 with face turns, 68 of 100 with the 18 turns our 2+3 networks use (the floor
+  that counts for them). The 2×2×2 row has 12 turns where ours has 6.
+- **It stalls short of solved.** The cubes a beam does not solve peak at 41–42 of 48: the last
+  defects, whose repair first untidies most of the cube. A single path never got past 42 here.
+- **The 4×4×4 is out of its reach** at this width: about three quarters tidy, none solved.
+- **This is the floor for a tidy-up network:** it has to solve with a narrower beam than the
+  raw metric needs. Our MCTS sticker network solves 100 of 100 at width 117.
+
+### Can the metric be freed of false peaks? (second probe of Dec 26)
+
+The user's two conditions for a better metric: no false local maxima, and no knowledge about
+the cube put in from outside, only what a person sees (chaos or islands of order). Also
+settled: the best tidiness along a path is the value, not the sum; and the 3×3×3 is from now on
+reported with all 18 turns only (6·n turns for every size, one rule), the face-turn rows above
+are not continued.
+
+**Four ways to count visible order** were tried, all independent of the cube's size:
+`pairs` (the matching points above), `planes` (the same pairs, squared per cut between two
+layers, so that disorder along one cut costs less than the same disorder spread out),
+`islands` (bricks joined by matching pairs form blocks; sum of the squared block sizes) and
+`stickers` (same-colour neighbour stickers on a face, no bricks at all).
+
+**Against exact distances: the complete 2×2×2** (6 turns, 3,674,160 cubes, farthest 14 turns).
+A turn picked at random brings a cube closer in 50.0% of cases.
+
+| Count | Cubes with no better neighbour | Every neighbour worse | Best-scored turn brings closer |
+|---|---|---|---|
+| pairs | 34.8% | 0.4% | 51.8% |
+| planes | 33.1% | 1.0% | 51.7% |
+| islands | 34.1% | 0.4% | 51.9% |
+| stickers | 8.6% | 1.2% | 49.9% |
+
+Mean pairs score in percent of solved, by distance 0 to 14: 100, 67, 37, 23, 17, 13, 9, 8, 6,
+5, 5, 4, 4, 5, 7. The count tells cubes apart within about 5 turns of solved; beyond that it is
+flat (and rises again for the farthest cubes), and most cubes are 9 to 12 turns away. From a
+cube with no better neighbour a better-scored cube is usually 2 turns away (88%; 4 or more
+turns: 1.3%), so these are mostly plateaus, but a better-scored cube is not a closer cube.
+
+**As stepping stones for a search** the count does help. A tidy-up game here: look h turns
+ahead for the cube worth most (tidiness, solved = 1, each turn a factor γ), take one turn
+towards it, repeat; the game rests where nothing within reach is worth more. Share of all
+cubes whose game ends solved (pairs):
+
+| Look-ahead | Cubes within that distance of solved | Tidiness is the value, γ 0.9 | γ 0.95 | Way home first, γ 0.9 |
+|---|---|---|---|---|
+| 4 | 0.02% | 2.1% | 2.3% | 2.1% |
+| 6 | 0.3% | 8.3% | 12.6% | 8.3% |
+| 8 | 4.3% | 21.9% | 26.2% | 23.0% |
+| 10 | 39.5% | 64.4% | 83.2% | 82.1% |
+| 12 | 97.5% | 85.6% | 99.9% | 100% |
+| 14 (everything) | 100% | 85.6% | 99.9% | 100% |
+
+- With a short look-ahead the stepping stones multiply the reach (8.3% against 0.3% at 6 turns).
+- With tidiness as the value, games rest at tidy unsolved cubes even when the whole puzzle is
+  in view: 14.4% of all cubes at γ 0.9 (planes 1.0%, islands 31.4%, stickers 49.6%).
+- **Way home first** = a way to solved within the look-ahead always beats a tidy unsolved
+  cube; tidiness decides only where no way home is in view. (Computed as: an unsolved cube is
+  worth its tidiness times γ^14.) Then no game rests unsolved once the look-ahead covers the
+  puzzle, and the short look-aheads keep their gain.
+- Not a measurement of usefulness: with the count as a bonus on top of the distance reward (a
+  difference of potentials, zero at solved; Ng, Harada and Russell 1999) 0 of 3,674,159 cubes
+  have a best turn that does not bring closer, for all four counts. That holds by construction
+  for any bonus of this form: once the way home is known, tidiness cannot mislead.
+- All of this is exact look-ahead on the 2×2×2, without a network. That the stepping stones
+  help a trained network, and on the 3×3×3, is not measured.
+
+**The last defects on the 3×3×3** (18 turns; a middle turn moves the centres, so solved means
+uniform faces in any of the 24 orientations, which is the same distance as in the repo's
+`SliceCube3` with its fixed centres; distances exact, by a search from both ends that covers
+every way of up to 13 turns):
+
+| Cube | Turns to solved | Pairs of 48 | Every turn makes it worse | Nearest better-scored cube |
+|---|---|---|---|---|
+| one face turn | 1 | 40 | no | 1 turn |
+| one middle turn | 1 | 32 | no | 1 turn |
+| two face turns | 2 | 32 | no | 1 turn |
+| three face turns | 3 | 24 | no | 1 turn |
+| 3 edges cycled | 6 | 38 | yes | 4 turns |
+| 3 corners cycled | 8 | 39 | yes | 7 turns |
+| 2 edges flipped | 12 | 40 | yes | more than 7 |
+| 2 neighbouring corners twisted | 14 | 42 | yes | more than 7 |
+| 2 corners across a face twisted | 14 | 42 | yes | more than 7 |
+
+The last five are peaks under all four counts. The twisted corners: no way of up to 13 turns
+exists, one of 14 was found. (One corner twisted alone cannot occur; the 42 of the first probe
+was two. These cubes are built by turns, so they are certainly reachable.)
+With "tidiest cube reachable" as the value, the twisted corners are worth 42/48 = 0.875 and so
+outrank every cube 2 or more turns from solved at γ 0.9 (0.81), 3 or more at γ 0.95 (0.857).
+
+**Where the beams stall.** Beam ranked by the raw count, 100 random 3×3×3 cubes, 18 turns,
+limit 100:
+
+| Width | pairs | planes | stickers | islands |
+|---|---|---|---|---|
+| 64 | 3 | – | – | – |
+| 117 | 10 | – | – | – |
+| 256 | 23 | 11 | 11 | 0 |
+| 2048 | 68 | 52 | 58 | – |
+
+The user's pair count is the best of the four. The bar at width 117, on other cubes: the joint
+brick network (18 turns) 79, the sticker network (12 face turns) 100. For the 32 cubes the
+pairs beam did not solve at width 2048, its tidiest cube was examined: 13 are at 42 of 48 and
+differ from a solved cube in two corners (the twisted pair), 19 are at 41 of 48 and differ in
+two corners and two edges, all bricks still hanging together. All 32 are peaks under pairs,
+planes and stickers, have no better-scored cube within 6 turns, and are more than 12 turns
+from solved in any orientation.
+
+**Reading.**
+
+- Far from solved the count says almost nothing about the next turn (51.8% against 50.0%), and
+  it is flat beyond about 5 turns. It is a guide for a search, not a compass.
+- False peaks: shown for four counts, argued for the rest. The twisted corners look almost
+  solved, so a count of visible order rates them high; that they are 14 turns away is not
+  visible, it follows from what the turns can and cannot do. A score in which every unsolved
+  cube has a better neighbour amounts to knowing a way home from every cube, which is what the
+  network's value has to learn and what no formula on the stickers gives.
+- So the change is in the metric's role, not in its formula: a known way home counts first,
+  tidiness only where none is known.
+- That a tidy cube is a dead end is only known from positions with a way home. Games from
+  fully scrambled cubes that never solve fall back on tidiness and rest at the defects; the
+  14 turns of the twisted corners must come from games that end solved, which means a share
+  of starts near solved or solutions found by a wide search.
+- Correction: the value proposed after the first probe ("tidiest cube reachable", solved = 1)
+  has exactly this flaw, 0.875 for the twisted corners against 0.81 for a cube two turns from
+  solved.
+
+### Open before building
+
+- **What a search backs up.** Settled with the user: the best tidiness along a path, not a
+  sum. Proposed after the second probe, as two bands on one output: a cube with a known way
+  home is worth `γ^turns` (0 to 1, today's target); a cube without one is worth the tidiest
+  cube reachable minus 1 (−1 to 0). Any way home then beats any tidy dead end, at every size
+  and without a number about the cube (the γ^14 above is only how the probe computed it).
+  Units: tidiness as 0 to 1 instead of 0 to 48 only so that the per-turn factor and the sizes
+  (48, 108, 192 pairs) share one scale.
+- **The measure of progress** is the tidiness the training games reach, against the look-ahead
+  table above (13 for one turn, 21 for three, 36 for seven) and the wall at 42, and where the
+  games rest.
+- **Where games start.** From random cubes only, the cubes tidier than the games reach are
+  never labelled: the mirror of the pod run, which never labelled the far cubes. After the
+  second probe: a share of starts near solved is needed so that the defects get their
+  distance. Open: how large.
+- **Cost.** Tidy-up positions come from searches, like MCTS positions. On the 4×4×4 a self-play
+  position on the pod cost about 40 times a scramble position on the Mac (§14); for a 2+3 run on
+  the Mac the ratio is not measured.
+- **The MCTS arm** has two candidates: `cube234_final` (22.6 pod-hours, with a 4×4×4 share) and
+  `cube23` (a Mac run of 2+3).
+- **The probe** is `experiments/tidy_probe.rs` (stand-alone, its modes in its header).
+
+### What was built (night of Dec 26)
+
+`train_rubiks tidy=<share>` (default 0, off; `tidy=0.5` in the comparison below; on the 3×3×3
+with all 18 turns, and on the other sizes).
+
+| Part | What it does | Where |
+|---|---|---|
+| Pair count | The pairs of neighbouring bricks, from the cube's geometry: 12, 48, 108, 192 for sizes 2 to 5. Tidiness = share of pairs that fit, 1 only when solved | `CubeTables::tidiness` in `src/games/ncube.rs` |
+| Tidy-up game | Starts 100 turns from solved; a budget drawn from half to all of the last round's moves (equal budgets made all games end together); ends solved (1) or at its budget (tidiness − 1) | `StickerCube::tidy_game`, `RoundGame::tidy_up` |
+| Standing | What a cube is worth whatever follows: its own tidiness − 1. A network value in the search never falls below it, and a value target is at least the best standing from that cube on | `GameRules::standing`, `NnEvaluator`, `finish_episode` in `src/alphazero.rs` |
+| Two bands | Above 0: `γ^moves` to solved. Below 0: a value `v` stands for the worth `v + 1`, which shrinks by γ per move. Any way home beats any tidy dead end | `Distance::Bands` in `src/mcts.rs` |
+| Starts near solved | The existing round games keep the share `1 − tidy` of the games | `Settings::games` |
+| Rest cubes | The tidiest cube of each tidy-up game that did not solve goes to the beam phase, tidiest first, one at a time, for the share `tidy` of the beam's time | `TidyStats`, `beam_phase` |
+| Beam ranking | The lower band continues below the least value of the upper band | `BeamSearch::value_score` |
+| Measuring | `bench_rubiks tidy=1` scores with two bands (no effect on a beam ranked by value alone, which orders by the raw value); `bench_rubiks values=<moves>,…` prints the network's value of given cubes; `fit_scrambles mix=2:0.1` trains scrambles on several sizes | `examples/` |
+
+Deviations from the proposal, on purpose: inside the search tree the mean of the values is
+backed up as before (not the best), and the search's first-play value is −1 (0 would call
+every unvisited turn better than every cube without a way home).
+
+**What went wrong on the way** (each a 4 to 10 minute run on the Mac, 3×3×3 with 10% 2×2×2):
+
+| Check | Change | Round-game score | Tidy-up reaches (of 48) | Network afterwards |
+|---|---|---|---|---|
+| 2 | first build, `tidy=0.5`, 10 min | 2.3–2.7, stuck | 15.5, flat | constant: policy uniform, every cube in the lower band |
+| 3 | `tidy` off, 3 min (does the old path still learn?) | 5.2 | – | undoes 39% of last turns at depth 4 |
+| 4 | learning rate a fifth | 2.4 | 15.6 | constant |
+| 5 | start value −0.9; failed rounds without value labels; rest cubes get the share `tidy` of the beam time | 3.2 | 14.7 | 20% at depth 4; the rest cubes ran side by side past their time, 0 beam positions |
+| 6 | rest cubes one at a time | 4.1 after 6 min | 18.9, rising | 32% at depth 4, value 11.7 moves |
+| 7 | as 6 without the start value | 2.8 | 15.5 | constant |
+
+The cause of the dead network is the start: a new network values every cube at 0, almost all
+tidy-up targets lie near −0.9, and the first steps push all weights one way until nothing
+depends on the input. Starting the value head's bias at −0.9 (`AlphaZeroTrainer::set_value_bias`)
+was needed in these short checks (check 6 against 7) but is not sufficient: one of the two
+one-hour starts below had it and kept a uniform policy for 45 minutes. The other two changes of check 5 are kept for their own
+reasons: a failed round's cube is a few turns from solved and does not belong in the lower
+band; and rest cubes that the beam cannot solve run their whole budget.
+
+**Seen in these short checks: no 3×3×3 rest cube was solved by the beam** (width 512, 0 of 3 to
+10 per iteration), while on the 2×2×2 nearly all are (24 of 24). This holds for the first
+minutes only: in the one-hour runs below the beam solved more than half of the rest cubes.
+
+### The comparison: MCTS, scrambles, tidy-up (night of Dec 26 to 27)
+
+One run per arm, each 60 minutes of training on the Mac from a new network: the brick network
+(3.3M parameters), the 3×3×3 with all 18 turns, 10% 2×2×2, γ 0.9. A one-hour snapshot, not
+trained-out networks; the MCTS arm's score was still rising at the end.
+
+| Arm | Command | Positions trained on |
+|---|---|---|
+| MCTS | `train_rubiks cube=3 slices=1 net=bricks mix=2:0.1 minutes=60 eval_every=0` | 2.39M from round games, 27k from the beam |
+| Scrambles | `fit_scrambles cube=3 slices=1 net=bricks mix=2:0.1 free_scrambles=0 depth=30 discount=0.9 minutes=60` | 168.5M |
+| Tidy-up | the MCTS command with `tidy=0.5` | 0.87M round games, 0.90M tidy-up games, 33k beam |
+
+Files: `checkpoints/cmp_mcts`, `cmp_scramble`, `cmp_tidy2` (the tidy-up arm), `cmp_tidy` (its
+first start, see below); bench records `cmp_*_ladder`, `_d12`, `_full`, `_c2`, `_full_flip`.
+
+**Two mistakes on the way.** (1) The scramble arm first ran with `fit_scrambles`' old scrambles
+of the 12 face turns, while the other arms and `bench_rubiks` scramble with all 18. It was
+stopped after 2 minutes; `free_scrambles=0` was added and the arm run again. (2) The first
+tidy-up start (`cmp_tidy`) kept an exactly uniform policy for 45 of its 60 minutes (KL of the
+beam positions 2.890 = ln 18 until iteration 60) and ended with a round score of 3.1. The same
+settings learned from the second iteration on in check 6 and in the second start. So one of
+two one-hour starts was dead for most of its time; the cause is not proven (at iteration 2
+the value loss of the round games was 1.66 in the dead start against 0.60 in check 6). The
+second start was watched with a rule (give it up if the beam positions' KL is above 2.85 after
+3 iterations); it passed at 2.841 and was back at 2.890 one iteration later, so that rule does
+not tell the starts apart. `cmp_tidy` is kept in the tables as a second, weaker tidy-up network.
+
+**During training.**
+
+| | MCTS | Tidy-up (`cmp_tidy2`) | Tidy-up, first start |
+|---|---|---|---|
+| Round-game score after 10 / 30 / 60 min | 8.0 / 9.1 / 9.69 | 3.9 / 6.5 / 7.31 | 2.3 / 1.9 / 3.1 |
+| Best round | 14 | 12 | 7 |
+| Tidy-up games: tidiest cube, of 48 | – | 14.9 → 19.9 | 14.9 → 17.3 |
+| Tidy-up games solved (3×3×3) | – | 0 of 19,404 | 0 of 20,559 |
+| Rest cubes solved by the beam (width 512) | – | 202 of 350 | 256 of 357 |
+| 2×2×2 tidy-up games solved | – | 1514 of 2184 | 800 of 2314 |
+
+A tidy-up game of 200 simulations per move reaches what an exact look-ahead of 2 to 3 turns
+reaches on the raw count (16.7 and 21.1 in the table above, which is for the 12 face turns;
+the games here have 18), far below the wall at 41–42. The
+last defects were never visited by a tidy-up game; ways home from tidy cubes can only have
+come from the rest cubes the beam solved.
+
+**Search on the same cubes** (beam ranked by value, the default, no other beam option; the
+first row is the solve score by MCTS with 200 simulations, measured afterwards on the ladder's
+cubes, without the noise of training games):
+
+| Measure | Width | MCTS | Scrambles | Tidy-up | Tidy-up, first start |
+|---|---|---|---|---|---|
+| Ladder by MCTS, 200 simulations, score | – | 10.18 | **10.81** | 7.38 | 3.08 |
+| Ladder: 10 cubes at each depth 1–20, score | 1 | 5.26 | **7.85** | 4.82 | 3.42 |
+| | 16 | 9.64 | **11.60** | 8.68 | 7.14 |
+| | 117 | 11.13 | **15.16** | 10.83 | 10.01 |
+| | 1024 | 15.27 | **19.80** | 17.96 | 17.90 |
+| 100 cubes of 12 turns, solved | 16 | 25 | **77** | 29 | 20 |
+| | 117 | 64 | **97** | 67 | 50 |
+| | 1024 | 96 | **100** | 97 | 96 |
+| 100 full scrambles, at most 40 moves, solved | 117 | 2 | **34** | 6 | 3 |
+| | 1024 | 37 | **90** | 64 | 61 |
+| … mean moves of the solutions | 1024 | 33.8 | 23.8 | 31.6 | 32.9 |
+| 2×2×2, 100 full scrambles, solved | 1 | 63 | **99** | 68 | 35 |
+| | 16 | 100 | 100 | 100 | 100 |
+
+(Ladder scores ± 0.2 to 0.8. The 40-move limit binds for the MCTS and tidy-up networks, whose
+solutions average 32 to 35 moves, so their counts depend on it. These numbers are not
+comparable with the 79 and 100 at width 117 quoted above: other cubes, other limits, many
+hours of training.)
+
+**Controls for the full-scramble row.** `bench_rubiks tidy=` changes nothing for a beam ranked
+by value alone (it orders by the raw value; the bands only enter with a margin or a mix): the
+MCTS network with `tidy=1` again solves 2 and 37, the tidy-up network with `tidy=0` again 6 and
+64, the scramble network 34 and 90. The raw pair count without a network under the same limit
+(`tidy_probe beam`, 18 turns, its own 100 cubes): 3 of 100 at width 117 and 18 at width 1024
+with at most 40 moves; 10 and 50 with at most 100 moves.
+
+**What each network knows.** By scramble depth, share of cubes whose top-rated turn undoes the
+last turn, and the value read as moves to solved. (This is the scramble arm's own training
+target on its own kind of cubes, so it favours that arm. For the tidy-up networks a value at
+or below 0 is the lower band, "no way home known", not a distance.)
+
+| Depth | 4 | 8 | 12 | 16 | 20 | 30 |
+|---|---|---|---|---|---|---|
+| MCTS: undoes | 78% | 34% | 15% | 10% | 7% | 6% |
+| MCTS: value in moves | 3.7 | 13.9 | 25.0 | 31.1 | 37.2 | 42.2 |
+| Scrambles: undoes | 78% | 60% | 36% | 20% | 13% | 6% |
+| Scrambles: value in moves | 4.3 | 8.8 | 13.8 | 16.9 | 18.8 | 21.2 |
+| Tidy-up: undoes | 73% | 28% | 14% | 9% | 7% | 6% |
+| Tidy-up: value | 3.7 moves | lower band | lower band | lower band | lower band | lower band |
+| Tidy-up, first start: undoes | 16% | 11% | 6% | 8% | 5% | 5% |
+
+Values of single cubes (true value `0.9^moves`; one cube each, so an illustration only):
+
+| Cube | Moves to solved | True | MCTS | Scrambles | Tidy-up | Tidy-up, first start |
+|---|---|---|---|---|---|---|
+| `R` | 1 | 0.90 | 0.90 | 0.88 | 0.90 | 0.88 |
+| `R U` | 2 | 0.81 | 0.78 | 0.79 | 0.85 | 0.77 |
+| `R U R' U'` | 4 | 0.66 | 0.70 | 0.65 | 0.65 | 0.16 |
+| six turns | at most 6 | at least 0.53 | 0.36 | 0.51 | −0.06 | −0.51 |
+| two corners twisted (tidiness 42 of 48) | 14 | 0.23 | 0.01 | **0.53** | 0.07 | 0.17 |
+| a scramble of 14 turns | at most 14 | at least 0.23 | 0.00 | 0.10 | −0.78 | −0.87 |
+
+**Reading.**
+
+- **Scrambles win every measure at equal time on the Mac**, by a wide margin, and give the
+  shortest solutions. The arm trains on 70 times as many positions per hour as MCTS, and its
+  positions reach to depth 30.
+- **Nothing here clears the bar** of the sticker network at width 117. Best after one hour: 34
+  of 100 full scrambles at width 117, 90 at width 1024.
+- **Tidy-up against MCTS:** level near solved (12 turns: 67 against 64 at width 117; ladder
+  10.8 against 11.1) although half of its games went elsewhere and its round score is lower
+  (7.3 against 9.7); clearly better on full scrambles with a wide beam (64 against 37), nothing
+  to speak of with a narrow one (6 against 2). The gain is in the value of far cubes: the first
+  start has almost no policy (16% at depth 4) and still solves 61. The tidy-up games label
+  fully scrambled cubes, which round games never see; that is the likely cause, not a shown
+  one (the arm also drops the value labels of failed rounds and adds the solved rest cubes).
+  The learnt value is worth more than the raw count (64 against 18 at width 1024 under the same
+  limit). The 40-move limit binds for both sides, so the gap can be reach or solution length;
+  the tidy-up side has two runs that agree (61 and 64), the MCTS side one.
+- **It is not shown that the tidy-up games taught ways home.** None of about 20,000 games per
+  arm solved, and they rest at 17–20 of 48. What is shown: a value learnt from them guides a
+  wide beam from far away better than an MCTS network's does.
+- **The false peak.** The scramble network rates the twisted corners at 0.53, as a cube of six
+  turns, above its own six-turn cube (0.51): a cube that looks almost solved looks like a short
+  scramble to it. The MCTS network and `cmp_tidy2` rate them far away (0.01 and 0.07). In
+  `cmp_tidy2` the peak of the 6-minute check (0.48 for the twisted corners against 0.10 for a
+  4-turn cube) is gone; the first start still has it (0.17 against 0.16). The MCTS network has
+  none either, and it is one cube.
+- **Open weaknesses of the tidy-up build:** the start (one of two dead for 45 minutes); the
+  six-turn cube in the lower band (−0.06), i.e. the bands are not yet clean a few turns from
+  solved; mean backup in the tree instead of the best along the path; tidy-up positions are
+  half of the arm's positions and carry almost uniform policy targets (KL about 0.14).
+- **MCTS solve score.** With 200 simulations the scramble network (which never saw a search)
+  scores 10.81 against 10.18 for the MCTS network: level within the error, on 200 cubes.

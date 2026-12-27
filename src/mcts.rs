@@ -214,6 +214,12 @@ pub enum Distance {
     /// `1 − (moves to goal) / H`, every move worth the same. `H`, the horizon, is the distance
     /// that counts as far as failing.
     Linear { horizon: f32 },
+    /// Two bands on one scale, for a puzzle whose states are worth something short of the goal
+    /// too (see [`GameRules::standing`]). Above `0` as [`Self::Discount`]: `γ^(moves to goal)`,
+    /// where a way to the goal is known. Below `0` a value `v` stands for a worth `v + 1` in
+    /// `0..1` that lies some moves ahead, and that worth shrinks by `γ` per move. So any known
+    /// way to the goal, however long, is worth more than any state short of it.
+    Bands(f32),
 }
 
 impl Default for Distance {
@@ -230,7 +236,8 @@ impl Distance {
     #[inline]
     pub fn back(self, value: f32, moves: u32) -> f32 {
         match self {
-            Self::Discount(gamma) => value * gamma.powi(moves as i32),
+            Self::Bands(gamma) if value < 0.0 => (value + 1.0) * gamma.powi(moves as i32) - 1.0,
+            Self::Discount(gamma) | Self::Bands(gamma) => value * gamma.powi(moves as i32),
             Self::Linear { horizon } if value > 0.0 => (value - moves as f32 / horizon).max(0.0),
             Self::Linear { .. } => value,
         }
@@ -242,11 +249,13 @@ impl Distance {
         self.back(1.0, moves)
     }
 
-    /// The moves to the goal a puzzle's `value` stands for (the inverse of [`Self::value`]).
+    /// The moves to the goal a puzzle's `value` stands for (the inverse of [`Self::value`]); in
+    /// the lower of two bands, where no way to the goal is known, as many as the smallest value
+    /// above it.
     #[inline]
     pub fn moves(self, value: f32) -> f32 {
         match self {
-            Self::Discount(gamma) => value.max(Self::MIN_VALUE).ln() / gamma.ln(),
+            Self::Discount(gamma) | Self::Bands(gamma) => value.max(Self::MIN_VALUE).ln() / gamma.ln(),
             Self::Linear { horizon } => (1.0 - value.min(1.0)) * horizon,
         }
     }
@@ -261,6 +270,7 @@ impl std::fmt::Display for Distance {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Discount(gamma) => write!(f, "γ {gamma}"),
+            Self::Bands(gamma) => write!(f, "γ {gamma} in two bands"),
             Self::Linear { horizon } => write!(f, "linear over {horizon} moves"),
         }
     }
@@ -1184,6 +1194,20 @@ mod tests {
         // grandchildren end unsolved (0).
         assert_eq!(solve.payload.value_sum, solve.payload.visits as f32);
         assert_eq!(tree.get(first_id).payload.value_sum, 0.5 * solve.payload.visits as f32);
+    }
+
+    #[test]
+    fn two_bands_take_a_value_back_within_its_band() {
+        let bands = Distance::Bands(0.9);
+        // Above 0 as the discount; below, the worth a value stands for shrinks, towards -1.
+        assert!((bands.back(1.0, 2) - 0.81).abs() < 1e-6);
+        assert!((bands.back(-0.5, 1) - -0.55).abs() < 1e-6);
+        assert_eq!(bands.back(-1.0, 5), -1.0);
+        for moves in 0..200 {
+            assert!(bands.back(1.0, moves) > 0.0, "a way to the goal stays above every value of the lower band");
+            assert!((-1.0..0.0).contains(&bands.back(-0.01, moves)), "and the lower band stays below 0");
+        }
+        assert_eq!(bands.value(3), Distance::Discount(0.9).value(3));
     }
 
     #[test]

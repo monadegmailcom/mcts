@@ -31,17 +31,23 @@
 //!     [`mcts::mcts::QScale::Moves`]; `c` and `rfpu` are then in moves) and `stop` (stop at the
 //!     first solution found and play it out), and `pt<T>`: priors `∝ P^(1/T)` (policy temperature,
 //!     default 1). E.g. `mcts:1600:max:log:c2:rfpu1:stop`, `solve:48000:pt0.5`.
-//!   - Beam options: the ranking, `value` (the default), `policy`, `top<k>` or `mix<weight>` (see
-//!     [`mcts::games::rubiks_beam::BeamRanking`]); `mass<p>` (expand each cube's most likely
-//!     moves up to prior mass `p`) and `margin<δ>` (keep only cubes within `δ` of the step's
-//!     best score, in log units), see [`BeamSearch`]. E.g. `beam:256:mix0.4:mass0.9:margin3`.
+//!   - Beam options: the ranking, `value` (the default), `policy`, `top<k>`, `mix<weight>` or
+//!     `parent<weight>` (see [`mcts::games::rubiks_beam::BeamRanking`]); `mass<p>` (expand each
+//!     cube's most likely moves up to prior mass `p`), `margin<δ>` (keep only cubes within `δ` of
+//!     the step's best score, in log units) and `memory<n>` (remember the cubes of the latest `n`
+//!     steps only), see [`BeamSearch`]. E.g. `beam:256:mix0.4:mass0.9:margin3`.
 //! - All steps solve the same cubes. Each step records its network evaluations: requests to the
 //!   inference service for MCTS, cubes ranked for beam search.
 //! - `depths=16`, `cubes=128` (per depth), `seed=1`, `scramble=0` (`> 0`: instead, `cubes` cubes
 //!   all scrambled with this many quarter turns, e.g. `scramble=100` for random cubes; each step
 //!   then reports how many it solved), `turns=` (scramble with these turns and their inverses only,
 //!   default all): `turns=U,R,F` turns only the outer layers, so that a bigger cube is scrambled
-//!   like a 3x3x3; a turn may join several moves (`"turns=U 2U,R 2R,F 2F"`: a 4x4x4 as a 2x2x2)
+//!   like a 3x3x3; a turn may join several moves (`"turns=U 2U,R 2R,F 2F"`: a 4x4x4 as a 2x2x2);
+//!   `tidy=0` (`1`: the network comes from a tidy-up run of `train_rubiks`, whose values have two
+//!   bands, see [`mcts::mcts::Distance::Bands`]), `values=` (instead of a plan: the network's
+//!   value of the cubes these moves lead to from solved, e.g. `"values=R,R U,R U R' U'"`),
+//!   `budget_max=100` (the most moves a solution may take, up to 255; a cube scrambled with `n`
+//!   turns gets `2n + 10` of them)
 //! - compute: `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512` (MCTS), `beam_batch=8192`
 //!   (positions per network call), `beam_children=262144` (new positions per beam step over all threads:
 //!   each thread searches groups of about `beam_children / (moves × width × threads)` cubes),
@@ -204,6 +210,8 @@ impl Step {
                         search.mass = mass;
                     } else if let Some(margin) = number("margin").filter(|m| *m >= 0.0) {
                         search.margin = margin;
+                    } else if let Some(steps) = option.strip_prefix("memory") {
+                        search.memory = steps.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?;
                     } else {
                         search.ranking = option.parse()?;
                     }
@@ -227,6 +235,9 @@ impl Step {
                 }
                 if search.margin.is_finite() {
                     name += &format!(":margin{}", search.margin);
+                }
+                if search.memory != usize::MAX {
+                    name += &format!(":memory{}", search.memory);
                 }
                 name
             }
@@ -300,10 +311,26 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         "" => Vec::new(),
         list => list.split(',').map(C::parse_moves).collect::<Result<_, _>>()?,
     };
+    let values: String = args.get("values", String::new())?;
+    if !values.is_empty() {
+        let turned = |moves: Vec<u8>| moves.iter().fold(C::solved(), |cube, &mv| C::turn(&cube, mv));
+        let cubes: Vec<[u8; S]> = values.split(',').map(|moves| C::parse_moves(moves).map(turned)).collect::<Result<_, _>>()?;
+        let mut states = vec![[0.0; I]; cubes.len()];
+        cubes.iter().zip(&mut states).for_each(|(cube, state)| C::encode_stickers(cube, state));
+        let (mut policies, mut value) = (vec![[0.0; P]; cubes.len()], vec![[0.0; 1]; cubes.len()]);
+        service.evaluator().evaluate_batch(0, &states, &mut policies, &mut value);
+        for ((moves, cube), value) in values.split(',').zip(&cubes).zip(&value) {
+            println!("value {:+.3} · tidiness {:.3} · {}", value[0], C::tidiness(cube), moves.trim());
+        }
+        return Ok(());
+    }
     let which = if scramble > 0 { format!("scrambled with {scramble} quarter turns") } else { format!("at depths 1–{depths}") };
     println!("📦 {} · {cubes} cubes {which} · plan {}", path.display(), plan.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "));
 
-    let settings = RubiksSettings { rounds: RoundGame { max_rounds: depths, ..RoundGame::default() }, ..RubiksSettings::default() }.sanitized();
+    let budget_max: u8 = args.get("budget_max", RoundGame::default().max_moves)?;
+    let tidy = args.get::<u8>("tidy", 0)? != 0;
+    let rounds = RoundGame { max_rounds: depths, max_moves: budget_max, tidy, ..RoundGame::default() };
+    let settings = RubiksSettings { rounds, ..RubiksSettings::default() }.sanitized();
     let rounds = settings.rounds;
     let depths = rounds.max_rounds as usize;
 
@@ -352,7 +379,7 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             Step::Beam(search) => {
                 // About `beam_children` new cubes per step over all threads, so memory stays bounded.
                 let group = (beam_children / ((P - 1) * search.width * threads)).max(1);
-                let search = BeamSearch { max_batch: beam_batch, ..search };
+                let search = BeamSearch { max_batch: beam_batch, distance: settings.distance(), ..search };
                 let (found, evaluations) =
                     beam_solve_many::<C, _, _, _, _>(service.evaluator(), &tasks, search, group, threads, None);
                 let solutions: Vec<Option<usize>> = found.into_iter().map(|(_, s)| s.map(|moves| moves.len())).collect();

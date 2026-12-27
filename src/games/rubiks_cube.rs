@@ -611,6 +611,12 @@ impl StickerCube<NUM_STICKERS, INPUT_SIZE, POLICY_SIZE> for RubiksCube {
         RubiksGame::new(PlayerIndex::P0, RubiksState { stickers, remaining_steps, last_move: NO_MOVE })
     }
 
+    /// Not for this cube: tidy-up games are played with every layer turning
+    /// ([`SliceCube3`](super::ncube::SliceCube3)).
+    fn tidy_game(_stickers: [u8; NUM_STICKERS], _budget: usize) -> RubiksGame {
+        unimplemented!("the 12-turn 3×3×3 has no tidy-up game")
+    }
+
     fn scramble(depth: usize, rng: &mut impl Rng) -> [u8; NUM_STICKERS] {
         RubiksState::scrambled(depth as u8, 0, rng).stickers
     }
@@ -654,9 +660,17 @@ impl Default for RubiksSettings {
 }
 
 impl RubiksSettings {
-    /// How the values of search and network measure the moves to solved ([`Self::horizon`]).
+    /// How the values of search and network measure the moves to solved ([`Self::horizon`]); with
+    /// tidy-up scoring ([`RoundGame::tidy`]) in the upper of two bands under the discount, above
+    /// the tidiness of the cubes no way to solved is known from.
     pub fn distance(&self) -> Distance {
-        if self.horizon > 0.0 { Distance::Linear { horizon: self.horizon } } else { Distance::Discount(self.discount) }
+        if self.rounds.tidy {
+            Distance::Bands(self.discount)
+        } else if self.horizon > 0.0 {
+            Distance::Linear { horizon: self.horizon }
+        } else {
+            Distance::Discount(self.discount)
+        }
     }
 
     /// Clamps the settings to sane ranges.
@@ -675,6 +689,7 @@ impl RubiksSettings {
                 extra_moves: r.extra_moves,
                 max_moves: r.max_moves.max(1),
                 free_scrambles: r.free_scrambles,
+                tidy: r.tidy,
             },
         }
     }
@@ -705,6 +720,24 @@ impl RubiksSettings {
         let rounds = self.rounds;
         let config = self.puzzle_search(hp.self_play_config(seed).with_distance(self.distance()));
         pool.play_chained(service, &config, &|played, rng| rounds.next_round::<C, S, I, P>(played, rng))
+    }
+
+    /// The tidy-up games of one iteration ([`RoundGame::tidy_up`]), `hp.games_per_iteration` of
+    /// them, searched as [`Self::self_play`] searches its rounds.
+    pub fn tidy_up<C, E, const S: usize, const I: usize, const P: usize>(
+        &self,
+        service: &InferenceService<E, I, P, 1>,
+        hp: &AlphaZeroHyperparams,
+        seed: u64,
+        pool: &mut SelfPlayPool<C, I, P, 1>,
+    ) -> SelfPlayResult<I, P, 1>
+    where
+        C: StickerCube<S, I, P>,
+        E: BatchEvaluator<I, P, 1> + 'static,
+    {
+        let rounds = self.rounds;
+        let config = self.puzzle_search(hp.self_play_config(seed).with_distance(self.distance()));
+        pool.play_chained(service, &config, &|played, rng| played.is_empty().then(|| rounds.tidy_up::<C, S, I, P>(rng)))
     }
 
     /// The evaluation: `hp.eval_games` cubes at every scramble depth from 1 to `max_rounds`, each
@@ -740,8 +773,10 @@ impl RubiksSettings {
         )
     }
 
-    /// `config` searching as [`Self::solve`] and [`Self::min_max`] say.
+    /// `config` searching as [`Self::solve`] and [`Self::min_max`] say. With tidy-up scoring an
+    /// untried move counts as the least value of the two bands, `-1`, as it counts `0` without.
     fn puzzle_search(&self, config: SelfPlayConfig) -> SelfPlayConfig {
+        let config = if self.rounds.tidy { config.with_fpu(Fpu::Absolute(-1.0)) } else { config };
         config.with_stop_at_solution(self.solve).with_give_up_unsolved(self.solve).with_q_min_max(self.min_max)
     }
 
@@ -920,13 +955,28 @@ pub struct RoundGame {
     /// Scramble with [`StickerCube::free_moves`] only: a cube that also turns the layers which
     /// otherwise never turn then plays the same cubes as the one that leaves those turns out.
     pub free_scrambles: bool,
+    /// Tidy-up scoring: the cubes are tidy-up games ([`StickerCube::tidy_game`]), so a cube left
+    /// unsolved is worth the tidiest cube reached from it, minus 1, where a failed round is
+    /// otherwise worth nothing; and a run also plays [`Self::tidy_up`] games.
+    pub tidy: bool,
 }
 
 impl Default for RoundGame {
     fn default() -> Self {
-        Self { first_round: 0, max_rounds: 26, moves_per_turn: 2, extra_moves: 10, max_moves: 100, free_scrambles: false }
+        Self {
+            first_round: 0,
+            max_rounds: 26,
+            moves_per_turn: 2,
+            extra_moves: 10,
+            max_moves: 100,
+            free_scrambles: false,
+            tidy: false,
+        }
     }
 }
+
+/// Quarter turns of the scramble a tidy-up game starts from: far more than mix any cube.
+pub const FULL_SCRAMBLE: usize = 100;
 
 impl RoundGame {
     /// Moves allowed in round `round` (1-based).
@@ -963,11 +1013,38 @@ impl RoundGame {
     {
         // Scrambles that cancel out (e.g. `U D U' D'`) are drawn again.
         loop {
-            let stickers = if self.free_scrambles { C::scramble_with(&C::free_moves(), round, rng) } else { C::scramble(round, rng) };
+            let stickers = self.scramble::<C, S, I, P>(round, rng);
             if stickers != C::solved() {
-                return C::game(stickers, self.move_budget(round) as usize);
+                return self.game(stickers, self.move_budget(round) as usize);
             }
         }
+    }
+
+    /// A tidy-up game: a cube scrambled with [`FULL_SCRAMBLE`] quarter turns, to be tidied up as
+    /// far as the search can within half to all of the move budget of the last round (games
+    /// started together then do not all end together, see [`SelfPlayPool`]). It has no round to
+    /// reach: it shows the network the cubes far from solved, which the rounds come to last.
+    pub fn tidy_up<C, const S: usize, const I: usize, const P: usize>(&self, rng: &mut impl Rng) -> Game<C, 1>
+    where
+        C: StickerCube<S, I, P>,
+    {
+        let stickers = self.scramble::<C, S, I, P>(FULL_SCRAMBLE, rng);
+        let most = self.move_budget(self.max_rounds as usize) as usize;
+        C::tidy_game(stickers, rng.random_range(most.div_ceil(2)..=most))
+    }
+
+    fn scramble<C, const S: usize, const I: usize, const P: usize>(&self, depth: usize, rng: &mut impl Rng) -> [u8; S]
+    where
+        C: StickerCube<S, I, P>,
+    {
+        if self.free_scrambles { C::scramble_with(&C::free_moves(), depth, rng) } else { C::scramble(depth, rng) }
+    }
+
+    fn game<C, const S: usize, const I: usize, const P: usize>(&self, stickers: [u8; S], budget: usize) -> Game<C, 1>
+    where
+        C: StickerCube<S, I, P>,
+    {
+        if self.tidy { C::tidy_game(stickers, budget) } else { C::game(stickers, budget) }
     }
 
     /// Score of a game whose rounds ended as `played`: `n + 1/r` of its last solved round `n`,
@@ -983,6 +1060,52 @@ impl RoundGame {
 
 fn solved(round: &Episode<1>) -> bool {
     round.payoffs[0] > 0.0
+}
+
+/// How the tidy-up games of an iteration went ([`RubiksSettings::tidy_up`]): how tidy the search
+/// gets fully scrambled cubes, the progress of these games long before they solve one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TidyStats {
+    pub games: usize,
+    pub solved: usize,
+    /// Mean tidiness of the cubes the games started from.
+    pub start: f64,
+    /// Mean tidiness of the tidiest cube of each game (`1` for a solved game).
+    pub best: f64,
+}
+
+impl TidyStats {
+    /// The statistics of the tidy-up games `played`, and of each game left unsolved the tidiest
+    /// cube it had to move from, with its tidiness: where the search rests, and so the cubes
+    /// that need a way to solved from elsewhere (e.g. [`crate::games::rubiks_beam`]).
+    pub fn new<C, const S: usize, const I: usize, const P: usize>(
+        played: &SelfPlayResult<I, P, 1>,
+    ) -> (Self, Vec<([u8; S], f32)>)
+    where
+        C: StickerCube<S, I, P>,
+    {
+        let mut stats = Self { games: played.episodes.len(), ..Self::default() };
+        let (mut rests, mut start) = (Vec::new(), 0);
+        for game in played.episodes.iter().flatten() {
+            let positions = &played.positions[start..start + game.moves];
+            let cubes = positions.iter().map(|position| C::decode_stickers(&position.state));
+            let cubes: Vec<([u8; S], f32)> = cubes.map(|cube| (cube, C::tidiness(&cube))).collect();
+            start += game.moves;
+            stats.start += cubes.first().map_or(1.0, |&(_, tidiness)| f64::from(tidiness));
+            if solved(game) {
+                stats.solved += 1;
+                stats.best += 1.0;
+            } else {
+                // The first of the tidiest; the cube the game ended on is in its payoff alone.
+                let rest = *cubes.iter().rev().max_by(|a, b| a.1.total_cmp(&b.1)).expect("an unsolved game has moves");
+                stats.best += f64::from(rest.1.max(game.payoffs[0] + 1.0));
+                rests.push(rest);
+            }
+        }
+        debug_assert_eq!(start, played.positions.len(), "positions do not match the games' moves");
+        let games = stats.games.max(1) as f64;
+        (Self { start: stats.start / games, best: stats.best / games, ..stats }, rests)
+    }
 }
 
 /// Removes the value targets of the positions of failed rounds in `result` (round games of
@@ -1080,6 +1203,46 @@ mod tests {
         assert_eq!(auto.resolved(Some(&stats)).rounds.first_round, 7);
         let fixed = RubiksSettings { rounds: RoundGame { first_round: 4, ..RoundGame::default() }, ..auto };
         assert_eq!(fixed.resolved(Some(&stats)), fixed);
+    }
+
+    #[test]
+    fn tidy_up_games_are_worth_the_tidiest_cube_ahead() {
+        use crate::games::ncube::SliceCube3;
+        let rounds = RoundGame { max_rounds: 3, tidy: true, ..RoundGame::default() };
+        let settings = RubiksSettings { rounds, ..RubiksSettings::default() };
+        // A network that knows nothing: every cube is worth what it has in hand, its tidiness.
+        let blind = crate::inference::FnBatchEvaluator(|_: &[[f32; 324]], p: &mut [[f32; 18]], v: &mut [[f32; 1]]| {
+            p.fill([0.0; 18]);
+            v.fill([-1.0]);
+        });
+        let service = InferenceService::new(blind, 64, 1);
+        let hp = AlphaZeroHyperparams {
+            games_per_iteration: 6,
+            simulations_per_move: 60,
+            self_play_threads: 1,
+            ..RubiksCube::hyperparams()
+        };
+        let played = settings.tidy_up::<SliceCube3, _, 54, 324, 18>(&service, &hp, 1, &mut SelfPlayPool::default());
+        let (stats, rests) = TidyStats::new::<SliceCube3, 54, 324, 18>(&played);
+        assert_eq!((stats.games, stats.solved, rests.len()), (6, 0, 6));
+        assert!(stats.best > stats.start + 0.05, "the search tidies up by the cubes' tidiness alone: {stats:?}");
+
+        let (distance, mut positions) = (settings.distance(), played.positions.iter());
+        for (game, rest) in played.episodes.iter().flatten().zip(&rests) {
+            assert!((8..=16).contains(&game.moves), "half to all of the last round's 16 moves: {}", game.moves);
+            let (moves, end) = (game.moves, game.payoffs[0]);
+            let game: Vec<_> = positions.by_ref().take(moves).collect();
+            let cubes = game.iter().map(|position| SliceCube3::decode_stickers(&position.state));
+            let tidiness: Vec<f32> = cubes.map(|cube| SliceCube3::tidiness(&cube)).collect();
+            assert_eq!(rest.1, tidiness.iter().copied().fold(0.0, f32::max));
+            for (i, position) in game.iter().enumerate() {
+                // The tidiest of its own cube, every cube after it and the one the game ended
+                // on, each taken back the moves to it: all in the lower band.
+                let ahead = (i..moves).map(|j| distance.back(tidiness[j] - 1.0, (j - i) as u32));
+                let best = ahead.fold(distance.back(end, (moves - i) as u32), f32::max);
+                assert!((-1.0..0.0).contains(&best) && (position.value[0] - best).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]
