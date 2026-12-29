@@ -2410,3 +2410,130 @@ What this says for our run:
   4096 (mean 64 moves) is the nearest.
 - **Solution lengths** near 49–51 moves on the 4×4×4 need the widest beams; at narrow widths 60
   to 65 moves are the published level.
+
+### The phone app on the joint network: tries and default widths (Dec 29)
+
+The iPhone app (`ios/`) now runs `scramble234` for the 2×2×2, 3×3×3 and 4×4×4, with a menu for
+the size. Decisions that replace something that worked before:
+
+- **The app and its tools use the joint network only.** `cube_fixtures`, `convert_coreml.py` and
+  `make_model.sh` were rewritten for the brick network; the path for the sticker networks
+  (`rubiks_best_t2`, `cube2_pilot`) is gone from them. The checkpoints stay.
+- **Views and tries are part of the library**, not of the benchmark: `CubeViews` in
+  `src/games/ncube.rs` (the 24 views of a cube, and a view's solution mapped back to the cube
+  move by move) and `beam_solve_views` in `src/games/rubiks_beam.rs` (a cube's next view only
+  while it is unsolved). `bench_rubiks` has `tries<k>` for it beside `views<k>`. Not for
+  `FreeCube4`: a view may turn a layer that cube has no move for.
+- **The phone's solver is the lab's beam** (per-cube mass, ranking by the parent, only kept
+  cubes evaluated and remembered) and tries up to 24 views. Its own cube is the cube in the
+  hand, where every layer turns; `NetCube` turns it into the network's cube and a solution back.
+  With "middle turns" off, a 3×3×3 solution turns the two faces beside a middle layer instead.
+
+**The retry scheme run, not computed** (`tries<k>`; evaluations of all tries, per cube):
+
+2×2×2, 10,000 cubes (seed 7), 30 moves, `policy`: width 1 solves 9972 at the first try and all
+with a second (13.5 evaluations, 13.5 moves); width 2 solves all at once (23.4, 12.2 moves).
+
+3×3×3, 1000 cubes (seed 7), 100 moves, `policy:mass0.35` (`tries3_100.jsonl`):
+
+| width | first try | within 24 tries | tries, mean | tries, most | evaluations | moves |
+|---|---|---|---|---|---|---|
+| 4 | 115 | 942 | 7.45 | 24 | 1317 | 35.2 |
+| 8 | 264 | 997 | 4.07 | 24 | 1299 | 35.0 |
+| 12 | 386 | 1000 | 2.75 | 21 | 1289 | 34.4 |
+| 16 | 492 | 1000 | 2.13 | 13 | 1323 | 35.1 |
+| 24 | 642 | 1000 | 1.56 | 10 | 1401 | 34.2 |
+| 32 | 771 | 1000 | 1.30 | 5 | 1468 | 34.2 |
+| 48 | 908 | 1000 | 1.10 | 3 | 1701 | 33.0 |
+| 64 | 970 | 1000 | 1.03 | 3 | 1943 | 31.5 |
+| 96 | 997 | 1000 | 1.00 | 2 | 2481 | 28.8 |
+
+Counted in evaluations the cost is flat from width 8 to 16 (about 1300) and grows above. A
+limit of 60 or 45 moves instead of 100 changes it by 2 to 6% (width 16: 1343 and 1403) for
+solutions 1 to 3 moves shorter; the limit stays at 100.
+
+4×4×4, 100 cubes (seed 3), 200 moves, `parent0.0307:mass0.35` (`tries4_<width>.jsonl`):
+
+| width | first try | within 24 tries | tries, mean | evaluations | moves |
+|---|---|---|---|---|---|
+| 512 | 4 | 75 | 10.31 | 1359k | 125.8 |
+| 1024 | 9 | 87 | 8.44 | 2037k | 117.1 |
+| 2048 | 20 | 99 | 6.13 | 2377k | 119.3 |
+| 4096 | 39 | 100 | 3.07 | 2156k | 124.9 |
+| 8192 | 55 | 100 | 1.97 | 2538k | 124.9 |
+| 16,384 | 77 | 100 | 1.31 | 2838k | 118.2 |
+
+Tries are the mean over the solved cubes; an unsolved cube costs all 24. Computed from
+`views4_all` beforehand, width 4096 came to 2374k with 100 solved: the run is the same result
+within the order of the views. The most tries a cube needed: 21 at 4096, 9 at 8192, 3 at
+16,384.
+
+**A narrow beam is paid per call of the network, not per evaluation.** The phone's network
+takes batches of 16 cubes at least, so a step of a beam of 4 costs what a step of 16 costs.
+The Swift solver on the Mac, one cube after the other as the app runs it, Core ML on the GPU
+as on the phone (`testWidths`, the fixtures' cubes: 100, for the 4×4×4 10; nothing else on the
+GPU):
+
+| 2×2×2 width | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| ms per cube | 9 | 8 | 8 | 7 | 7 | 8 |
+| turns | 13.7 | 12.2 | 11.7 | 11.3 | 11.0 | 10.9 |
+
+| 3×3×3 width | 8 | 16 | 24 | 32 | 48 | 64 | 96 | 128 | 192 | 256 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| tries | 4.08 | 2.21 | 1.57 | 1.24 | 1.07 | 1.02 | 1.00 | 1.00 | 1.00 | 1.00 |
+| evaluations | 1290 | 1425 | 1451 | 1392 | 1609 | 1826 | 2374 | 2988 | 4189 | 5447 |
+| ms per cube | 171 | 74 | 51 | 35 | 28 | 24 | 26 | 25 | 34 | 35 |
+| turns | 34.4 | 35.5 | 35.4 | 34.8 | 32.4 | 30.7 | 27.8 | 26.7 | 25.5 | 25.2 |
+
+| 4×4×4 width | 1024 | 4096 | 16,384 |
+|---|---|---|---|
+| solved of 10 | 8 | 10 | 10 |
+| tries | 11.4 | 4.2 | 1.2 |
+| evaluations | 2233k | 3028k | 2561k |
+| s per cube | 13.2 | 16.4 | 14.3 |
+| evaluations per second | 169k | 184k | 179k |
+| peak memory of the process | 0.29 GB | 0.32 GB | 0.41 GB |
+
+- On the 3×3×3 the least evaluations (width 8 to 16) take three to seven times the least time
+  (width 64 to 128): few steps count for more than few evaluations. The Swift tries agree with
+  the lab's (width 16: 2.21 against 2.13; 64: 1.02 against 1.03), so float16 on the GPU costs
+  no solves that 100 cubes could show.
+- On the 2×2×2 every width up to 32 takes the same time, and a wider beam gives shorter
+  solutions for nothing.
+- On the 4×4×4 the network runs as fast at every width, so there evaluations are time; ten
+  cubes say nothing about which width is cheapest, the lab's 100 do.
+
+**The app's defaults and slider ends:**
+
+| cube | default width | slider | why |
+|---|---|---|---|
+| 2×2×2 | 16 | 1 to 256 | as fast as width 1, 11.0 turns instead of 13.7, no second try |
+| 3×3×3 | 64 | 4 to 1024 | least time; 97% at the first try, all 1000 within 3 |
+| 4×4×4 | 4096 | 1024 to 16,384 | the least evaluations of the widths that solve all 100 (2156k; 8192: 2538k, 16,384: 2838k); narrower leaves cubes unsolved (2048: one, 1024: 13, 512: 25) |
+
+One cube of 100 between widths 2048 and 4096 is within chance, and so is 2156k against
+2377k; what the table shows is a cost that grows slowly above 4096 and cubes left unsolved
+below it.
+
+The upper end of the 4×4×4: a try at 16,384 takes up to 3.3M evaluations, 18 s on the Mac at
+0.41 GB. An iPhone SE (A13) is estimated four to eight times slower: one to three minutes for
+such a try, one to two minutes for a 4×4×4 on average at the default (2.2M evaluations), and
+two to four minutes for a cube that width 1024 leaves unsolved (24 tries, 4.9M). **Not
+measured on the phone**, neither speed nor memory: the app was built for the phone but could
+not be installed while it was locked. The app's status line shows the evaluations and seconds
+of every solve, which gives the speed at the first solve there.
+
+**Core ML answers wrongly on some compute units.** With `.all` (the Neural Engine in play)
+the Mac computes batch size 64 wrongly for every cube of every size, without an error: the
+3×3×3 at width 64 solved 0 of 100 there, and 100 of 100 on the GPU and on the CPU. With the
+Neural Engine alone batch 16 fails with an exception. The app uses the GPU, where all nine
+batch sizes match the Rust network (`testNetworkMatchesRust`, now over every batch size; the
+tests default to the GPU). The phone's GPU is another one and unchecked, so loading a network
+now compares the answers of all batch sizes and reports a difference instead of solving.
+
+**A second fault found by the tests:** Core ML's outputs of a prediction were freed only when
+the whole search returned. A 3×3×3 test run of 100 cubes ended in "Failed to allocate memory",
+on a Mac short of memory, and a long 4×4×4 search could have done the same on a phone. Each
+prediction now frees its outputs at once (`CoreMLEvaluator`); the test passes on all three
+sizes under the same load.

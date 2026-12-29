@@ -253,11 +253,11 @@ const END_DEPTHS: usize = MAX_SIZE.div_ceil(2);
 /// Position features per brick or layer, one-hot per axis: the layer's depth from the low end if
 /// that is nearer, from the high end if that is, or "the middle layer". So the outer layers and the
 /// middle one have the same features at every `n`.
-pub(crate) const POSITION_FEATURES: usize = 3 * (2 * END_DEPTHS + 1);
+pub const POSITION_FEATURES: usize = 3 * (2 * END_DEPTHS + 1);
 
 /// The geometry [`AlphaZeroNetConfig::BrickNet`] needs of the `n`-cube, as flat row-major arrays.
 /// A brick is any small cube one can see, the centres included.
-pub(crate) struct CubeLayout {
+pub struct CubeLayout {
     pub bricks: usize,
     /// `[bricks, 6]`: the sticker of each brick on each face, `6 n²` where it has none.
     pub stickers: Vec<i64>,
@@ -476,6 +476,87 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
     /// `moves` in notation, separated by spaces.
     fn format_moves(moves: &[u8]) -> String {
         moves.iter().map(|&mv| Self::move_name(mv)).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// The 24 views of a cube: the whole cube turned, its colours renamed so that the solved cube stays
+/// the solved cube, and turned once more to where the moves hold it (one layer of every axis never
+/// turns). A turn of a cube is one turn of its view, so a view is as far from solved as the cube,
+/// while a network reads other stickers: a search that fails on a cube solves a view of it nearly
+/// as often as it solves any cube. Not for a cube without a move for the layers that never turn
+/// ([`FreeCube4`]): a view may turn one of them.
+pub struct CubeViews<const S: usize> {
+    /// Where every sticker goes in each of the 24 whole-cube turns, the cube as it is first.
+    turns: Vec<[usize; S]>,
+    /// The stickers no move moves.
+    held: Vec<usize>,
+    solved: [u8; S],
+}
+
+impl<const S: usize> CubeViews<S> {
+    /// The views of a cube.
+    pub const COUNT: usize = 24;
+
+    pub fn new<C: StickerCube<S, I, P>, const I: usize, const P: usize>() -> Self {
+        let quarter = |turn: fn([i8; 3]) -> [i8; 3]| -> [usize; S] {
+            std::array::from_fn(|i| {
+                let (pos, normal) = sticker_geometry(C::SIZE, i);
+                sticker_index(C::SIZE, turn(pos), turn(normal))
+            })
+        };
+        let quarters = [quarter(|v| [v[2], v[1], -v[0]]), quarter(|v| [v[0], -v[2], v[1]])];
+        let mut turns = vec![std::array::from_fn(|i| i)];
+        let mut next = 0;
+        while next < turns.len() {
+            for quarter in &quarters {
+                let then = turns[next].map(|to| quarter[to]);
+                if !turns.contains(&then) {
+                    turns.push(then);
+                }
+            }
+            next += 1;
+        }
+        assert_eq!(turns.len(), Self::COUNT, "a cube turns 24 ways");
+        // The two bytes of a sticker's number as colours: a sticker that stays keeps both.
+        let ids = [0, 8].map(|shift| std::array::from_fn::<u8, S, _>(|i| (i >> shift) as u8));
+        let stays = |i: usize| ids.iter().all(|ids| (0..P as u8).all(|mv| C::turn(ids, mv)[i] == ids[i]));
+        let held = (0..S).filter(|&i| stays(i)).collect();
+        Self { turns, held, solved: C::solved() }
+    }
+
+    /// View `view` of the cube `stickers`; view 0 is the cube itself.
+    pub fn apply(&self, view: usize, stickers: &[u8; S]) -> [u8; S] {
+        let turned = |cube: &[u8; S], to: &[usize; S]| {
+            let mut after = [0; S];
+            (0..S).for_each(|i| after[to[i]] = cube[i]);
+            after
+        };
+        let to = &self.turns[view];
+        let mut colors = [0; 6];
+        (0..S).for_each(|i| colors[self.solved[i] as usize] = self.solved[to[i]]);
+        let seen = turned(&stickers.map(|color| colors[color as usize]), to);
+        let home = |cube: &[u8; S]| self.held.iter().all(|&i| cube[i] == self.solved[i]);
+        self.turns.iter().map(|back| turned(&seen, back)).find(home).expect("a cube turns to where the moves hold it")
+    }
+
+    /// The moves that solve the cube `stickers`, from `solution`, which solves its view `view`:
+    /// move by move the turn of the cube that the view shows as the solution's.
+    pub fn solution<C: StickerCube<S, I, P>, const I: usize, const P: usize>(
+        &self,
+        view: usize,
+        stickers: &[u8; S],
+        solution: &[u8],
+    ) -> Vec<u8> {
+        let (mut cube, mut seen) = (*stickers, self.apply(view, stickers));
+        let mut moves = Vec::with_capacity(solution.len());
+        for &mv in solution {
+            seen = C::turn(&seen, mv);
+            let shown = |own: &u8| self.apply(view, &C::turn(&cube, *own)) == seen;
+            let own = (0..P as u8).find(shown).expect("a turn of a view is a turn of the cube");
+            cube = C::turn(&cube, own);
+            moves.push(own);
+        }
+        moves
     }
 }
 
@@ -820,6 +901,41 @@ mod tests {
         let depth = cube2_distances();
         assert_eq!(depth.len(), 3_674_160);
         assert_eq!(depth.values().max(), Some(&14));
+    }
+
+    /// A cube has 24 views, itself the first; the solved cube looks solved in each; and a solution
+    /// of a view, turned back move by move, solves the cube.
+    fn views_solve_the_cube<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>() {
+        let views = CubeViews::<S>::new::<C, I, P>();
+        let mut rng = SmallRng::seed_from_u64(5);
+        let scramble: Vec<u8> = (0..30).map(|_| rng.random_range(0..P as u8)).collect();
+        let cube = scramble.iter().fold(C::solved(), |cube, &mv| C::turn(&cube, mv));
+        let seen: Vec<[u8; S]> = (0..CubeViews::<S>::COUNT).map(|view| views.apply(view, &cube)).collect();
+        assert_eq!(seen[0], cube);
+        assert!(seen.iter().enumerate().all(|(i, a)| seen[..i].iter().all(|b| a != b)), "24 different views");
+        for (view, seen) in seen.iter().enumerate() {
+            assert_eq!(views.apply(view, &C::solved()), C::solved());
+            // The scramble undone in the view: the view's move for each of the cube's.
+            let (mut own, mut shown, mut solution) = (cube, *seen, Vec::new());
+            for &mv in scramble.iter().rev() {
+                own = C::turn(&own, mv ^ 1);
+                let next = views.apply(view, &own);
+                solution.push((0..P as u8).find(|&m| C::turn(&shown, m) == next).expect("one turn of the view"));
+                shown = next;
+            }
+            assert_eq!(shown, C::solved());
+            let back = views.solution::<C, I, P>(view, &cube, &solution);
+            assert_eq!(back.iter().fold(cube, |cube, &mv| C::turn(&cube, mv)), C::solved(), "view {view}");
+        }
+    }
+
+    #[test]
+    fn a_solution_of_any_view_solves_the_cube() {
+        views_solve_the_cube::<Cube2, 24, 144, 6>();
+        views_solve_the_cube::<SliceCube3, 54, 324, 18>();
+        views_solve_the_cube::<Cube4, 96, 576, 24>();
+        views_solve_the_cube::<Cube5, 150, 900, 30>();
+        views_solve_the_cube::<crate::games::rubiks_cube::RubiksCube, 54, 324, 12>();
     }
 
     /// Two bricks can take each other's place unseen only if one reaches the other's place with

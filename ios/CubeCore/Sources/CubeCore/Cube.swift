@@ -1,45 +1,65 @@
-/// A quarter turn of one layer of an `n`-cube, numbered as the Rust solver numbers them
-/// (`src/games/ncube.rs`): layer by layer (see [`CubeGeometry.layers`]), each clockwise as seen
-/// from its face, then counter-clockwise. On the 3×3×3 that is `U U' D D' L L' R R' F F' B B'`, on
-/// the 2×2×2 `U U' R R' F F'` (its `D`, `L` and `B` faces stay put).
-public struct Move: Hashable, Sendable {
-    public let index: UInt8
+/// A quarter turn of one layer of an `n`-cube as a hand does it: the layer turns, the rest of the
+/// cube stays where it is. Every layer turns, the middle one of an odd cube too.
+///
+/// A layer is counted from the face it is nearer to (`2R` is the second layer from R) and turns
+/// clockwise as seen from that face, or counter-clockwise (`'`). The middle layer of an odd cube
+/// is counted from L, D or F, as its usual names M, E and S turn.
+public struct Turn: Hashable, Sendable {
+    /// The face its layer is counted from (`0..<6`: U D L R F B).
+    public let face: UInt8
+    /// Its layer's depth from that face (0: the face's own).
+    public let depth: UInt8
+    public let isPrime: Bool
     /// The cube size it belongs to.
     public let size: UInt8
 
-    public init(_ index: UInt8, size: Int) {
-        precondition(Int(index) < CubeGeometry.of(size).moveCount, "invalid move \(index) for size \(size)")
-        self.index = index
+    /// The turn of the layer `depth` layers from `face`, clockwise as seen from `face` unless
+    /// `prime`, counted from the face that names it.
+    public init(face: Int, depth: Int, prime: Bool = false, size: Int) {
+        precondition((0..<6).contains(face) && (0..<size).contains(depth), "no layer \(depth) from face \(face) on size \(size)")
+        let far = 2 * depth > size - 1 || (2 * depth == size - 1 && [0, 3, 5].contains(face))
+        self.face = UInt8(far ? face ^ 1 : face)
+        self.depth = UInt8(far ? size - 1 - depth : depth)
+        isPrime = far ? !prime : prime
         self.size = UInt8(size)
     }
 
     public var geometry: CubeGeometry { .of(Int(size)) }
-    /// The index of the layer it turns in [`CubeGeometry.layers`].
-    public var layer: Int { Int(index / 2) }
-    /// The face it is counted from (`0..<6`: U D L R F B).
-    public var face: Int { geometry.layers[layer].face }
-    public var isPrime: Bool { index % 2 == 1 }
-    public var inverse: Move { Move(index ^ 1, size: Int(size)) }
+    /// The index of its layer in [`CubeGeometry.layers`].
+    public var layer: Int { geometry.layers.firstIndex { $0 == (Int(face), Int(depth)) }! }
+    public var isMiddle: Bool { 2 * Int(depth) == Int(size) - 1 }
+    public var inverse: Turn { Turn(face: Int(face), depth: Int(depth), prime: !isPrime, size: Int(size)) }
     public var name: String { geometry.layerName(layer) + (isPrime ? "'" : "") }
     /// The outward normal of its face.
-    public var axis: SIMD3<Int8> { CubeGeometry.faceNormals[face] }
+    public var axis: SIMD3<Int8> { CubeGeometry.faceNormals[Int(face)] }
     /// Where its layer lies along `axis`, in the doubled coordinates of [`CubeGeometry.stickers`].
-    public var level: Int8 { Int8(size) - 1 - 2 * Int8(geometry.layers[layer].depth) }
+    public var level: Int8 { Int8(size) - 1 - 2 * Int8(depth) }
 }
 
-/// Where an `n`-cube's stickers sit, its layers, and their quarter turns as sticker permutations
-/// derived from them, as in the Rust solver (`src/games/ncube.rs`).
+/// A way to turn the whole cube, one of 24: where every sticker goes, and which face each face
+/// becomes.
+public struct Rotation: Sendable {
+    let to: [UInt16]
+    /// Per face (U D L R F B) the face it turns onto.
+    public let faces: [UInt8]
+}
+
+/// Where an `n`-cube's stickers sit, its layers and their quarter turns as sticker permutations,
+/// and the 24 ways to turn the whole cube, as in the Rust solver (`src/games/ncube.rs`).
 public final class CubeGeometry: Sendable {
-    /// The sizes a [`Cube`] can hold.
-    public static let sizes = 2...3
+    /// The sizes a [`Cube`] can have.
+    public static let sizes = 2...7
     public static let faceNames = ["U", "D", "L", "R", "F", "B"]
+    /// The middle layer's name by the face it is counted from (L, D, F).
+    static let middleNames = [1: "E", 2: "M", 4: "S"]
     /// Outward normals of the faces U D L R F B (`x` right, `y` up, `z` front).
     public static let faceNormals: [SIMD3<Int8>] = [[0, 1, 0], [0, -1, 0], [-1, 0, 0], [1, 0, 0], [0, 0, 1], [0, 0, -1]]
 
     private static let all = sizes.map(CubeGeometry.init)
 
     public static func of(_ size: Int) -> CubeGeometry {
-        all[size - sizes.lowerBound]
+        precondition(sizes.contains(size), "no cube of size \(size)")
+        return all[size - sizes.lowerBound]
     }
 
     public let size: Int
@@ -48,16 +68,24 @@ public final class CubeGeometry: Sendable {
     /// face (U D L R F B), `n²` per face, row by row as the face is seen from outside with U (or,
     /// for U and D, B and F) on top.
     public let stickers: [(position: SIMD3<Int8>, normal: SIMD3<Int8>)]
-    /// The layers that turn: the face each is counted from and its depth (0: the face's own). One
-    /// layer per axis stays put, so no moves turn the whole cube: for odd `n` the middle one, for
-    /// even `n` the D, L and B faces.
+    /// The cube's `3 n` layers, each by the face it is counted from and its depth, axis by axis
+    /// from one face to the one opposite: U to D, L to R, F to B.
     public let layers: [(face: Int, depth: Int)]
-    /// Per move: `next[i] = current[perm[i]]`.
-    let perms: [[UInt8]]
+    /// Per turn (`2 × layer`, `+ 1` for counter-clockwise): `next[i] = current[perm[i]]`.
+    let perms: [[UInt16]]
+    /// The 24 ways to turn the whole cube; the first leaves it as it is.
+    public let rotations: [Rotation]
+    /// Per face the quarter turn of the whole cube that is clockwise as seen from it, in `rotations`.
+    let quarterTurns: [Int]
+    /// `then[a][b]`: the rotation that turns as `a` and then as `b`.
+    let then: [[Int]]
     public let solved: Cube
 
-    public var moveCount: Int { perms.count }
-    public var moves: [Move] { (0..<moveCount).map { Move(UInt8($0), size: size) } }
+    public var stickerCount: Int { stickers.count }
+    /// The cube's turns, layer by layer, each clockwise then counter-clockwise.
+    public var turns: [Turn] {
+        layers.flatMap { layer in [false, true].map { Turn(face: layer.face, depth: layer.depth, prime: $0, size: size) } }
+    }
 
     private init(size n: Int) {
         size = n
@@ -75,16 +103,20 @@ public final class CubeGeometry: Sendable {
             }
             return (position, Self.faceNormals[face])
         }
-        let layers: [(face: Int, depth: Int)] = (0..<6).flatMap { face in
-            let depths = n % 2 == 1 ? (n - 1) / 2 : [0, 3, 4].contains(face) ? n - 1 : 0
-            return (0..<depths).map { (face: face, depth: $0) }
+        var index: [SIMD8<Int8>: UInt16] = [:]
+        for (i, sticker) in stickers.enumerated() { index[Self.key(sticker.position, sticker.normal)] = UInt16(i) }
+        let at = { (position: SIMD3<Int8>, normal: SIMD3<Int8>) in index[Self.key(position, normal)]! }
+
+        // Per axis the layers nearer the first face, the middle one if there is one, then those
+        // nearer the opposite face, outermost last.
+        layers = [(0, 1), (2, 3), (4, 5)].flatMap { near, far in
+            let middle = n % 2 == 1 ? [(face: [0: 1, 2: 2, 4: 4][near]!, depth: n / 2)] : []
+            return (0..<n / 2).map { (face: near, depth: $0) } + middle + (0..<n / 2).reversed().map { (face: far, depth: $0) }
         }
-        self.stickers = stickers
-        self.layers = layers
         perms = layers.flatMap { face, depth in
             [false, true].map { prime in
                 let axis = Self.faceNormals[face]
-                var perm = [UInt8](repeating: 0, count: stickers.count)
+                var perm = [UInt16](repeating: 0, count: stickers.count)
                 for (src, sticker) in stickers.enumerated() {
                     var (position, normal) = sticker
                     if Self.dot(position, axis) == m - 2 * Int8(depth) {
@@ -93,20 +125,47 @@ public final class CubeGeometry: Sendable {
                             normal = Self.rotateClockwise(normal, around: axis)
                         }
                     }
-                    let dst = stickers.firstIndex { $0.position == position && $0.normal == normal }!
-                    perm[dst] = UInt8(src)
+                    perm[Int(at(position, normal))] = UInt16(src)
                 }
                 return perm
             }
         }
+
+        let quarter = { (face: Int) in
+            let axis = Self.faceNormals[face]
+            return stickers.map { at(Self.rotateClockwise($0.position, around: axis), Self.rotateClockwise($0.normal, around: axis)) }
+        }
+        var maps = [stickers.indices.map { UInt16($0) }]
+        var next = 0
+        while next < maps.count {
+            for generator in [quarter(0), quarter(3)] {
+                let then = maps[next].map { generator[Int($0)] }
+                if !maps.contains(then) { maps.append(then) }
+            }
+            next += 1
+        }
+        precondition(maps.count == 24, "a cube turns 24 ways")
+        // The first sticker of a face tells where the face goes.
+        rotations = maps.map { to in Rotation(to: to, faces: (0..<6).map { UInt8(Int(to[$0 * n * n]) / (n * n)) }) }
+        quarterTurns = (0..<6).map { maps.firstIndex(of: quarter($0))! }
+        then = maps.map { a in maps.map { b in maps.firstIndex(of: a.map { b[Int($0)] })! } }
+        self.stickers = stickers
         solved = Cube(size: n, colors: (0..<6 * n * n).map { UInt8($0 / (n * n)) })
     }
 
     /// A layer's name: its face, after its depth from the face when that is not the face itself
-    /// (`2R` is the second layer from R).
+    /// (`2R` is the second layer from R); `M`, `E` or `S` for the middle layer of an odd cube.
     public func layerName(_ layer: Int) -> String {
         let (face, depth) = layers[layer]
+        if 2 * depth == size - 1 { return Self.middleNames[face]! }
         return (depth > 0 ? "\(depth + 1)" : "") + Self.faceNames[face]
+    }
+
+    /// The rotation that undoes `rotation`.
+    func inverse(_ rotation: Int) -> Int { then[rotation].firstIndex(of: 0)! }
+
+    static func key(_ position: SIMD3<Int8>, _ normal: SIMD3<Int8>) -> SIMD8<Int8> {
+        SIMD8(position.x, position.y, position.z, normal.x, normal.y, normal.z, 0, 0)
     }
 
     static func dot(_ a: SIMD3<Int8>, _ b: SIMD3<Int8>) -> Int8 { (a &* b).wrappedSum() }
@@ -119,64 +178,43 @@ public final class CubeGeometry: Sendable {
 }
 
 /// A cube's stickers (colours `0..<6`: U white, D yellow, L orange, R red, F green, B blue), in
-/// the order of [`CubeGeometry.stickers`].
-///
-/// The stickers are bytes in plain integers rather than a `SIMD64<UInt8>`: optimized builds
-/// corrupted memory when such a vector was held across an `await` (Xcode 26.5). They hold up to
-/// 56 stickers, so sizes up to 3.
+/// the order of [`CubeGeometry.stickers`]: the cube as it lies in the hand, however it is held.
 public struct Cube: Hashable, Sendable {
-    /// The `6 n²` stickers, one byte each; the bytes after them stay 0.
-    private var words: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) = (0, 0, 0, 0, 0, 0, 0)
     public let size: Int
+    public private(set) var colors: [UInt8]
 
     public static func solved(_ size: Int) -> Cube { CubeGeometry.of(size).solved }
 
     public init(size: Int, colors: [UInt8]) {
         precondition(CubeGeometry.sizes.contains(size) && colors.count == 6 * size * size)
         self.size = size
-        withUnsafeMutableBytes(of: &words) { bytes in
-            for (i, color) in colors.enumerated() { bytes[i] = color }
-        }
-    }
-
-    private init(size: Int) {
-        self.size = size
+        self.colors = colors
     }
 
     public var geometry: CubeGeometry { .of(size) }
-    public var stickerCount: Int { 6 * size * size }
 
-    public subscript(sticker: Int) -> UInt8 {
-        precondition(sticker < stickerCount)
-        return withUnsafeBytes(of: words) { $0[sticker] }
+    public subscript(sticker: Int) -> UInt8 { colors[sticker] }
+
+    /// Whether every face shows one colour, whichever way the cube is held.
+    public var isSolved: Bool {
+        let area = size * size
+        return (0..<6).allSatisfy { face in colors[face * area..<(face + 1) * area].allSatisfy { $0 == colors[face * area] } }
     }
 
-    public var isSolved: Bool { self == geometry.solved }
-
-    public func applying(_ move: Move) -> Cube {
-        precondition(Int(move.size) == size, "a move of another cube size")
-        var next = Cube(size: size)
-        let count = stickerCount
-        withUnsafeBytes(of: words) { current in
-            withUnsafeMutableBytes(of: &next.words) { next in
-                geometry.perms[Int(move.index)].withUnsafeBufferPointer { perm in
-                    for i in 0..<count { next[i] = current[Int(perm[i])] }
-                }
-            }
-        }
-        return next
+    public func applying(_ turn: Turn) -> Cube {
+        precondition(Int(turn.size) == size, "a turn of another cube size")
+        let perm = geometry.perms[2 * turn.layer + (turn.isPrime ? 1 : 0)]
+        return Cube(size: size, colors: perm.map { colors[Int($0)] })
     }
 
-    public static func == (a: Cube, b: Cube) -> Bool {
-        a.words.0 == b.words.0 && a.words.1 == b.words.1 && a.words.2 == b.words.2 && a.words.3 == b.words.3
-            && a.words.4 == b.words.4 && a.words.5 == b.words.5 && a.words.6 == b.words.6 && a.size == b.size
+    public func applying(_ turns: some Sequence<Turn>) -> Cube {
+        turns.reduce(self) { $0.applying($1) }
     }
 
-    public func hash(into hasher: inout Hasher) {
-        withUnsafeBytes(of: words) { hasher.combine(bytes: UnsafeRawBufferPointer(rebasing: $0[..<stickerCount])) }
-    }
-
-    public func applying(_ moves: some Sequence<Move>) -> Cube {
-        moves.reduce(self) { $0.applying($1) }
+    /// The cube turned as a whole.
+    func turned(_ rotation: Rotation) -> [UInt8] {
+        var after = colors
+        for (i, to) in rotation.to.enumerated() { after[Int(to)] = colors[i] }
+        return after
     }
 }

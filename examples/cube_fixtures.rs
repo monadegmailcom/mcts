@@ -1,16 +1,15 @@
-//! Writes the reference data the iOS cube solver's tests check against (`ios/`): the cube's move
-//! permutations, the network's outputs for random cubes, and beam solves of those cubes.
+//! Writes the reference data the iOS cube solver's tests and its Core ML models are made from
+//! (`ios/`): a cube size's moves and views, the brick network's geometry and its outputs for random
+//! cubes, and beam solves of those cubes with further tries in their views.
 //!
 //! ```text
 //! cargo run --release --features metal,tch --example cube_fixtures -- [cube=3] \
-//!     [model=rubiks_best_t2.safetensors] [out=ios/generated/fixtures.json] [cubes=100] [scramble=100] [seed=2] \
-//!     [width=117] [ranking=mix0.01] [mass=0.58] [margin=17.29] [budget=100]
+//!     [model=scramble234.safetensors] [out=ios/generated/fixtures3.json] [cubes=100] [scramble=100] [seed=2] \
+//!     [width=…] [ranking=…] [mass=…] [budget=…] [tries=24]
 //! ```
 //!
-//! The cubes are the ones `bench_rubiks scramble=100 seed=2` and the lab's presets were measured on.
-//! The default search is the lab's "thorough" preset. With `cube=2` the defaults are the 2x2x2's:
-//! the network `cube2_pilot`, `out=ios/generated/fixtures2.json`, and the search `tune_beam`
-//! found shortest for its cost (width 155 · mix 0.053 · mass 0.998 · margin 4.77 · budget 50).
+//! `cube` is 2, 3 (with its middle layers' turns) or 4: the sizes of the one network `scramble234`.
+//! The default search of each size is the app's (`BeamSettings.recommended` in `ios/CubeCore`).
 
 use std::time::Instant;
 
@@ -19,23 +18,37 @@ use serde::Serialize;
 
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
-use mcts::games::ncube::{Cube2, StickerCube};
-use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve};
-use mcts::games::rubiks_cube::RubiksCube;
+use mcts::games::ncube::{Cube2, Cube4, CubeLayout, CubeViews, SliceCube3, StickerCube};
+use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_views};
 use mcts::inference::BatchEvaluator;
 use mcts::training::AlphaZeroTrainer;
 
 #[derive(Serialize)]
 struct Fixtures {
     model: String,
-    /// Per move (on the 3x3x3 `U U' D D' L L' R R' F F' B B'`, see [`mcts::games::ncube`]):
-    /// `next[i] = current[perm[i]]`.
+    /// Per move, in notation and as a permutation: `next[i] = current[perm[i]]`.
+    moves: Vec<String>,
     perms: Vec<Vec<u8>>,
+    /// The 24 views of the first cube ([`CubeViews`]).
+    views: Vec<Vec<u8>>,
+    layout: Layout,
     /// The network's output for the first cubes: policy logits and value.
     net: Vec<NetCase>,
     search: SearchSettings,
     /// Per cube: its stickers and how the beam solved it.
     solves: Vec<Solve>,
+    /// Network evaluations of all solves.
+    evaluations: u64,
+}
+
+/// The brick network's geometry of the cube ([`CubeLayout`]).
+#[derive(Serialize)]
+struct Layout {
+    bricks: usize,
+    stickers: Vec<i64>,
+    brick_position: Vec<f32>,
+    layer_position: Vec<f32>,
+    moves: Vec<i64>,
 }
 
 #[derive(Serialize)]
@@ -50,15 +63,16 @@ struct SearchSettings {
     width: usize,
     ranking: String,
     mass: f32,
-    margin: f32,
     budget: usize,
+    tries: usize,
 }
 
 #[derive(Serialize)]
 struct Solve {
     stickers: Vec<u8>,
     solution: Option<Vec<u8>>,
-    evaluations: u64,
+    /// The views searched.
+    tries: usize,
 }
 
 struct Args(Vec<String>);
@@ -76,35 +90,35 @@ impl Args {
 fn main() -> Result<(), String> {
     let args = Args(std::env::args().skip(1).collect());
     match args.get("cube", 3)? {
-        2 => write::<Cube2, 24, 144, 6>(&args, ("cube2_pilot", "fixtures2", 155, "mix0.053", 0.998, 4.77, 50)),
-        3 => write::<RubiksCube, 54, 324, 12>(&args, ("rubiks_best_t2", "fixtures", 117, "mix0.01", 0.58, 17.29, 100)),
-        n => Err(format!("cube={n}: only 2 and 3 have an iOS network")),
+        2 => write::<Cube2, 24, 144, 6>(&args, (100, 16, "policy", 1.0, 30)),
+        3 => write::<SliceCube3, 54, 324, 18>(&args, (100, 64, "policy", 0.35, 100)),
+        4 => write::<Cube4, 96, 576, 24>(&args, (10, 4096, "parent0.0307", 0.35, 200)),
+        n => Err(format!("cube={n}: the network solves 2, 3 and 4")),
     }
 }
 
-/// The defaults of a cube size: model, fixtures file name, beam width, ranking, mass, margin and
-/// move budget.
-type Defaults = (&'static str, &'static str, usize, &'static str, f32, f32, usize);
+/// The defaults of a cube size: cubes, beam width, ranking, mass and move budget.
+type Defaults = (usize, usize, &'static str, f32, usize);
 
 fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
     args: &Args,
-    (model, out, width, ranking, mass, margin, budget): Defaults,
+    (cubes, width, ranking, mass, budget): Defaults,
 ) -> Result<(), String> {
-    let model: String = args.get("model", format!("{model}.safetensors"))?;
-    let out: String = args.get("out", format!("ios/generated/{out}.json"))?;
-    let cubes: usize = args.get("cubes", 100)?;
+    let model: String = args.get("model", "scramble234.safetensors".into())?;
+    let out: String = args.get("out", format!("ios/generated/fixtures{}.json", C::SIZE))?;
+    let cubes: usize = args.get("cubes", cubes)?;
     let scramble: usize = args.get("scramble", 100)?;
     let seed: u64 = args.get("seed", 2)?;
     let width: usize = args.get("width", width)?;
     let ranking: BeamRanking = args.get::<String>("ranking", ranking.into())?.parse()?;
     let mass: f32 = args.get("mass", mass)?;
-    let margin: f32 = args.get("margin", margin)?;
     let budget: usize = args.get("budget", budget)?;
+    let tries: usize = args.get("tries", CubeViews::<S>::COUNT)?;
 
     let backend = if Backend::Tch.is_available() { Backend::Tch } else { Backend::Candle };
     let device = NnDevice::best(backend);
-    let net = C::net_config();
     let path = checkpoints::path(&model);
+    let net = checkpoints::net_config::<C, I, P, 1>(&path)?.for_cube(C::SIZE);
     let err = |e: candle_core::Error| e.to_string();
     let mut trainer = AlphaZeroTrainer::<I, P, 1>::new(net, 1e-3, 1e-4, device).map_err(err)?;
     trainer.load_checkpoint(&path).map_err(err)?;
@@ -114,8 +128,9 @@ fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
 
     let identity: [u8; S] = std::array::from_fn(|i| i as u8);
     let perms = (0..P as u8).map(|mv| C::turn(&identity, mv).to_vec()).collect();
+    let layout = CubeLayout::new(C::SIZE, P);
 
-    // The 3x3x3's cubes as the lab's benchmarks scramble them (the same random stream).
+    // The cubes as the lab's benchmarks scramble them (the same random stream).
     let mut rng = SmallRng::seed_from_u64(seed);
     let tasks: Vec<BeamTask<S>> =
         (0..cubes).map(|_| BeamTask { stickers: C::scramble(scramble, &mut rng), budget }).collect();
@@ -138,39 +153,44 @@ fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         .map(|(t, (l, v))| NetCase { stickers: t.stickers.to_vec(), logits: l.to_vec(), value: v[0] })
         .collect();
 
-    let search = BeamSearch { mass, margin, ..BeamSearch::new(width, ranking, 8192) };
+    let all = CubeViews::<S>::new::<C, I, P>();
+    let views = (0..CubeViews::<S>::COUNT).map(|view| all.apply(view, &tasks[0].stickers).to_vec()).collect();
+
+    let search = BeamSearch { mass, ..BeamSearch::new(width, ranking, 8192) };
     let t = Instant::now();
+    let (found, evaluations) = beam_solve_views::<C, _, S, I, P>(evaluator, &tasks, search, tries, 1, 4);
     let solves: Vec<Solve> = tasks
         .iter()
-        .map(|task| {
-            let (solutions, evaluations) = beam_solve::<C, _, S, I, P>(evaluator, 0, std::slice::from_ref(task), search);
-            let solution = solutions.into_iter().next().flatten();
-            Solve { stickers: task.stickers.to_vec(), solution, evaluations }
-        })
+        .zip(found)
+        .map(|(task, (solution, tries))| Solve { stickers: task.stickers.to_vec(), solution, tries })
         .collect();
     let solved: Vec<usize> = solves.iter().filter_map(|s| s.solution.as_ref().map(Vec::len)).collect();
-    let evaluations: u64 = solves.iter().map(|s| s.evaluations).sum();
     println!(
-        "solved {}/{} · {:.1}k evaluations per cube · {:.1} moves · {:.1} s",
+        "solved {}/{} · {:.1}k evaluations per cube · {:.1} moves · {:.2} tries · {:.1} s",
         solved.len(),
         solves.len(),
         evaluations as f64 / solves.len() as f64 / 1000.0,
         solved.iter().sum::<usize>() as f64 / solved.len().max(1) as f64,
+        solves.iter().map(|s| s.tries).sum::<usize>() as f64 / solves.len() as f64,
         t.elapsed().as_secs_f64()
     );
 
     let fixtures = Fixtures {
         model,
+        moves: (0..P as u8).map(C::move_name).collect(),
         perms,
-        net,
-        search: SearchSettings {
-            width,
-            ranking: ranking.to_string(),
-            mass,
-            margin,
-            budget,
+        views,
+        layout: Layout {
+            bricks: layout.bricks,
+            stickers: layout.stickers,
+            brick_position: layout.brick_position,
+            layer_position: layout.layer_position,
+            moves: layout.moves,
         },
+        net,
+        search: SearchSettings { width, ranking: ranking.to_string(), mass, budget, tries },
         solves,
+        evaluations,
     };
     if let Some(dir) = std::path::Path::new(&out).parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

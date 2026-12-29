@@ -1,13 +1,14 @@
 import CoreML
 
-/// A cube size's network as a Core ML model (made by `ios/tools/convert_coreml.py`): input `x`,
-/// one-hot stickers `[batch, 36 n²]`; outputs `logits` `[batch, moves]` and `value` `[batch, 1]`.
+/// The network for one cube size as a Core ML model (made by `ios/tools/convert_coreml.py`):
+/// input `x`, one-hot stickers `[batch, 36 n²]`; outputs `logits` `[batch, moves]` and `value`
+/// `[batch, 1]`.
 ///
 /// The model takes a few fixed batch sizes, so it can run on the Neural Engine; each call is padded
 /// to the next one. Every batch size gets its own instance of the model: an instance prepares for
 /// the size it last ran, and switching costs far more (~25 ms on an M-series Mac) than a call.
 public final class CoreMLEvaluator: CubeEvaluator {
-    public static let batchSizes = [16, 32, 64, 128, 256, 384, 512]
+    public static let batchSizes = [16, 32, 64, 128, 256, 512, 1024, 2048, 4096]
 
     let url: URL
     public let size: Int
@@ -15,42 +16,58 @@ public final class CoreMLEvaluator: CubeEvaluator {
     /// Per batch size: its instance of the model and its input, made on first use.
     private var instances: [Int: (model: MLModel, input: MLMultiArray)] = [:]
 
-    /// Uses a compiled model (`.mlmodelc`) of the `size`-cube's network.
+    /// Uses a compiled model (`.mlmodelc`) of the network for the `size`-cube.
     public init(compiledModel url: URL, size: Int, computeUnits: MLComputeUnits = .all) {
         self.url = url
         self.size = size
         configuration.computeUnits = computeUnits
     }
 
-    /// Loads and prepares the model for every batch size, so no search waits for it.
-    public func prepare() throws {
-        var values: [Float] = [], logPriors: [Float] = []
-        for size in Self.batchSizes {
-            try evaluate(Array(repeating: Cube.solved(self.size), count: size)[...], values: &values, logPriors: &logPriors)
+    /// A batch size at which the model answers otherwise than at the smallest: Core ML computes
+    /// some batch sizes wrongly on some compute units (batch 64 with `.all` on an M-series Mac).
+    public struct WrongAnswers: Error, CustomStringConvertible {
+        public let batch: Int
+        public var description: String { "the network answers wrongly at batch size \(batch) on these compute units" }
+    }
+
+    /// Loads and prepares the model for batches of up to `cubes`, so no search waits for it, and
+    /// checks that every batch size answers alike: the solved cube's outputs, first and last in
+    /// each batch.
+    public func prepare(cubes: Int = batchSizes.last!) throws {
+        let net = NetCube.of(size)
+        var expected: [Float] = []
+        for batch in Self.batchSizes where batch <= max(cubes, Self.batchSizes[0]) {
+            var values: [Float] = [], logits: [Float] = []
+            let stickers = [UInt8](Array(repeating: net.solved, count: batch).joined())
+            try stickers.withUnsafeBufferPointer { try evaluate(stickers: $0, count: batch, values: &values, logits: &logits) }
+            for cube in [0, batch - 1] {
+                let outputs = [values[cube]] + logits[cube * net.moveCount..<(cube + 1) * net.moveCount]
+                if expected.isEmpty { expected = outputs }
+                guard zip(outputs, expected).allSatisfy({ abs($0 - $1) < 0.25 }) else { throw WrongAnswers(batch: batch) }
+            }
         }
     }
 
-    public func evaluate(_ cubes: ArraySlice<Cube>, values: inout [Float], logPriors: inout [Float]) throws {
-        let (stickers, moves) = (6 * size * size, CubeGeometry.of(size).moveCount)
-        let inputs = stickers * 6
-        var start = cubes.startIndex
-        while start < cubes.endIndex {
-            let count = min(Self.batchSizes.last!, cubes.endIndex - start)
+    public func evaluate(stickers: UnsafeBufferPointer<UInt8>, count cubes: Int, values: inout [Float], logits: inout [Float]) throws {
+        let net = NetCube.of(size)
+        let inputs = net.stickerCount * 6
+        precondition(stickers.count == cubes * net.stickerCount, "cubes of another size")
+        var start = 0
+        while start < cubes {
+            let count = min(Self.batchSizes.last!, cubes - start)
             let batch = Self.batchSizes.first { $0 >= count }!
             let (model, x) = try instance(batch)
             let pointer = x.dataPointer.bindMemory(to: Float.self, capacity: batch * inputs)
             pointer.update(repeating: 0, count: batch * inputs)
-            for (i, cube) in cubes[start..<start + count].enumerated() {
-                precondition(cube.size == size, "a cube of another size")
-                for sticker in 0..<stickers {
-                    pointer[i * inputs + sticker * 6 + Int(cube[sticker])] = 1
-                }
+            for sticker in 0..<count * net.stickerCount {
+                pointer[sticker * 6 + Int(stickers[start * net.stickerCount + sticker])] = 1
             }
-            let output = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": x]))
-            let logits = output.featureValue(for: "logits")!.multiArrayValue!
-            let value = output.featureValue(for: "value")!.multiArrayValue!
-            Self.append(value, rows: count, columns: 1, to: &values)
-            Self.append(logits, rows: count, columns: moves, to: &logPriors)
+            // A prediction's outputs are freed here, not when the whole search returns.
+            try autoreleasepool {
+                let output = try model.prediction(from: MLDictionaryFeatureProvider(dictionary: ["x": x]))
+                Self.append(output.featureValue(for: "value")!.multiArrayValue!, rows: count, columns: 1, to: &values)
+                Self.append(output.featureValue(for: "logits")!.multiArrayValue!, rows: count, columns: net.moveCount, to: &logits)
+            }
             start += count
         }
     }

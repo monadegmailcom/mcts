@@ -4,7 +4,8 @@ import SwiftUI
 
 /// The 3-D cube: its outer cubies with their stickers, scaled so every size looks as large. A turn
 /// rotates the cubies of its layer about the face's axis; once done, they snap back and the
-/// stickers take their new colours, so the cubies themselves never move.
+/// stickers take their new colours, so the cubies themselves never move. Any layer turns, a
+/// middle one too: the cube then shows its colours on other faces, as a cube in the hand does.
 @MainActor
 final class CubeScene {
     /// U white, D yellow, L orange, R red, F green, B blue, as in the lab.
@@ -18,7 +19,7 @@ final class CubeScene {
     let scene = SCNScene()
     let camera = SCNNode()
     /// Called after each turn is drawn.
-    var onTurnShown: ((Move) -> Void)?
+    var onTurnShown: ((Turn) -> Void)?
 
     private let cubeNode = SCNNode()
     /// The cubies by their position in the doubled coordinates of `CubeGeometry.stickers`.
@@ -27,7 +28,7 @@ final class CubeScene {
     private let body = CubeScene.material(.init(white: 0.08, alpha: 1))
     private let materials = CubeScene.colors.map(CubeScene.material)
     private var shown: Cube
-    private var queue: [(move: Move, seconds: TimeInterval)] = []
+    private var queue: [(turn: Turn, seconds: TimeInterval)] = []
     private var turning = false
     /// A cube to show once the current turn is done.
     private var pending: Cube?
@@ -123,9 +124,9 @@ final class CubeScene {
         }
     }
 
-    /// Draws `move` after the turns before it.
-    func turn(_ move: Move, seconds: TimeInterval = 0.22) {
-        queue.append((move, seconds))
+    /// Draws `turn` after the turns before it.
+    func turn(_ turn: Turn, seconds: TimeInterval = 0.22) {
+        queue.append((turn, seconds))
         next()
     }
 
@@ -137,15 +138,15 @@ final class CubeScene {
 
     private func next() {
         guard !turning, !queue.isEmpty else { return }
-        let (move, seconds) = queue.removeFirst()
+        let (turn, seconds) = queue.removeFirst()
         turning = true
         let pivot = SCNNode()
         cubeNode.addChildNode(pivot)
-        let layer = cubies.filter { (position, _) in (position &* move.axis).wrappedSum() == move.level }.map(\.value)
+        let layer = cubies.filter { (position, _) in (position &* turn.axis).wrappedSum() == turn.level }.map(\.value)
         layer.forEach { pivot.addChildNode($0) }
         // Clockwise as seen from outside is a negative turn about the outward normal.
-        let axis = SCNVector3(Float(move.axis.x), Float(move.axis.y), Float(move.axis.z))
-        let rotate = SCNAction.rotate(by: move.isPrime ? .pi / 2 : -.pi / 2, around: axis, duration: seconds)
+        let axis = SCNVector3(Float(turn.axis.x), Float(turn.axis.y), Float(turn.axis.z))
+        let rotate = SCNAction.rotate(by: turn.isPrime ? .pi / 2 : -.pi / 2, around: axis, duration: seconds)
         rotate.timingMode = .easeInEaseOut
         let generation = generation
         pivot.runAction(rotate) {
@@ -154,11 +155,11 @@ final class CubeScene {
                     guard generation == self.generation else { return }
                     layer.forEach { self.cubeNode.addChildNode($0) }
                     pivot.removeFromParentNode()
-                    self.shown = self.pending ?? self.shown.applying(move)
+                    self.shown = self.pending ?? self.shown.applying(turn)
                     self.pending = nil
                     self.recolor()
                     self.turning = false
-                    self.onTurnShown?(move)
+                    self.onTurnShown?(turn)
                     self.next()
                 }
             }

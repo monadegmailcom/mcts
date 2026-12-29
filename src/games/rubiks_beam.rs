@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use super::ncube::StickerCube;
+use super::ncube::{CubeViews, StickerCube};
 use crate::alphazero::TrainingPosition;
 use crate::inference::BatchEvaluator;
 use crate::mcts::Distance;
@@ -611,6 +611,43 @@ where
     (solved, evaluations)
 }
 
+/// [`beam_solve_many`] with further tries for the cubes it fails: each in its next view
+/// ([`CubeViews`]), until it is solved or `views` of its views are searched. A wide beam buys a
+/// higher solve rate with every cube's search; tries spend only on the cubes that need them.
+/// Returns per task the solution of the cube itself, whichever view it was found in, and the
+/// number of views searched; and the number of network evaluations.
+pub fn beam_solve_views<C, E, const S: usize, const I: usize, const P: usize>(
+    evaluator: &E,
+    tasks: &[BeamTask<S>],
+    search: BeamSearch,
+    views: usize,
+    group: usize,
+    threads: usize,
+) -> (Vec<(Option<Solution>, usize)>, u64)
+where
+    C: StickerCube<S, I, P>,
+    E: BatchEvaluator<I, P, 1>,
+{
+    let all = CubeViews::<S>::new::<C, I, P>();
+    let mut results = vec![(None, 0); tasks.len()];
+    let mut evaluations = 0;
+    for view in 0..views.clamp(1, CubeViews::<S>::COUNT) {
+        let open: Vec<usize> = (0..tasks.len()).filter(|&i| results[i].0.is_none()).collect();
+        if open.is_empty() {
+            break;
+        }
+        let seen = |&i: &usize| BeamTask { stickers: all.apply(view, &tasks[i].stickers), ..tasks[i] };
+        let seen: Vec<BeamTask<S>> = open.iter().map(seen).collect();
+        let (found, n) = beam_solve_many::<C, E, S, I, P>(evaluator, &seen, search, group, threads, None);
+        evaluations += n;
+        for (task, solution) in found {
+            let i = open[task];
+            results[i] = (solution.map(|s| all.solution::<C, I, P>(view, &tasks[i].stickers, &s)), view + 1);
+        }
+    }
+    (results, evaluations)
+}
+
 /// Training positions along `solution` from the cube `stickers`, labelled like a solved round of
 /// self-play: the policy target is the solution's move, the value target `distance.value(k)`
 /// (e.g. `γ^k`) for a cube `k` moves before the end (the self-play label of a round solved in the
@@ -869,6 +906,41 @@ mod tests {
         assert_eq!(workers.len(), used.len());
         assert_eq!(threads.len(), used.len());
         assert!(workers.iter().all(|&w| w < 3));
+    }
+
+    /// A beam of one by a weak value fails most scrambles; their views give it more tries, and what
+    /// it finds in a view solves the cube itself. The value counts some stickers more than others:
+    /// one that counts all alike would see every view as it sees the cube.
+    #[test]
+    fn a_cube_unsolved_is_tried_in_its_next_views() {
+        let mut solved = [0.0f32; INPUT_SIZE];
+        encode_one_hot(&RubiksState::solved(1), &mut solved);
+        let value = move |states: &[[f32; INPUT_SIZE]], _p: &mut [[f32; POLICY_SIZE]], v: &mut [[f32; 1]]| {
+            for (s, out) in states.iter().zip(v.iter_mut()) {
+                let weighed = s.iter().zip(&solved).enumerate().map(|(i, (a, b))| a * b * (1 + i / 6 % 5) as f32);
+                out[0] = weighed.sum::<f32>() / 162.0;
+            }
+        };
+        let net = FnBatchEvaluator(value);
+        let mut rng = SmallRng::seed_from_u64(8);
+        let scrambled = |_| BeamTask { stickers: RubiksState::scrambled(4, 0, &mut rng).stickers, budget: 8 };
+        let tasks: Vec<BeamTask<NUM_STICKERS>> = (0..24).map(scrambled).collect();
+        let search = by_value(1, 64);
+        let (once, evaluations) = beam_solve_views::<RubiksCube, _, _, _, _>(&net, &tasks, search, 1, 4, 2);
+        let (first, _) = beam_solve_many::<RubiksCube, _, _, _, _>(&net, &tasks, search, 4, 2, None);
+        assert!(once.iter().zip(&first).all(|((solution, views), (_, alone))| solution == alone && *views == 1));
+
+        let (all, more) = beam_solve_views::<RubiksCube, _, _, _, _>(&net, &tasks, search, 24, 4, 2);
+        let solved = |results: &[(Option<Solution>, usize)]| results.iter().filter(|(s, _)| s.is_some()).count();
+        assert!(solved(&once) < tasks.len() && solved(&all) > solved(&once), "{} then {}", solved(&once), solved(&all));
+        assert!(more > evaluations);
+        for ((task, (solution, views)), (before, _)) in tasks.iter().zip(&all).zip(&once) {
+            assert_eq!(*views == 1, before.is_some(), "only a cube unsolved is tried again");
+            if let Some(moves) = solution {
+                assert!(moves.len() <= task.budget && (1..=24).contains(views));
+                assert_eq!(replay(task.stickers, moves), SOLVED_STICKERS);
+            }
+        }
     }
 
     #[test]

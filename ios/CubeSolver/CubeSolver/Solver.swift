@@ -3,28 +3,28 @@ import CubeCore
 import Foundation
 import Observation
 
-/// Runs the searches off the main thread, on each cube size's network, loaded for the GPU when
-/// first needed.
+/// Runs the searches off the main thread, on the network for the cube size in use, loaded for the
+/// GPU when first needed. Another size's network takes its place, so a phone holds one at a time.
 actor SolverEngine {
-    private var evaluators: [Int: CoreMLEvaluator] = [:]
+    private var evaluator: CoreMLEvaluator?
 
     private func loaded(_ size: Int) throws -> CoreMLEvaluator {
-        if let evaluator = evaluators[size] { return evaluator }
+        if let evaluator, evaluator.size == size { return evaluator }
         guard let url = Bundle.main.url(forResource: "CubeNet\(size)", withExtension: "mlmodelc") else {
             throw SolverError.noModel(size)
         }
         let evaluator = CoreMLEvaluator(compiledModel: url, size: size, computeUnits: .cpuAndGPU)
-        try evaluator.prepare()
-        evaluators[size] = evaluator
+        self.evaluator = evaluator
         return evaluator
     }
 
-    func prepare(_ size: Int) throws {
-        _ = try loaded(size)
+    /// Loads the network for `size` and prepares it for beams of up to `width` cubes.
+    func prepare(_ size: Int, width: Int) throws {
+        try loaded(size).prepare(cubes: width)
     }
 
-    func solve(_ cube: Cube, settings: BeamSettings) throws -> BeamResult {
-        try beamSolve(cube, settings: settings, evaluator: loaded(cube.size)) { Task.isCancelled }
+    func solve(_ cube: Cube, settings: BeamSettings, onTry: @Sendable (Int) -> Void) throws -> SolveResult {
+        try CubeCore.solve(cube, settings: settings, evaluator: loaded(cube.size), onTry: onTry) { Task.isCancelled }
     }
 }
 
@@ -38,29 +38,39 @@ enum SolverError: Error, CustomStringConvertible {
     }
 }
 
-/// The app's state: the cube size, the cube, the moves that scrambled it, and the solver's answer.
+/// The app's state: the cube size, the cube, the turns that scrambled it, and the solver's answer.
 @MainActor
 @Observable
 final class Solver {
-    /// The cube sizes with a network.
-    static let sizes = [2, 3]
+    /// Per cube size with a network, the beam widths its slider offers; the default is the solver's
+    /// (`BeamSettings.recommended`). The narrowest still solves most cubes within the tries. The
+    /// widest holds a try to about 20 s and the app to 0.4 GB on an M-series Mac, which is
+    /// estimated as one to three minutes on an iPhone SE (`ios/README.md`).
+    static let widths: [Int: ClosedRange<Int>] = [2: 1...256, 3: 4...1024, 4: 1024...16384]
+    static let sizes = widths.keys.sorted()
+
     let scene = CubeScene(size: 3)
     private(set) var size = 3
     private(set) var cube = Cube.solved(3)
-    /// The quarter turns from the solved cube to `cube`.
-    private(set) var scramble: [Move] = []
+    /// The quarter turns that led to `cube`, from a solved cube.
+    private(set) var scramble: [Turn] = []
     /// The beam width as a power of two, so the slider is finer for narrow beams.
-    var widthExponent = log2(Double(BeamSettings.recommended(size: 3).width))
-    /// The slider's range, widths 8 to 4096: far wider beams run the phone out of memory.
-    static let widthExponents = 3.0...12.0
+    var widthExponent = Solver.exponent(BeamSettings.recommended(size: 3).width)
+    /// Whether a solution turns an odd cube's middle layers (`M`, `E`, `S`), or the two faces
+    /// beside one in its place.
+    var middleTurns = true {
+        didSet { if middleTurns != oldValue { stopPlaying() } }
+    }
     private(set) var status = "Loading the network…"
-    private(set) var solution: [Move]?
+    private(set) var solved: Solution?
     /// The cube the solution solves.
     private(set) var solutionStart: Cube?
     private(set) var solutionStats = ""
     /// Turns of the solution drawn so far while it plays (`nil`: not playing).
     private(set) var played: Int?
     private(set) var isSolving = false
+    /// The try the solver is on, and how many it has.
+    private(set) var attempt: (number: Int, of: Int)?
 
     private let engine = SolverEngine()
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -75,10 +85,10 @@ final class Solver {
 
     private func prepare() async {
         let size = size
-        status = "Loading the \(Self.name(size)) network…"
+        status = "Loading the network for the \(Self.name(size))…"
         do {
             let clock = ContinuousClock.now
-            try await engine.prepare(size)
+            try await engine.prepare(size, width: widthRange.upperBound)
             if size == self.size, status.hasPrefix("Loading") {
                 status = "Network ready (\(Self.format(ContinuousClock.now - clock)))"
             }
@@ -89,37 +99,46 @@ final class Solver {
 
     static func name(_ size: Int) -> String { "\(size)×\(size)×\(size)" }
 
-    /// Switches to the solved `size`-cube, with its network's beam settings.
+    /// Switches to the solved `size`-cube, with its beam width.
     func select(size: Int) {
         guard size != self.size else { return }
         stop()
         self.size = size
         scene.rebuild(size: size)
         show([])
-        widthExponent = log2(Double(BeamSettings.recommended(size: size).width))
+        widthExponent = Self.exponent(BeamSettings.recommended(size: size).width)
         Task { await prepare() }
     }
 
-    /// The moves of the cube's size, for its buttons.
-    var moves: [Move] { CubeGeometry.of(size).moves }
+    /// The cube's layers axis by axis, each with its two turns, for its buttons.
+    var turns: [[Turn]] {
+        let all = CubeGeometry.of(size).turns
+        return stride(from: 0, to: all.count, by: 2 * size).map { Array(all[$0..<$0 + 2 * size]) }
+    }
 
+    /// Whether the cube has middle layers.
+    var hasMiddleLayers: Bool { size % 2 == 1 }
+
+    var widthRange: ClosedRange<Int> { Self.widths[size]! }
+    var widthExponents: ClosedRange<Double> { Self.exponent(widthRange.lowerBound)...Self.exponent(widthRange.upperBound) }
     var width: Int { Self.width(widthExponent) }
 
     static func width(_ exponent: Double) -> Int { Int(pow(2, exponent).rounded()) }
+    static func exponent(_ width: Int) -> Double { log2(Double(width)) }
 
     // MARK: Turning the cube
 
-    /// Turns a layer; the inverse of the last move takes that move back.
-    func turn(_ move: Move) {
+    /// Turns a layer; the inverse of the last turn takes that turn back.
+    func turn(_ turn: Turn) {
         stop()
-        if scramble.last == move.inverse {
+        if scramble.last == turn.inverse {
             scramble.removeLast()
         } else {
-            scramble.append(move)
+            scramble.append(turn)
         }
-        cube = cube.applying(move)
-        scene.turn(move)
-        solution = nil
+        cube = cube.applying(turn)
+        scene.turn(turn)
+        solved = nil
     }
 
     func reset() {
@@ -129,47 +148,66 @@ final class Solver {
     /// Scrambles the solved cube, turn by turn on screen.
     func randomScramble() {
         var rng = SystemRandomNumberGenerator()
-        let moves = try! Notation.parse(Notation.randomScramble(size: size, using: &rng), size: size)
+        let turns = try! Notation.parse(Notation.randomScramble(size: size, using: &rng), size: size)
         show([])
-        scramble = moves
-        cube = Cube.solved(size).applying(moves)
-        for move in moves { scene.turn(move, seconds: 0.08) }
+        scramble = turns
+        cube = Cube.solved(size).applying(turns)
+        for turn in turns { scene.turn(turn, seconds: turns.count > 60 ? 0.05 : 0.08) }
     }
 
-    private func show(_ scramble: [Move]) {
+    private func show(_ scramble: [Turn]) {
         stop()
         self.scramble = scramble
         cube = Cube.solved(size).applying(scramble)
         scene.show(cube)
-        solution = nil
+        solved = nil
         status = ""
     }
 
     // MARK: Solving
 
-    var canSolve: Bool { !Notation.tokens(scramble).isEmpty }
+    var canSolve: Bool { !cube.isSolved }
+
+    /// The solution as turns of the cube, with middle turns or without.
+    var solution: [Turn]? {
+        solved?.turns(middleTurns: middleTurns)
+    }
+
+    /// The solution's length and what it cost to find.
+    var solutionSummary: String {
+        let turns = solution ?? []
+        return "\(Notation.tokens(turns).count) moves (\(turns.count) quarter turns) · \(solutionStats)"
+    }
 
     func solve() {
         stop()
         var settings = BeamSettings.recommended(size: size)
         settings.width = width
         let cube = cube
+        solved = nil
         isSolving = true
-        status = "Solving with beam width \(width)…"
+        attempt = (1, settings.tries)
+        status = "Solving with beam width \(width.formatted())…"
         task = Task {
-            defer { isSolving = false }
+            defer {
+                isSolving = false
+                attempt = nil
+            }
             do {
-                let result = try await engine.solve(cube, settings: settings)
+                let result = try await engine.solve(cube, settings: settings) { number in
+                    Task { @MainActor in
+                        if self.isSolving, cube == self.cube { self.attempt = (number, settings.tries) }
+                    }
+                }
                 guard cube == self.cube else { return }
-                solution = result.solution
+                solved = result.solution
                 solutionStart = cube
-                if let moves = result.solution {
-                    solutionStats = "\(Notation.tokens(moves).count) moves (\(moves.count) quarter turns) · "
-                        + "\(result.evaluations.formatted()) evaluations · \(String(format: "%.2f", result.seconds)) s"
-                    status = "Solved with beam width \(settings.width)"
+                let cost = "\(result.evaluations.formatted()) evaluations · \(String(format: "%.2f", result.seconds)) s"
+                if result.solution != nil {
+                    solutionStats = cost
+                    status = "Solved with beam width \(settings.width.formatted())" + (result.tries > 1 ? " at try \(result.tries)" : "")
                 } else {
-                    status = "No solution within \(settings.maxMoves) quarter turns "
-                        + "(\(result.evaluations.formatted()) evaluations): try a wider beam"
+                    status = "No solution in \(result.tries) tries (\(cost)): try a wider beam"
                 }
             } catch is CubeCore.CancellationError {
                 status = "Stopped"
@@ -187,18 +225,22 @@ final class Solver {
         played == nil && cube == solutionStart && !(solution ?? []).isEmpty
     }
 
-    /// Turns the cube along the solution, back to solved.
+    /// Turns the cube along the solution, to solved.
     func play() {
         guard canPlay, let solution else { return }
         played = 0
         cube = cube.applying(solution)
         scramble = []
-        for move in solution { scene.turn(move, seconds: 0.18) }
+        for turn in solution { scene.turn(turn, seconds: solution.count > 60 ? 0.12 : 0.18) }
     }
 
     private func stop() {
         task?.cancel()
         task = nil
+        stopPlaying()
+    }
+
+    private func stopPlaying() {
         if played != nil {
             played = nil
             scene.show(cube)
