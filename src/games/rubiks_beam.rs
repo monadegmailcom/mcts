@@ -82,23 +82,31 @@ impl Hasher for HashAsIs {
     }
 }
 
-/// The cubes a search has seen, as 64-bit hashes of their stickers: a wide beam on a big cube sees
-/// tens of millions, whose stickers would not fit in memory (40 million cubes of the 4×4×4 take
-/// 4 GB, their hashes 0.5 GB). Two of that many cubes share a hash, so that a new one is dropped
-/// as seen, in about one of 20,000 searches.
+/// The cubes a search remembers, as 64-bit hashes of their stickers: the cubes its beam kept, not
+/// every new cube it ranked, so `width` hashes per step in place of `width` times the moves
+/// expanded (a 4×4×4 search of width 65,536 and 200 steps holds 13 million, 0.1 GB of hashes, where
+/// their stickers would take 1.3 GB). A cube that was ranked out can be reached and ranked again in
+/// a later step. A new cube shares its hash with a remembered one, and is dropped as seen, in
+/// about one of 10,000 such searches.
 #[derive(Default)]
 struct SeenCubes {
     hashes: HashSet<u64, BuildHasherDefault<HashAsIs>>,
+    /// The new cubes of the current step, kept or not: a cube reached twice in a step is ranked once.
+    step: HashSet<u64, BuildHasherDefault<HashAsIs>>,
     /// Per remembered step the hashes it added, oldest first; empty when every step is remembered.
     steps: VecDeque<Vec<u64>>,
 }
 
 impl SeenCubes {
-    /// Notes `stickers`; `false` if the search has seen them before.
-    fn insert<const S: usize>(&mut self, stickers: &[u8; S]) -> bool {
+    fn hash<const S: usize>(stickers: &[u8; S]) -> u64 {
         let mut hasher = StickerHasher::default();
         hasher.write(stickers);
-        let hash = hasher.finish();
+        hasher.finish()
+    }
+
+    /// Remembers `stickers`, a cube the beam kept; `false` if the search remembers them already.
+    fn insert<const S: usize>(&mut self, stickers: &[u8; S]) -> bool {
+        let hash = Self::hash(stickers);
         let new = self.hashes.insert(hash);
         if new && let Some(step) = self.steps.back_mut() {
             step.push(hash);
@@ -106,9 +114,17 @@ impl SeenCubes {
         new
     }
 
+    /// Whether `stickers` are new to this step and not remembered: a cube to rank. It is remembered
+    /// only once the beam keeps it ([`Self::insert`]).
+    fn propose<const S: usize>(&mut self, stickers: &[u8; S]) -> bool {
+        let hash = Self::hash(stickers);
+        !self.hashes.contains(&hash) && self.step.insert(hash)
+    }
+
     /// Starts a step of a search that remembers the cubes of its `memory` latest steps, this one
     /// included, and forgets the older ones. The cubes from before the first step stay.
     fn start_step(&mut self, memory: usize) {
+        self.step.clear();
         if memory == usize::MAX {
             return;
         }
@@ -209,9 +225,9 @@ impl fmt::Display for BeamRanking {
 ///   the units of [`Self::value_score`]: a narrow beam where one cube stands out, up to `width`
 ///   where many look alike.
 ///
-/// `memory` is the number of latest steps whose new cubes a search remembers, to drop a cube it
-/// reaches again: `usize::MAX` (the default) remembers them all, so the search never walks in
-/// circles; `1` only drops a cube reached twice in the same step. A short memory keeps a wide
+/// `memory` is the number of latest steps whose kept cubes a search remembers (see [`SeenCubes`]),
+/// to drop a cube it reaches again: `usize::MAX` (the default) remembers them all, so the search
+/// never walks in circles; `1` only drops a cube reached twice in the same step. A short memory keeps a wide
 /// beam's memory from growing with the length of the search, and must still cover the short
 /// loops (four times the same turn comes back after four steps): ranked by policy on random
 /// 4×4×4 cubes, 1 or 2 steps solved 2 of 100 where 8 steps and all solved 22.
@@ -231,7 +247,8 @@ pub struct BeamSearch {
 
 impl BeamSearch {
     /// `width` cubes per step by `ranking`, every move expanded, no margin, no evaluation limit,
-    /// every cube remembered, for a network trained on values `0.9^(moves to solved)` (the cube's default).
+    /// the kept cubes of every step remembered, for a network trained on values
+    /// `0.9^(moves to solved)` (the cube's default).
     pub const fn new(width: usize, ranking: BeamRanking, max_batch: usize) -> Self {
         Self {
             width,
@@ -465,7 +482,7 @@ where
                         beam.alive = false;
                         break 'expand;
                     }
-                    if beam.seen.insert(&stickers) {
+                    if beam.seen.propose(&stickers) {
                         let log_p = node.log_p + node.priors[mv as usize];
                         children.push(Child { beam: b, stickers, mv, parent: parent as u32, log_p });
                     }
@@ -514,6 +531,7 @@ where
             kept.extend(order);
             start = end;
         }
+        kept.iter().map(|&i| &children[i]).for_each(|c| _ = beams[c.beam].seen.insert(&c.stickers));
         // A ranking from the parents evaluates only the cubes it keeps: they rank the next step.
         let (kept_values, kept_priors): (Vec<f32>, Vec<[f32; P]>) = if ranking.ranks_before_evaluating() {
             kept.iter().for_each(|&i| beams[children[i].beam].evaluations += 1);
@@ -705,6 +723,12 @@ mod tests {
             all.insert(&[step; 4]);
         });
         assert!(!all.insert(&[1; 4]) && all.steps.is_empty());
+        // A cube is ranked once a step, and again in a later step unless the beam kept it.
+        assert!(all.propose(&[9; 4]) && !all.propose(&[9; 4]) && !all.propose(&[1; 4]));
+        all.start_step(usize::MAX);
+        assert!(all.propose(&[9; 4]) && all.insert(&[9; 4]));
+        all.start_step(usize::MAX);
+        assert!(!all.propose(&[9; 4]));
 
         let mut rng = SmallRng::seed_from_u64(3);
         let task = |d| BeamTask { stickers: RubiksState::scrambled(d, 0, &mut rng).stickers, budget: 10 };

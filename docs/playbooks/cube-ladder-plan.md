@@ -1809,7 +1809,534 @@ The thread count is free to choose, it changes no learning. A bigger batch is a 
 (batch 8192 learned less per position in the speed test above) and three minutes from a
 trained network cannot judge it. An epoch's own evaluation and benchmark stop the training for
 about 4 minutes on the Mac, 93 seconds of them a 4×4×4 benchmark at widths 8 and 16 that
-solves nothing; on the L4 not measured yet.
+solves nothing.
+
+**The speed test on the L4 (Dec 27, 19:19 CET).** The second job needed a second L4: the quota
+for custom training was 1 and the running job held it, so the first second job waited 107
+minutes without a machine. The quota was raised to 2 (granted in three minutes); after that
+two tries found no free L4, one got a machine and failed to pull the image, and the fourth
+ran. Both trainers at batch 2048, the new one from the network of `scramble234` at 147 minutes:
+
+| Trainer | Positions per second | GPU use |
+|---|---|---|
+| `scramble234` (the trial tool, one thread makes the positions) | 139,000 to 141,000 (median of its 5-minute records 139,000) | 63% (read from Google's chart) |
+| `train_rubiks`, 4 threads | 161,000 | 70% |
+| `train_rubiks`, 7 threads | 155,000 | 72% |
+
+- **About 15% faster, not the 1.3 to 1.6 times estimated.** Making the positions was only a
+  small part of the GPU's idle time: with 4 or 7 threads the machine's load is 1.5 to 2.0, so
+  the makers mostly wait, and the GPU still idles for 30%. What limits the speed is the one
+  thread that does the SGD steps. Not investigated yet.
+- **First policy losses** 2.348 / 2.069 / 0.965 (4×4×4 / 3×3×3 / 2×2×2), the old run's 2.350 /
+  2.069 / 0.966: the network was taken over as it was.
+- **An epoch's pause on the L4:** evaluation 97 s, benchmark 90 s (64 s of it the 4×4×4 at
+  widths 8 and 16, 0 of 600 solved), together 5% of an hour. With it the gain over the old
+  run is about 8 to 10%.
+- **The network at 147 minutes by the trainer's own measures:** MCTS reach on the 4×4×4
+  12.40 ± 0.34 (the trainer with games stood at about 11.3); 3×3×3 at widths 8 + 16: 194 of
+  600 (the sticker network 296); 2×2×2 600 of 600.
+- **Recommendation: no switch.** The gain is not clear enough to move a run that works.
+
+### The joint network against the 4×4×4-only network (Dec 28, 01:00)
+
+The snapshot after 11 hours (`scramble234_m0660`, about 3.5 billion 4×4×4 positions) on the 100
+random cubes of section 14 (`bench_rubiks cube=4 slices=1 seed=2 scramble=100 cubes=100`, free
+turns, at most 100 moves, ranking by policy, on the Mac), beside `s4_long3` (4×4×4 only, 605M
+positions). Control: `s4_long3` at width 4096 returned its Dec 25 numbers exactly (36 solved,
+38,156,684 evaluations, 3140 moves), so the rows stand side by side.
+
+| Width | `s4_long3` solved of 100 | Joint network solved of 100 | Joint: evaluations per cube | Joint: moves of a solution |
+|---|---|---|---|---|
+| 4096 | 36 | 6 | 398k | 84.0 |
+| 8192 | 64 | 9 | 791k | 84.0 |
+| 16,384 | 85 | 17 | 1.56M | 86.2 |
+
+The joint network is far weaker on these cubes, with about six times the 4×4×4 positions. What
+differs between the two, none of it separated yet:
+
+- **The scrambles.** `s4_long3` was trained on scrambles of the 18 free turns, and the test
+  cubes are scrambled with those same turns: its home. The joint network trains on all 24
+  turns (the rule of section 7). In the 15-minute test above each network was ahead on its own
+  kind of cubes. The hourly benchmark of the run uses the same free-turn cubes, so its 4×4×4
+  columns measure the joint network away from home.
+- **Three sizes in one network:** 35% of the steps go to the smaller cubes, in the same weights.
+- **Batch 2048 against 512:** a quarter of the steps per position.
+
+**The scrambles are not the cause (measured Dec 28, final weights).** At width 4096 by policy
+on 100 cubes scrambled with all 24 turns, at most 100 moves: joint network 7 solved, `s4_long3`
+43. On the free-turn cubes it was 6 and 36. `s4_long3` is ahead on both kinds of cubes, so the
+"home and away" reading above is refuted; three sizes in one network and the batch size remain.
+
+### The run stopped (Dec 28, 10:04 CET)
+
+Stopped on request by `stop=1` in the control file, after 1251.5 of 1440 training minutes:
+step 5,240,000, 10.73 billion positions, learning rate 1.35e-4. Policy losses 2.296 (4×4×4),
+2.014 (3×3×3), 0.906 (2×2×2). The runner was ended with `vertex/runner exit`; the job closed
+as succeeded at 10:05.
+
+| Hours | 2×2×2 width 1 | 3×3×3 width 117, by value | 3×3×3 width 117, by policy | 4×4×4 20 turns, width 2048 (of 100) | 4×4×4 full scrambles, width 4096 (of 40) |
+|---|---|---|---|---|---|
+| 1 | 97 | 30 | 65 | 41 | 4 |
+| 2 to 8 | 100 | 29 to 47 | 82 to 94 | 59 to 63 | 2 to 9 |
+| 9 to 14 | 100 | 42 to 52 | 88 to 93 | 56 to 65 | 3 to 10 |
+| 15 to 20 | 100 | 52 to 62 | 92 to 96 | 64 to 70 | 4 to 8 |
+
+The 3×3×3 at width 1024 by policy: 100 of 100 in every block. The 4×4×4 columns are on
+free-turn cubes (see above). The final weights (1251 minutes) have no block of their own; the
+last one is `scramble234_m1200`.
+
+**Files**, in `gs://rosi-487402-mcts/checkpoints/` and copied to `checkpoints/` on the Mac:
+`scramble234.safetensors` (final weights), `scramble234_m0060` to `_m1200` (20 hourly
+snapshots), `scramble234.scrambles.jsonl`, `scramble234.bench.log`. Scramble training keeps no
+replay buffer: the weights and the records are the run's whole state (the optimizer starts
+anew at a restart, so it needs a `warmup`). The control file in the bucket still holds
+`stop=1`; a later start takes it out itself.
+
+**Going on:** a new job from `vertex/cube-scramble.yaml` as it was at commit 680b42d (image
+`1a803c2`, runner folder `runner-scramble`) with `vertex/runner add scramble234b cube-scramble
+batch=2048`; or, in the main trainer (image `a5a29d3`, folder `runner-cube234s`), a
+new run with `init=scramble234.safetensors lr=0.000135` and the minutes that are left.
+
+### The beam of the final network (Dec 28)
+
+All on fully scrambled cubes (100 random turns of the size's full turn set) with
+`scramble234.safetensors`, on the Mac. Counted are solved cubes and network evaluations per
+cube; several runs shared the GPU, so seconds are not reported.
+
+**Move limits** (ranking by policy). A limit is a setting of its own per size, taken where a
+longer search solves nothing more:
+
+| Size | Limit | Measured |
+|---|---|---|
+| 2×2×2 | 30 | width 1 on 1000 cubes: 543 / 856 / 954 / 999 / 1000 solved at limits 12 / 16 / 20 / 30 / 50 |
+| 3×3×3 | 100 | width 117 on 300 cubes: 234 / 269 / 285 / 298 / 300 at limits 30 / 40 / 60 / 80 / 100 |
+| 4×4×4 | 200 | width 4096 on 100 cubes: 7 at limit 100, 20 at limit 200 |
+
+The hourly benchmark of the run used 40 moves on the 3×3×3 and so undercounted it (269 of 300
+where 100 moves give 300).
+
+**Tuner.** `tune_beam` now takes this network (`slices=1` for the 18-turn 3×3×3, `cube=4` with
+all 24 turns), a `priors` share between 0 (value only) and 1 (policy only) in place of the raw
+mix weight, `value=cube|parent` (evaluate every new cube, or rank by the parent's value so only
+kept cubes are evaluated) and `discount`. It prints each setting as a `bench_rubiks` plan step
+and the evaluations per step. Fronts of 60 trials on 200 cubes, then the candidates on fresh
+cubes:
+
+**3×3×3, 3000 fresh cubes, limit 100:**
+
+| Beam | Solved | Evaluations per cube | Moves |
+|---|---|---|---|
+| `beam:48:policy` | 84.4% | 2159 | 36.5 |
+| `beam:64:policy` | 93.7% | 2418 | 35.3 |
+| `beam:77:parent0.6528:mass0.477:margin14.13` | 98.5% | 2140 | 29.7 |
+| `beam:96:policy` | 98.9% | 2816 | 30.4 |
+| `beam:117:policy` | 99.4% | 3129 | 28.2 |
+| `beam:187:parent0.0249:mass0.632:margin1.4` | 99.93% | 4479 | 26.5 |
+| `beam:160:policy` | 3000 of 3000 | 3816 | 25.7 |
+| `beam:256:policy` | 3000 of 3000 | 5653 | 24.1 |
+| `beam:512:policy` | 3000 of 3000 | 10,382 | 22.8 |
+| Sticker network `rubiks_best_t2`, phone preset `beam:117:mix0.01:mass0.58:margin17.29` | 3000 of 3000 | 14,327 | 54.7 face turns |
+
+The tuned settings win only below 99% (width 77: 98.5% for 2140 evaluations, where the plain
+cap needs 2816). From 99% on the plain policy ranking is the cheapest. The best settings held a
+priors share of 0.3 to 0.5 and a per-cube mass of 0.5 to 0.6; the measured width stayed at 90%
+of the cap or more, so mass and margin did not make the width follow the difficulty. The
+joint network solves all 3000 with about a quarter of the sticker network's evaluations (an
+evaluation of the two networks does not cost the same) and in fewer face turns even if every
+one of its turns were a middle turn (25.7 × 2 = 51.4).
+
+**2×2×2, 10,000 fresh cubes, limit 30:**
+
+| Beam | Solved | Evaluations per cube | Moves |
+|---|---|---|---|
+| `beam:1:policy` | 99.79% | 13 | 13.5 |
+| `beam:2:policy` | 99.99% | 23 | 12.2 |
+| `beam:4:policy` | 10,000 of 10,000 | 43 | 11.4 |
+| `beam:37:parent0.1584:mass0.957:margin0.55` | 10,000 of 10,000 | 144 | 10.77 |
+| `beam:58:mix0.0457:mass0.984:margin3.88` | 10,000 of 10,000 | 1588 | 10.71 |
+| Sticker `cube2_pilot`, `beam:1:mix0.4` | 87.72% | 87 | 16.6 |
+| Sticker `cube2_pilot`, `beam:4:mix0.4` | 99.90% | 221 | 13.2 |
+| Sticker `cube2_pilot`, phone preset `beam:155:mix0.053:mass0.998:margin4.77` | 10,000 of 10,000 | 4560 | 10.74 |
+
+Shortest solutions (`optimal_cube2`, optimal mean 10.65): joint network by policy 39.6% / 83.4%
+/ 98.5% optimal at widths 1 / 8 / 64 (13 / 79 / 526 evaluations); with `mix0.0457` 47.6% /
+91.3% / 99.9% (60 / 324 / 2058); sticker network 21.5% / 56.1% / 88.7% (92 / 376 / 2184), and
+it solves 97.8% at width 1 where the joint network solves all.
+
+**4×4×4, all 24 turns, by policy, limit 200:**
+
+| Width | Solved | Evaluations per cube | Peak memory |
+|---|---|---|---|
+| 4096 | 20 of 100 | 0.75M | |
+| 16,384 | 26 of 40 | 2.2M | 5.7 GB (5 searches at once) |
+| 65,536 | 19 of 20 | 6.0M | 5.5 GB (2 searches at once) |
+
+The solve rate climbs with the width as in the published solvers (55% / 85% / 100% at 65,536 /
+262,144 / 1M for CayleyPy's 4M-weight network): the beam was too narrow, the network is not
+stuck at these rates.
+
+**A width that follows the network's certainty (`tail<ε>`).** The idea: no fixed width; keep the
+cubes that hold a given share of the step's probability, so the beam is narrow where the
+network is sure and wide where it is not. Built as a cut of the beam and a setting of the
+tuner, measured, and removed again (see the result below): the cubes the cap leaves are weighed, and the worst-ranked are dropped while the dropped
+ones hold at most ε of the weight (mass kept = 1 − ε). A cube's weight is the probability of
+its path; under `mix<w>` and `parent<w>` it is that probability times `value^(1/w)`, so one
+distribution ranks and cuts. Three versions on the 3×3×3 (200 cubes, limit 100; the plain width
+124 solves 200 with 3325 evaluations per cube and 28.7 moves):
+
+| Version | Setting | Solved of 200 | Evaluations per cube | Kept per step | Moves |
+|---|---|---|---|---|---|
+| Path probability, cap 4096, mass of all candidates | keep 50% | 134 | 24,602 | 498 | 24.4 |
+| | keep 20% or less | 14 to 21 | 98 to 141 | 1 | |
+| Last turn's prior times `value^k` (no path), cap 1024 | k = 1, keep 50 to 99% | 200 | 15,807 to 19,457 | 722 to 895 | 21.8 |
+| | k = 15, keep 80% | 200 | 6224 | 157 | 39.7 |
+| | k = 15, keep 50% | 40 | 378 | 4 | |
+| Path probability, mass of what the cap leaves, cap 1024 | by policy, keep 80% | 200 | 10,100 | 444 | 22.8 |
+| | by policy, keep 50% | 43 | 2336 | 27 | |
+| | `parent0.1842`, keep 80% | 180 | 6197 | 150 | 34.7 |
+
+Every version has a cliff: a little less mass and the beam falls to a handful of cubes and
+solves a fifth; a little more and it runs near the cap. The tuner over cap, mix-in and mass
+(80 trials, `tune234_c3_capmass`) against the plain cap (`tune234_c3_plain`), same cubes:
+
+| Tuned cap + mix-in + mass | Solved | Evaluations | Plain cap | Solved | Evaluations |
+|---|---|---|---|---|---|
+| `beam:151:parent1.6091:tail3.89e-2` (122 a step) | 200 | 3.53k | width 122 | 199 | 3.32k |
+| `beam:99:parent1.6744:tail2.37e-2` (86 a step) | 193 | 2.97k | width 97 | 196 | 2.92k |
+| `beam:77:parent0.5824:tail2.46e-2` (66 a step) | 185 | 2.58k | width 62 | 185 | 2.47k |
+| `beam:40:parent0.6315:tail2.52e-2` (36 a step) | 146 | 2.02k | width 39 | 154 | 2.07k |
+
+The two fronts coincide, and the tuner chose to drop only 2 to 8% of the mass under a tight
+cap. On the 3×3×3 the number of cubes kept per step decides; choosing it by mass instead of by
+a fixed count gains nothing, because where this network is sure it is not reliably right. The
+ranking by the last turn's prior alone (`weighted<k>`) and the per-step cut (`tail<ε>`) were
+both removed from the code again; the per-cube mass (`mass<p>`) stays.
+
+**4×4×4 tuned** (`tune234_c4_parent`, 40 trials on 40 cubes, at most 1M evaluations per cube,
+parent's value mixed in, per-cube mass, margin):
+
+| Beam | Solved of the 40 tuning cubes | Evaluations per cube | Solved of 40 fresh cubes | Evaluations per cube |
+|---|---|---|---|---|
+| `beam:6554:parent0.0351:mass0.436:margin1.69` | 20 | 795k | 10 | 906k |
+| `beam:4501:parent0.0290:mass0.339:margin2.32` | 19 | 718k | 14 | 754k |
+| `beam:2579:parent0.0277:mass0.440:margin1.12` | 14 | 414k | 3 | 490k |
+| Plain: `beam:4096:policy` (100 other cubes) | 20% | 746k | | |
+
+The front is the best of 40 trials on 40 cubes, and most of its lead is that choice: on fresh
+cubes the three settings solve 10, 14 and 3 of 40. The plain ranking on those same fresh cubes
+(seed 3): 5 of 40 at width 4096 (759k evaluations), 8 at width 4501 (812k), 10 at width 6554
+(1182k). So the tuned ranking keeps a lead, 14 against 8 at width 4501 and the same 10 for a
+quarter fewer evaluations at width 6554, but not the doubling of the tuning cubes.
+
+Width 16,384 on the 40 cubes of the plain probe (seed 2, the tuning cubes; 5 searches at once):
+
+| Beam | Solved of 40 | Evaluations per cube | Peak memory |
+|---|---|---|---|
+| `beam:16384:policy` | 26 | 2.22M | 5.7 GB |
+| `beam:16384:parent0.0351:mass0.436:margin1.69` | 35 | 1.75M | 1.2 GB |
+| `beam:16384:parent0.0290:mass0.339:margin2.32` | 32 | 2.06M | 1.2 GB |
+| `beam:16384:parent0.0351:tail0.05` (per-step mass) | 1 | 1.28M | 3.0 GB |
+| `beam:16384:policy:tail0.05` (per-step mass) | 8 | 2.36M | 5.7 GB |
+
+The same on 40 fresh cubes (seed 3): plain 24 of 40 (2.40M evaluations, 116.2 moves, 6.5 GB),
+first tuned setting 27 (2.10M, 100.4 moves, 1.8 GB), second 29 (2.27M, 122.4 moves, 1.8 GB). On
+fresh cubes the tuned ranking is ahead by 3 to 5 cubes of 40, inside the noise, for 6 to 12%
+fewer evaluations; the 35 against 26 above was mostly the choice of the settings on those
+cubes. What holds on both sets is the memory: less than a third of the plain beam's.
+
+The per-cube mass (only a cube's likely turns are expanded) is what cuts the memory to a fifth:
+the set of seen cubes holds every candidate of every step, and there are five times fewer. The
+per-step mass loses most of the cubes here too, although it keeps about 80% of the cap on
+average: one step in which a single path holds nearly all the weight empties the beam, and what
+was dropped does not come back.
+
+**Per-cube mass, mix-in of the parent's value, cap; only the kept cubes remembered (Dec 28,
+evening).** The three settings that remain: the cap (most cubes per step), the per-cube mass
+(each cube expands only its most likely turns until their priors reach the mass, at least one)
+and the weight of the path's probability against the parent's value (`parent<w>`; `policy` is
+priors only). No margin. New in the search: `kept` remembers only the cubes the beam kept
+instead of every new cube of every step (a duplicate within one step is still dropped); the old
+way stays selectable until the comparison is complete. Solved with every new cube remembered
+against only the kept ones:
+
+| Cubes | Beam | Every new cube | Only kept | Memory |
+|---|---|---|---|---|
+| 2×2×2, 10,000 | width 1 / width 2, by policy | 9979 / 9999 | 9972 / 10,000 | |
+| 3×3×3, 3000 | width 96 / 117, by policy | 2968 / 2983 | 2922 / 2971 | |
+| 4×4×4, 100 | width 4096, by policy | 20 | 18 | |
+| 4×4×4, 200 (seed 2) | width 4096, by policy | 48 | 44 | |
+| 4×4×4, 40 fresh | width 16,384, by policy | 24 | 23 | 6.5 → 1.0 GB (5 searches) |
+| | `parent0.0351:mass0.436:margin1.69` | 27 | 27 | 1.8 → 0.9 GB |
+| | `parent0.0290:mass0.339:margin2.32` | 29 | 29 | 1.8 → 1.2 GB |
+
+With all turns expanded, remembering less costs a few cubes (the beam walks back into cubes it
+had dropped); with the per-cube mass on it costs nothing measurable. The measurements from here
+on remember only the kept cubes.
+
+3×3×3 at cap 64, 1000 cubes (seed 2), limit 100; solved with every new cube remembered / only
+the kept ones. `parent<w>` is given as the priors' share at discount 0.955:
+
+| Priors' share | mass 1 | 0.7 | 0.5 | 0.35 | 0.25 |
+|---|---|---|---|---|---|
+| 1 (`policy`) | 922 / 895 | 914 / 907 | 959 / 970 | 975 / **978** | 960 / 961 |
+| 0.7 (`parent0.1074`) | 842 / 767 | 852 / 847 | 923 / 908 | 933 / 930 | 936 / 935 |
+| 0.55 (`parent0.0563`) | 833 / 680 | 829 / 819 | 878 / 878 | 903 / 903 | 911 / 916 |
+| 0.4 (`parent0.0307`) | 706 / 544 | 821 / 808 | 854 / 867 | 887 / 889 | 903 / 910 |
+| 0.25 (`parent0.0153`) | 535 / 392 | 825 / 806 | 835 / 826 | 869 / 866 | 880 / 880 |
+
+Finer, only kept cubes, mass 0.45 / 0.4 / 0.35 / 0.3 / 0.25 / 0.2: by policy 971, 958, 978, 964,
+961, 936; share 0.95 (`parent0.8748`) 964, 961, 968, 958, 959, 934; share 0.85 (`parent0.2609`)
+957, 954, 953, 942, 948, 933. All near 1880 evaluations per cube. On the 3×3×3 the per-cube
+mass of 0.35 to 0.45 with priors only is best (97.8% against 92.2% for the plain beam at the
+same cap, for fewer evaluations); mixing the parent's value in loses at every mass.
+
+4×4×4 at cap 4096, 200 cubes (seed 2), limit 200, only kept cubes; solved of 200 (evaluations
+per cube, moves of the solved):
+
+| Ranking | mass 1 | 0.5 | 0.35 | 0.25 |
+|---|---|---|---|---|
+| `policy` | 44 (734k, 115) | 48 (723k, 115) | 56 (733k, 139) | 19 (785k, 167) |
+| priors' share 0.7 (`parent0.1074`) | 43 (721k, 98) | 52 (708k, 107) | 70 (709k, 135) | 17 (782k, 155) |
+| priors' share 0.4 (`parent0.0307`) | 23 (756k, 84) | 45 (720k, 106) | **72** (690k, 124) | 28 (769k, 151) |
+
+Reference, the plain beam with every new cube remembered: 48 of 200 (724k). On the 4×4×4 the
+mass of 0.35 with the parent's value mixed in solves half as many cubes again as the plain beam
+at the same cap and the same evaluations (36% against 24%); below 0.35 it falls off sharply,
+and the solutions grow longer as the mass shrinks (the limit of 200 moves comes into reach).
+Between the grid's points, at priors' share 0.4: mass 0.3 solves 67, 0.35 solves 72, 0.4 solves
+74 (674k evaluations, 114 moves), 0.45 solves 61; share 0.7 at mass 0.4 solves 66. The cells from
+66 to 74 are inside the noise of 200 cubes; the plateau is mass 0.3 to 0.4.
+One step below the grid's lowest weight, priors' share 0.25 (`parent0.0153`) at mass 0.35: 76
+(672k evaluations, 116 moves). So along the weight the rate is flat from share 0.7 down to 0.25
+(70, 72, 76) and well above priors only (56). Lower still: share 0.14 (`parent0.0077`) solves 72
+(676k, 114 moves), share 0.08 (`parent0.0038`) solves 69 (688k, 119 moves). Over a factor of 30
+in the weight the rate stays at 69 to 76 of 200: on the 4×4×4 it matters that the parent's value
+is in the ranking, hardly how much. `parent0.0307` stays the setting.
+
+**3×3×3: the cap for 95% and 99%** (3000 fresh cubes, seed 7, limit 100, by policy, only kept
+cubes remembered; the plain beam with every new cube remembered beside it):
+
+| Cap | mass 0.35 | Evaluations per cube | Moves | mass 0.45 | Plain beam | Evaluations per cube |
+|---|---|---|---|---|---|---|
+| 48 | 91.1% | 1536 | 32.9 | 91.4% | 84.4% | 2159 |
+| 64 | 97.0% | 1874 | 31.4 | 97.4% | 93.7% | 2418 |
+| 77 | 98.8% | 2127 | 30.4 | 98.9% | | |
+| 96 | 99.8% | 2493 | 29.1 | 99.6% | 98.9% | 2816 |
+| 117 | 3000 of 3000 | 2900 | 28.1 | 99.9% | 99.4% | 3129 |
+| 160 | 3000 of 3000 | 3738 | 26.9 | 2999 of 3000 | 3000 of 3000 | 3816 |
+
+95% needs a cap of 64 (1874 evaluations), 99% a cap of 96 (2493), every one of 3000 a cap of
+117 (2900). The plain beam needs 77 or so, 117 and 160 for the same rates.
+
+**4×4×4 on fresh cubes** (seed 3, not used for choosing; limit 200; 5 searches at once):
+
+| Beam | Cap 4096, solved of 200 | Evaluations per cube | Cap 16,384, solved of 100 | Evaluations per cube |
+|---|---|---|---|---|
+| `parent0.0307:mass0.35:kept` | **66** | 698k | | |
+| `parent0.0307:mass0.4:kept` | 54 | 706k | 72 | 2.04M |
+| `policy:mass0.35:kept` (no mix-in) | 47 | 746k | 61 | 2.53M |
+| `policy:kept` (plain, only kept cubes remembered) | 38 | 742k | 56 | 2.44M |
+| `policy` (plain, every new cube remembered) | 38 | 744k | | |
+
+The lead holds on fresh cubes: 33% against 19% at cap 4096, 72 against 56 of 100 at cap 16,384
+for a sixth fewer evaluations. Both parts carry it, the mass (38 → 47) and the parent's value on
+top (47 → 66). Mass 0.4 was the best cell on the choosing cubes (74) and is behind here (54):
+the two masses are not told apart by 200 cubes; over both sets 0.35 solves 138 of 400, 0.4
+solves 128, the plain beam 86. Mass 0.35 is the setting from here on. On the 3×3×3 the mix-in
+loses, so the setting is per size: priors only there, priors' share 0.4 on the 4×4×4.
+
+A limit of 255 moves (the most the search stores) instead of 200, on the choosing cubes at cap
+4096: 73 solved against 72. The limit of 200 does not hold the search back.
+
+**Memory of one search at a time.** The process's peak memory (RSS) is the program and the
+network (0.17 GB on the CPU, 0.20 GB on the GPU), the network's working memory for one batch,
+and the search's own bookkeeping. On the GPU the first two blur the picture: the 3×3×3 at cap 64
+to 117 shows 0.49 to 0.61 GB, which is the GPU backend's cache for the many batch sizes the
+per-cube mass produces; on the CPU the same searches take 0.18 GB, 0.01 GB above the bare
+program. So the bookkeeping is measured on the CPU with a small batch (512 cubes per network
+call), 4×4×4, limit 200:
+
+| Search | Steps run | Peak memory | Above the bare program |
+|---|---|---|---|
+| Plain, cap 4096, every new cube remembered | 200 | 0.83 GB | 0.66 GB |
+| `parent0.0307:mass0.35:kept`, cap 4096 | 200 | 0.24 GB | 0.07 GB |
+| `parent0.0307:mass0.35:kept`, cap 65,536 | 92 (solved) | 0.42 GB | 0.25 GB |
+
+Remembering only the kept cubes and building only the likely turns takes a tenth of the plain
+search's memory at the same cap. It grows with cap times steps, about 40 to 80 bytes per kept
+cube and step, so cap 65,536 run to the limit of 200 steps is about 0.5 GB. The network's batch
+is the other part and is a free choice: with 8192 cubes per call on the CPU the same searches
+peak at 0.55 GB (cap 4096) and 1.3 GB (cap 16,384 and 65,536). On the GPU with batches of 8192
+one search peaks at 0.30 GB (cap 4096), 0.44 GB (16,384), 0.60 GB (65,536, solved in 70 steps)
+and 0.79 GB (131,072, solved in 62 steps); the plain search with every new cube remembered at
+0.86 GB (4096) and 1.75 GB (16,384).
+
+**4×4×4: the cap for 95% and beyond** (`parent0.0307:mass0.35:kept`, fresh cubes of seed 3,
+limit 200, 5 searches at once on the Mac's GPU, 4 at cap 131,072; cap 24,576 is from the views
+test below, same cubes):
+
+| Cap | Solved | Evaluations per cube | Moves | Seconds per cube | Peak memory, all searches |
+|---|---|---|---|---|---|
+| 4096 | 66 of 200 | 0.70M | 123.0 | 4.0 | |
+| 16,384 | 77 of 100 | 2.14M | 117.0 | 11.7 | 1.8 GB |
+| 24,576 | 87 of 100 | 2.88M | 111.4 | 15.9 | |
+| 32,768 | 90 of 100 | 3.58M | 105.8 | 19.6 | 1.8 GB |
+| 65,536 | 100 of 100 | 5.88M | 96.2 | 32.1 | 2.2 GB |
+| 131,072 | 100 of 100 | 10.65M | 88.2 | 57.9 | 2.6 GB |
+
+95% lies between cap 32,768 and 65,536; at 65,536 and at 131,072 every one of the 100 cubes is
+solved (the same 100 cubes at both caps). A hundred cubes without a failure bound the rate at
+about 97% and up, so 99% is not shown by this, only not contradicted. Then cap 65,536 on 200
+cubes of a seed no run had used (seed 11): 200 of 200 solved, 5.88M evaluations and 96.2 moves
+per cube, 32.2 s per cube. With the 100 above that is 300 of 300, which bounds the rate at about
+99% and up. (The two runs' mean moves agree to the digit, 9620 moves for 100 cubes and 19,240
+for 200; the cubes are different, checked at cap 1024: 9 of 100 solved on seed 3, 15 of 100 on
+seed 11.) The plain beam at cap 65,536 solved 19 of
+20 for 6.0M evaluations with 5.5 GB for two searches.
+
+Beside the published solver (CayleyPy, arXiv 2502.13266v1, Table 3 as read through a web
+fetch, not checked against the figures: ResMLP of 4M weights and 10 layers for the 4×4×4 alone,
+8 billion training cubes, 20 scrambles of the Santa 2023 set, at most 200 steps, three
+networks). Solved / mean moves per width: 2^16: 0.80 / 61.9, 0.55 / 60.2, 0.85 / 64.1; 2^18:
+1.00 / 58.1, 0.85 / 56.7, 0.95 / 58.5; 2^20: 1.00 / about 55; 2^22: about 52; 2^24: about 50. The
+widths beyond 2^18 shorten the solutions, they are not needed to solve. Here one
+network of 3.3M weights for three sizes solves 100 of 100 at 65,536, with longer solutions (96
+moves). The evaluations differ by more than the widths say: CayleyPy ranks by value and
+evaluates every candidate (width × 24 a step), this beam evaluates only the kept cubes (width a
+step).
+
+**The settings per size, in one table** (final network, fully scrambled cubes, only kept cubes
+remembered):
+
+| Cube | Setting | Cap | Solved | Evaluations per cube | Moves | Search memory |
+|---|---|---|---|---|---|---|
+| 2×2×2 | priors only | 1 | 99.72% of 10,000 | 13 | | none measurable |
+| | | 2 | 10,000 of 10,000 | 23 | | |
+| 3×3×3 | priors only, mass 0.35 | 64 | 97.0% of 3000 | 1874 | 31.4 | 0.01 GB |
+| | | 96 | 99.8% | 2493 | 29.1 | 0.01 GB |
+| | | 117 | 3000 of 3000 | 2900 | 28.1 | 0.01 GB |
+| 4×4×4 | priors' share 0.4, mass 0.35 | 32,768 | 90 of 100 | 3.58M | 105.8 | about 0.25 GB (scaled) |
+| | | 65,536 | 100 of 100 | 5.88M | 96.2 | 0.25 GB measured at 92 steps, about 0.5 GB at 200 (scaled) |
+| | | 131,072 | 100 of 100 | 10.65M | 88.2 | 0.5 to 1 GB (scaled) |
+
+The search memory is the bookkeeping of one search above the bare program, measured for the
+3×3×3 and for the 4×4×4 at cap 65,536 (0.25 GB for a search solved in 92 steps), scaled with cap
+and steps for the rest.
+
+The networks' sizes: the joint brick network has 3,322,209 weights (4 blocks of two 512×512
+layers, 2.1M; the layer from the bricks into the trunk, 1.05M); the 3×3×3 sticker network
+`rubiks_best_t2` 13,482,765 (hidden 1024, 6 blocks); the 2×2×2 sticker network `cube2_pilot`
+2,316,935.
+
+**The history in the code (Dec 29).** Remembering only the kept cubes is now the search's only
+history; the switch `kept_only`, the benchmark's option `kept` and the old way (every new cube
+remembered) are removed. A plan step without `:kept` now means what `:kept` meant in the tables
+above: `beam:96:policy:mass0.35` and `beam:96:policy` on the 3000 cubes of seed 7 give 2994 and
+2922 again. It holds for every user of the search, the beam phase of `train_rubiks` included.
+`memory<n>` stays as it was (a window over the kept cubes). The phone's Swift solver is separate
+code and has neither the parent's value in the ranking nor this history.
+
+### Several views of one cube instead of several networks (Dec 28, evening)
+
+The CayleyPy paper searches every cube with several separately trained networks and takes the
+shortest solution. The question here: do such tries fail independently, so that `k` tries
+solve `1 − (1 − p)^k` of the cubes, and is that cheaper than one wider beam? Tested without a
+second network: the same network on the same cube **seen from another side** (the whole cube
+turned, the colours renamed so that solved stays solved; `views<k>` in a `bench_rubiks` plan
+step, built from the sticker geometry and checked at start: a view keeps the solved cube and a
+turn of the cube is one turn of the view). The network is not symmetric, so every view is
+another search.
+
+3×3×3, 1000 fully scrambled cubes (seed 2), 100 moves, `policy:mass0.35:kept`:
+
+| width | one view solves | by any of 2 / 3 / 4 / 6 views | formula for 2 / 3 / 4 / 6 | a view solves of another's failures |
+|---|---|---|---|---|
+| 16 | 45–49% | 72.2 / 84.8 / 91.7 / 97.0% | 73.0 / 85.6 / 92.5 / 97.8% | 46.5% |
+| 32 | 76–79% | 93.7 / 98.1 / 99.7 / 100% | 94.8 / 98.8 / 99.8 / 100% | 76.2% |
+
+**The views fail almost independently**: a view solves a cube another view failed on nearly as
+often as it solves any cube. Against one wider beam on the same cubes (evaluations per cube):
+
+| | solved | evaluations | moves |
+|---|---|---|---|
+| width 32, one view | 76.2% | 1128 | |
+| width 64 | 97.8% | 1881 | 31.8 |
+| width 96 | 99.7% | 2469 | 28.8 |
+| width 128 | 99.9% | 3086 | 27.5 |
+| width 192 | 100% | 4316 | 26.2 |
+| width 32, all 6 views run | 100% | 6769 | 26.1 |
+| width 16, all 6 views run | 97.0% | 3736 | 29.0 |
+
+Read with care, because the two rows with 6 views let every view run to its end:
+
+- **Independent for the bulk, less so in the tail**: the cubes left unsolved are 1.4 to 1.6
+  times the formula's (19 against 12 after 3 views at width 32, 30 against 22 after 6 views at
+  width 16), so some cubes are hard from every side. That matters for 99% and 99.9%.
+- **Views side by side, the rest stopped when the first solves**: not measured. Estimated from
+  the figures above (a solved search about 550 evaluations, a failed one up to 3200): 3 views
+  at width 32 about 1800 evaluations for 98.1%, against 1881 for 97.8% at width 64; 4 views
+  about 2200 for 99.7%, against 2469 at width 96. About a tie with the wider beam. Twice the
+  width is better than an independent second try (76% → 98% against 94%), but a view that is
+  stopped early is cheaper than its share.
+- **A second try only after a failure is the cheap way to a high rate**: a second view is
+  needed for 24% of the cubes, a third for 6%. Computed from the measured figures, not run:
+  about 1500 evaluations per cube for 100% at width 32, against 4316 at width 192 and 3086 for
+  99.9% at width 128. Most of that gain is the retry and not the view: a retry with a wider
+  beam (32, then 64) comes to about 1700 by the same estimate, and the two are not compared by
+  a run. The price is the worst case: a failed try runs to the move limit.
+- The shortest solution of 6 views at width 32 is as short as that of width 192.
+- Nothing here carries over to the 4×4×4, which is measured below.
+
+**The 4×4×4 (Dec 29, night).** 100 fresh full scrambles (seed 3, the first 100 of the 200 of
+the fresh-cube check), at most 200 moves, `parent0.0307:mass0.35:kept`. Six views at cap 4096
+(`views4_six.jsonl`, all six run to their end) against one view at six times the cap
+(`views4_wide.jsonl`). Counted in evaluations. As run, the six views cost 45% more than the wide
+beam for a solve rate that 100 cubes cannot tell apart; only the schemes computed further down
+are cheaper.
+
+| | solved of 100 | evaluations per cube | moves |
+|---|---|---|---|
+| one view, cap 4096 (mean of the six) | 34 | 696k | 123 |
+| six views, cap 4096, all run to the end | **93** | 4175k | 110.6 (shortest) |
+| one view, cap 24,576 | **87** | 2879k | 111.4 |
+| one view, cap 16,384, mass 0.4 (`fresh4_16384_first.jsonl`, same cubes) | 72 | 2035k | 101.5 |
+
+Per view 39, 27, 31, 31, 39, 37 solved. Any of k views, averaged over every choice of k:
+
+| views | 1 | 2 | 3 | 4 | 5 | 6 |
+|---|---|---|---|---|---|---|
+| solved by any | 34.0 | 55.7 | 70.2 | 80.2 | 87.5 | 93 |
+| 1 − (1 − 0.34)^k | 34.0 | 56.4 | 71.3 | 81.0 | 87.5 | 91.7 |
+
+- **The views are independent here, as far as 100 cubes show**: the union follows the formula,
+  a view solves 33% of another view's failures (its own rate is 34%), and the cubes solved by
+  0, 1, … 6 views number 7, 33, 27, 19, 11, 2, 1 against 8, 26, 33, 23, 9, 2, 0 for independent
+  tries. No heavier tail is visible, unlike on the 3×3×3, but 7 unsolved cubes say little.
+- **So separately trained networks could at best equal this in solve rate**: the formula for
+  independent tries is already met by one network and its views, without any training (100
+  cubes, one seed). What other networks might still add is shorter solutions.
+- **Six views against six times the cap: 93 against 87, not a secured difference.** 81 cubes
+  are solved by both, 12 only by the views, 6 only by the wide beam, 1 by neither (p ≈ 0.24).
+  The solutions are equally long. The wide beam solves every cube the first view solves.
+- **The cost depends on how the views are run.** A step costs about 4000 evaluations at cap
+  4096 and 23,400 at cap 24,576 (5.9 times). Computed with that from each cube's solution
+  lengths, not run:
+
+  | | solved | evaluations per cube | worst case | moves |
+  |---|---|---|---|---|
+  | six views side by side, all stopped when the first solves | 93 | about 2800k | 4800k | 110.6 |
+  | one view after the other, the next only after a failure | 93 | about 1950k | 4800k | 125.3 |
+  | cap 4096, then cap 24,576 after a failure | 87 | about 2590k | 5490k | |
+  | one view at cap 24,576 (measured) | 87 | 2879k | 4690k | 111.4 |
+
+  Side by side the views cost what the wide beam costs and find the shortest of the six. One
+  after the other they cost a third less, because 39% of the cubes need one view and a solved
+  search stops at about 120 of 200 moves; the solution is then the first one found.
+- **Memory**: not measured for views. One after the other they need what one search at cap
+  4096 needs (0.30 GB), the wide beam between 0.44 GB (cap 16,384) and 0.60 GB (cap 65,536).
+  Side by side they hold six searches at once and lose that advantage.
+- **Open**: more than six views (the formula gives 96% for 8 and 99% for 12; there are 24),
+  views on a second set of cubes, and a run of the retry scheme itself.
 
 ### The comparison when the run is done
 

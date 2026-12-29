@@ -1,5 +1,5 @@
 //! Tunes the beam solver for a trained network by multi-objective TPE ([`mcts::tuning`]): which
-//! width, mix weight, prior mass and margin solve the most random cubes with the fewest network
+//! width, ranking, prior mass and margin solve the most random cubes with the fewest network
 //! evaluations. The result is a Pareto front, not one winner: the settings no other setting beats
 //! in both cubes solved and evaluations per cube, from cheap to thorough.
 //!
@@ -15,12 +15,18 @@
 //! (the next seed), to show whether it was only good on these.
 //!
 //! Options (`key=value`):
-//! - `cube=3` (`2` to `5`, see [`mcts::games::ncube`]), `objective=solved|moves`
+//! - `cube=3` (`2` to `5`, see [`mcts::games::ncube`]), `slices` (the turns, as in `bench_rubiks`),
+//!   `objective=solved|moves`
 //! - `model=` (required): the network, a file in the checkpoint folder
 //! - `evals=` (required): network evaluations per cube, e.g. `150000`
 //! - beam settings, each a value (fixed) or a range (tuned, see [`mcts::tuning::Param`]):
-//!   `width=64..2048:log:int`, `mix=0..1` (`ln value + mix × Σ ln p`), `mass=0.5..1` (prior mass
-//!   expanded per cube), `margin=0.5..20:log` (in log units; `inf` = off)
+//!   `width=64..2048:log:int`, `priors=0..1` (what the ranking weighs: `0` the network's moves to
+//!   solved alone, `1` the path's `Σ ln p` alone, between them `(1 − priors) × -moves + priors ×
+//!   Σ ln p`), `mass=0.5..1` (prior mass expanded per cube), `margin=0.5..20:log` (in log units;
+//!   `inf` = off)
+//! - `value=cube|parent`: whose value the ranking takes. The cube's own, so every new cube is
+//!   evaluated ([`BeamRanking::Mix`]), or its parent's, so only the kept ones are
+//!   ([`BeamRanking::Parent`]). `discount=0.9`: the network's values are `discount^(moves to solved)`
 //! - `trials=40`, `startup=10` (random trials before TPE), `tune_seed=1`, `min_solved=10`,
 //!   `sampling=joint|independent` (see [`mcts::tuning::Sampling`]), `validate=1` (`0`: no check
 //!   on new cubes)
@@ -38,7 +44,7 @@ use serde_json::json;
 
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
-use mcts::games::ncube::{Cube2, Cube4, Cube5, StickerCube, cube2_distances};
+use mcts::games::ncube::{Cube2, Cube4, Cube5, FreeCube4, SliceCube3, StickerCube, cube2_distances};
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
 use mcts::games::rubiks_cube::RubiksCube;
 use mcts::inference::InferenceService;
@@ -63,7 +69,20 @@ impl Args {
 }
 
 /// The beam settings a trial sets, by name.
-const SETTINGS: [(&str, &str); 4] = [("width", "64..2048:log:int"), ("mix", "0..1"), ("mass", "0.5..1"), ("margin", "0.5..20:log")];
+const SETTINGS: [(&str, &str); 4] =
+    [("width", "64..2048:log:int"), ("priors", "0..1"), ("mass", "0.5..1"), ("margin", "0.5..20:log")];
+
+/// The ranking that weighs the moves to solved by `1 − priors` and the path's `Σ ln p` by `priors`,
+/// for values `discount^(moves to solved)`, with the cube's own value or its parent's.
+fn ranking(priors: f64, discount: f32, parent: bool) -> BeamRanking {
+    let weight = (priors / (1.0 - priors)) as f32 * -discount.ln();
+    match (priors, parent) {
+        (p, _) if p >= 1.0 => BeamRanking::Policy,
+        (_, true) => BeamRanking::Parent(weight),
+        (p, false) if p <= 0.0 => BeamRanking::Value,
+        (_, false) => BeamRanking::Mix(weight),
+    }
+}
 
 /// A beam setting: fixed, or tuned in a range.
 enum Setting {
@@ -95,9 +114,10 @@ impl Outcome {
     fn describe(&self, cubes: usize) -> String {
         let optimal = self.optimal.map_or(String::new(), |n| format!(" ({:.0}% optimal)", 100.0 * n as f64 / self.solved.max(1) as f64));
         format!(
-            "solved {}/{cubes} · {:.1}k evals/cube · {:.2} moves{optimal}",
+            "solved {}/{cubes} · {:.1}k evals/cube, {:.0} a step · {:.2} moves{optimal}",
             self.solved,
             self.evals_per_cube / 1e3,
+            self.evals_per_cube / self.moves_or_budget.max(1.0),
             self.mean_moves
         )
     }
@@ -114,7 +134,9 @@ fn run() -> Result<(), String> {
     let args = Args(std::env::args().skip(1).collect());
     match args.get("cube", 3)? {
         2 => tune::<Cube2, 24, 144, 6>(args),
+        3 if args.get("slices", 0)? != 0 => tune::<SliceCube3, 54, 324, 18>(args),
         3 => tune::<RubiksCube, 54, 324, 12>(args),
+        4 if args.get("slices", 1)? == 0 => tune::<FreeCube4, 96, 576, 18>(args),
         4 => tune::<Cube4, 96, 576, 24>(args),
         5 => tune::<Cube5, 150, 900, 30>(args),
         n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
@@ -145,6 +167,15 @@ fn tune<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>
         .collect::<Result<_, String>>()?;
     let params: Vec<Param> =
         settings.iter().filter_map(|(_, s)| if let Setting::Tuned(p) = s { Some(p.clone()) } else { None }).collect();
+    let parent = match args.get("value", "cube".to_string())?.as_str() {
+        "cube" => false,
+        "parent" => true,
+        other => return Err(format!("value='{other}' is not cube or parent")),
+    };
+    let discount: f32 = args.get("discount", 0.9)?;
+    if !(discount > 0.0 && discount < 1.0) {
+        return Err(format!("discount={discount} is not between 0 and 1"));
+    }
     let trials: usize = args.get("trials", 40)?;
     let validate = args.get::<u8>("validate", 1)? != 0;
     let min_solved: usize = args.get("min_solved", 10)?;
@@ -186,12 +217,12 @@ fn tune<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>
             Setting::Fixed(v) => *v,
             Setting::Tuned(_) => *tuned.next().expect("a value per tuned setting"),
         };
-        let [width, mix, mass, margin] = [0, 1, 2, 3].map(|i| value(&settings[i].1));
+        let [width, priors, mass, margin] = [0, 1, 2, 3].map(|i| value(&settings[i].1));
         BeamSearch {
             mass: mass as f32,
             margin: margin as f32,
             max_evaluations: evals,
-            ..BeamSearch::new(width as usize, BeamRanking::Mix(mix as f32), beam_batch)
+            ..BeamSearch::new(width as usize, ranking(priors, discount, parent), beam_batch)
         }
     };
     let attempt = |search: BeamSearch, tasks: &[BeamTask<S>]| solve::<C, S, I, P>(&service, search, tasks, threads, optimal.as_ref());
@@ -204,9 +235,11 @@ fn tune<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>
     // What the trials of this run have in common: an earlier run's trials continue only if it matches.
     let space = format!(
         "{model} · {cubes} cubes of {scramble} quarter turns, seed {seed}, {budget} moves, {evals} evaluations · {} · \
-         maximising {} and -evaluations (all of them below {min_solved} solved) · {sampling:?}",
+         maximising {} and -evaluations (all of them below {min_solved} solved) · {sampling:?} · value of the {} · \
+         discount {discount}",
         if by_moves { "-moves (unsolved: budget)" } else { "solved" },
-        SETTINGS.iter().map(|&(name, default)| format!("{name}={}", args.raw(name).unwrap_or(default))).collect::<Vec<_>>().join(" ")
+        SETTINGS.iter().map(|&(name, default)| format!("{name}={}", args.raw(name).unwrap_or(default))).collect::<Vec<_>>().join(" "),
+        if parent { "parent" } else { "cube" }
     );
     let names: Vec<&str> = params.iter().map(|p| p.name.as_str()).collect();
     for line in std::fs::read_to_string(&out).unwrap_or_default().lines() {
@@ -252,13 +285,16 @@ fn tune<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>
     Ok(())
 }
 
+/// The beam as a step of a `bench_rubiks` plan, e.g. `beam:117:mix0.012:mass0.58:margin17.3`.
 fn describe(beam: &BeamSearch) -> String {
-    let margin = if beam.margin.is_finite() { format!("{:.2}", beam.margin) } else { "off".into() };
-    let mix = match beam.ranking {
-        BeamRanking::Mix(w) => format!("mix {w:.2}"),
+    let ranking = match beam.ranking {
+        BeamRanking::Mix(w) => format!("mix{w:.4}"),
+        BeamRanking::Parent(w) => format!("parent{w:.4}"),
         ranking => ranking.to_string(),
     };
-    format!("width {} · {mix} · mass {:.2} · margin {margin}", beam.width, beam.mass)
+    let mass = if beam.mass < 1.0 { format!(":mass{:.3}", beam.mass) } else { String::new() };
+    let margin = if beam.margin.is_finite() { format!(":margin{:.2}", beam.margin) } else { String::new() };
+    format!("beam:{}:{ranking}{mass}{margin}", beam.width)
 }
 
 /// Solves `tasks` with `search` on `threads` threads; `optimal` holds the optimal solution length

@@ -34,8 +34,10 @@
 //!   - Beam options: the ranking, `value` (the default), `policy`, `top<k>`, `mix<weight>` or
 //!     `parent<weight>` (see [`mcts::games::rubiks_beam::BeamRanking`]); `mass<p>` (expand each
 //!     cube's most likely moves up to prior mass `p`), `margin<δ>` (keep only cubes within `δ` of
-//!     the step's best score, in log units) and `memory<n>` (remember the cubes of the latest `n`
-//!     steps only), see [`BeamSearch`]. E.g. `beam:256:mix0.4:mass0.9:margin3`.
+//!     the step's best score, in log units) and `memory<n>` (remember the kept cubes of the latest
+//!     `n` steps only), see [`BeamSearch`]; `views<k>` (search
+//!     each cube in `k` of its 24 views, the whole cube turned and recoloured, and count it as solved
+//!     by any). E.g. `beam:256:mix0.4:mass0.9:margin3`.
 //! - All steps solve the same cubes. Each step records its network evaluations: requests to the
 //!   inference service for MCTS, cubes ranked for beam search.
 //! - `depths=16`, `cubes=128` (per depth), `seed=1`, `scramble=0` (`> 0`: instead, `cubes` cubes
@@ -57,6 +59,7 @@
 //!
 //! Run: `cargo run --release --features metal,tch --example bench_rubiks -- model=rubiks_vertex_run1.safetensors`
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::task::Poll;
 use std::time::Instant;
@@ -68,7 +71,7 @@ use mcts::alphazero::{AlphaZeroGame, NnEvaluator};
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::game::Game;
-use mcts::games::ncube::{Cube2, Cube4, Cube5, FreeCube4, SliceCube3, StickerCube};
+use mcts::games::ncube::{Cube2, Cube4, Cube5, FreeCube4, SliceCube3, StickerCube, sticker_geometry};
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many};
 use mcts::games::rubiks_cube::{NO_MOVE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
 use mcts::hyperparams::AlphaZeroHyperparams;
@@ -185,8 +188,8 @@ impl MctsStep {
 #[derive(Clone, Copy, Debug)]
 enum Step {
     Mcts(MctsStep),
-    /// Its `max_batch` is set when it runs.
-    Beam(BeamSearch),
+    /// Its `max_batch` is set when it runs. The number is how many views of each cube it searches.
+    Beam(BeamSearch, usize),
 }
 
 impl Step {
@@ -204,19 +207,22 @@ impl Step {
             ("solve", options) => MctsStep::parse(true, n, options).map(Self::Mcts).ok_or_else(bad),
             ("beam", options) => {
                 let mut search = BeamSearch::new(n, BeamRanking::Value, 0);
+                let mut views = 1;
                 for option in options {
                     let number = |prefix| option.strip_prefix(prefix).and_then(|x| x.parse::<f32>().ok());
                     if let Some(mass) = number("mass").filter(|m| *m > 0.0 && *m <= 1.0) {
                         search.mass = mass;
                     } else if let Some(margin) = number("margin").filter(|m| *m >= 0.0) {
                         search.margin = margin;
+                    } else if let Some(k) = option.strip_prefix("views") {
+                        views = k.parse().ok().filter(|k| (1..=24).contains(k)).ok_or_else(bad)?;
                     } else if let Some(steps) = option.strip_prefix("memory") {
                         search.memory = steps.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?;
                     } else {
                         search.ranking = option.parse()?;
                     }
                 }
-                Ok(Self::Beam(search))
+                Ok(Self::Beam(search, views))
             }
             _ => Err(bad()),
         }
@@ -225,7 +231,7 @@ impl Step {
     fn name(self) -> String {
         match self {
             Self::Mcts(step) => step.name(),
-            Self::Beam(search) => {
+            Self::Beam(search, views) => {
                 let mut name = format!("beam:{}", search.width);
                 if search.ranking != BeamRanking::Value {
                     name += &format!(":{}", search.ranking);
@@ -238,6 +244,9 @@ impl Step {
                 }
                 if search.memory != usize::MAX {
                     name += &format!(":memory{}", search.memory);
+                }
+                if views > 1 {
+                    name += &format!(":views{views}");
                 }
                 name
             }
@@ -254,6 +263,9 @@ struct StepRecord {
     /// Network evaluations: requests to the inference service (MCTS) or cubes ranked (beam).
     evaluations: u64,
     stats: RoundStats,
+    /// Beam steps: per view the moves of each cube's solution, `null` where it found none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    solutions: Vec<Vec<Option<usize>>>,
 }
 
 fn main() {
@@ -354,14 +366,14 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     for (i, &step) in plan.iter().enumerate() {
         println!("=== {} ({}/{})", step.name(), i + 1, plan.len());
         let t = Instant::now();
-        let (stats, evaluations) = match step {
+        let (stats, evaluations, solutions) = match step {
             Step::Mcts(mcts) if mcts.solver => {
                 service.reset_stats();
                 let in_flight = if in_flight > 0 { in_flight } else { 64 };
                 let step_seed = seed * 1_000_003 + i as u64;
                 let solutions =
                     solve_with_mcts(&service, &settings, mcts, &cubes_list, threads, in_flight, step_seed);
-                (solve_stats(&solutions, cubes, depths), service.dedup_counts().0)
+                (solve_stats(&solutions, cubes, depths), service.dedup_counts().0, Vec::new())
             }
             Step::Mcts(mcts) => {
                 let config = settings
@@ -374,16 +386,36 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                     .with_policy_temperature(mcts.policy_temperature.unwrap_or(1.0));
                 service.reset_stats();
                 let stats = settings.evaluate_cubes(&service, &config, &cubes_list);
-                (stats, service.dedup_counts().0)
+                (stats, service.dedup_counts().0, Vec::new())
             }
-            Step::Beam(search) => {
+            Step::Beam(search, views) => {
                 // About `beam_children` new cubes per step over all threads, so memory stays bounded.
                 let group = (beam_children / ((P - 1) * search.width * threads)).max(1);
                 let search = BeamSearch { max_batch: beam_batch, distance: settings.distance(), ..search };
-                let (found, evaluations) =
-                    beam_solve_many::<C, _, _, _, _>(service.evaluator(), &tasks, search, group, threads, None);
-                let solutions: Vec<Option<usize>> = found.into_iter().map(|(_, s)| s.map(|moves| moves.len())).collect();
-                (solve_stats(&solutions, cubes, depths), evaluations)
+                // Per view each cube's solution; a cube counts as solved by its shortest solution of any view.
+                let mut by_view: Vec<Vec<Option<usize>>> = Vec::new();
+                let mut evaluations = 0;
+                let all_views = if views > 1 { Some(Views::<S>::new::<C, I, P>()?) } else { None };
+                for view in 0..views {
+                    let seen = |t: &BeamTask<S>| BeamTask {
+                        stickers: all_views.as_ref().map_or(t.stickers, |v| v.apply(view, &t.stickers)),
+                        ..*t
+                    };
+                    let seen: Vec<BeamTask<S>> = tasks.iter().map(seen).collect();
+                    let (found, n) =
+                        beam_solve_many::<C, _, _, _, _>(service.evaluator(), &seen, search, group, threads, None);
+                    evaluations += n;
+                    let mut moves = vec![None; tasks.len()];
+                    found.into_iter().for_each(|(cube, solution)| moves[cube] = solution.map(|s| s.len()));
+                    by_view.push(moves);
+                    if views > 1 {
+                        // Per view, so that a run cut short keeps what it measured.
+                        println!("   {}", views_report(&by_view));
+                    }
+                }
+                let shortest = |cube: usize| by_view.iter().filter_map(|moves| moves[cube]).min();
+                let solutions: Vec<Option<usize>> = (0..tasks.len()).map(shortest).collect();
+                (solve_stats(&solutions, cubes, depths), evaluations, by_view)
             }
         };
         let secs = t.elapsed().as_secs_f64();
@@ -399,7 +431,7 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             evaluations as f64 / 1e3 / cubes_list.len() as f64,
             stats.table()
         );
-        records.push(StepRecord { step: step.name(), model: model.clone(), secs, evaluations, stats });
+        records.push(StepRecord { step: step.name(), model: model.clone(), secs, evaluations, stats, solutions });
         write_records(&records_path, &records).map_err(|e| format!("{}: {e}", records_path.display()))?;
     }
     println!("Results: {}", records_path.display());
@@ -433,6 +465,88 @@ fn scramble_with<C: StickerCube<S, I, P>, const S: usize, const I: usize, const 
 }
 
 /// Benchmark statistics of solution lengths (`None`: unsolved) of the cubes, cube `i` at depth `i % depths + 1`.
+/// The 24 views of a cube: the whole cube turned, its colours renamed so that the solved cube stays the solved
+/// cube, and turned once more to where the moves hold it (one layer of every axis never turns). A turn of the
+/// cube is one turn of its view, so a view is as far from solved as the cube; the network reads other stickers.
+struct Views<const S: usize> {
+    /// Where every sticker goes in each of the 24 whole-cube turns, the cube as it is first.
+    turns: Vec<Vec<usize>>,
+    /// The stickers no move moves.
+    held: Vec<usize>,
+    solved: [u8; S],
+}
+
+impl<const S: usize> Views<S> {
+    fn new<C: StickerCube<S, I, P>, const I: usize, const P: usize>() -> Result<Self, String> {
+        let at: HashMap<_, usize> = (0..S).map(|i| (sticker_geometry(C::SIZE, i), i)).collect();
+        let quarter = |turn: fn([i8; 3]) -> [i8; 3]| -> Vec<usize> {
+            (0..S).map(|i| sticker_geometry(C::SIZE, i)).map(|(pos, normal)| at[&(turn(pos), turn(normal))]).collect()
+        };
+        let quarters = [quarter(|v| [v[2], v[1], -v[0]]), quarter(|v| [v[0], -v[2], v[1]])];
+        let mut turns: Vec<Vec<usize>> = vec![(0..S).collect()];
+        let mut next = 0;
+        while next < turns.len() {
+            for quarter in &quarters {
+                let then: Vec<usize> = turns[next].iter().map(|&to| quarter[to]).collect();
+                if !turns.contains(&then) {
+                    turns.push(then);
+                }
+            }
+            next += 1;
+        }
+        let ids: [u8; S] = std::array::from_fn(|i| i as u8);
+        let held = (0..S).filter(|&i| (0..P as u8).all(|mv| C::turn(&ids, mv)[i] == ids[i])).collect();
+        let views = Self { turns, held, solved: C::solved() };
+        // A view keeps the solved cube, and a turn of the cube is one turn of the view.
+        let cube = (0..40u32).fold(views.solved, |s, i| C::turn(&s, ((i * 7 + i * i) % P as u32) as u8));
+        for view in 0..views.turns.len() {
+            let seen = |stickers: &[u8; S]| views.apply(view, stickers);
+            let one_turn = |mv: u8| (0..P as u8).any(|other| seen(&C::turn(&cube, mv)) == C::turn(&seen(&cube), other));
+            let keeps = S <= 256 && views.turns.len() == 24 && seen(&views.solved) == views.solved;
+            if !keeps || !(0..P as u8).all(one_turn) {
+                return Err(format!("view {view} of {} is not a view of the cube", views.turns.len()));
+            }
+        }
+        Ok(views)
+    }
+
+    fn apply(&self, view: usize, stickers: &[u8; S]) -> [u8; S] {
+        let turned = |cube: &[u8; S], to: &[usize]| {
+            let mut after = [0; S];
+            (0..S).for_each(|i| after[to[i]] = cube[i]);
+            after
+        };
+        let to = &self.turns[view];
+        let mut colors = [0; 256];
+        (0..S).for_each(|i| colors[self.solved[i] as usize] = self.solved[to[i]]);
+        let seen = turned(&stickers.map(|color| colors[color as usize]), to);
+        let home = |cube: &[u8; S]| self.held.iter().all(|&i| cube[i] == self.solved[i]);
+        self.turns.iter().map(|back| turned(&seen, back)).find(home).expect("a cube turns to where the moves hold it")
+    }
+}
+
+/// Per view the cubes it solved, the cubes solved by any of the first views, and how often one view solves a cube
+/// another failed on (over all ordered pairs).
+fn views_report(solutions: &[Vec<Option<usize>>]) -> String {
+    let solved: Vec<Vec<bool>> = solutions.iter().map(|view| view.iter().map(Option::is_some).collect()).collect();
+    let cubes = solved[0].len();
+    let per_view: Vec<usize> = solved.iter().map(|v| v.iter().filter(|&&s| s).count()).collect();
+    let by_any: Vec<usize> =
+        (1..=solved.len()).map(|k| (0..cubes).filter(|&c| solved[..k].iter().any(|v| v[c])).count()).collect();
+    let (mut failed, mut rescued) = (0, 0);
+    for (a, first) in solved.iter().enumerate() {
+        for other in solved.iter().enumerate().filter(|&(b, _)| b != a).map(|(_, other)| other) {
+            failed += first.iter().filter(|&&s| !s).count();
+            rescued += first.iter().zip(other).filter(|&(&s, &o)| !s && o).count();
+        }
+    }
+    let rescue = if failed > 0 { 100.0 * rescued as f64 / failed as f64 } else { 0.0 };
+    format!(
+        "views: solved {per_view:?} of {cubes} · by any of the first 1, 2, …: {by_any:?} · \
+         a view solves {rescue:.1}% of another's failures"
+    )
+}
+
 fn solve_stats(solutions: &[Option<usize>], cubes: usize, depths: usize) -> RoundStats {
     let (mut reached, mut solved, mut solve_moves) = (vec![0; depths], vec![0; depths], vec![0; depths]);
     for (i, solution) in solutions.iter().enumerate() {
