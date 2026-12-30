@@ -1,0 +1,21 @@
+# Sequences of 3x3x3 tutorials, to look up in the survey (`bench_rubiks cube=3 slices=1 sequences=8
+# known=experiments/cube3_known_sequences.txt`). The moves are the layers that turn; the middle layer
+# is `2R` (turned like R), `2U` or `2F`. The survey computes what each does: nothing here says so.
+beginner: right-hand moves: R U R' U'
+beginner: edge into the middle layer: U R U' R' U' F' U F
+beginner: yellow cross: F R U R' U' F'
+beginner: turn yellow corners (Sune): R U R' U R U2 R'
+beginner: place yellow corners: U R U' L' U R' U' L
+beginner: yellow edges: F2 U L R' F2 L' R U F2
+yellow edges, with the middle layer: 2R2 U 2R' U2 2R U 2R2
+yellow edges, one face pair: R U' R U R U R U' R' U' R2
+three corners (Niklas): R U' L' U R' U' L U
+three corners (A): R' F R' B2 R F' R' B2 R2
+two corners twisted: R' D' R D R' D' R D U D' R' D R D' R' D R U'
+two edges flipped: 2R U 2R U 2R U2 2R' U 2R' U 2R' U2
+swap two corners and two edges (T): R U R' U' R' F R2 U' R' U' R U R' F'
+swap two corners and two edges (J): R U R' F' R U R' U' R' F R2 U' R' U'
+swap two corners and two edges (Y): F R U' R' U' R U R' F' R U R' U' R' F R F'
+swap edges across (H): 2R2 U 2R2 U2 2R2 U 2R2
+swap edges side by side (Z): 2R U 2R2 U 2R2 U 2R U2 2R2 U'
+pattern: four centres swapped: F2 B2 U D' R2 L2 U D'

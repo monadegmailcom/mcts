@@ -588,7 +588,11 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroNet<G, P, N> {
             }
             AlphaZeroNetConfig::BrickNet { size, brick_dim, filters, hidden_dim, num_res_blocks, head_hidden } => {
                 assert_eq!((36 * size * size, true), (G, move_sets(size).contains(&P)), "BrickNet requires a cube's G and P");
-                let CubeLayout { bricks, stickers, brick_position, layer_position, moves } = CubeLayout::new(size, P);
+                let CubeLayout { bricks, stickers, brick_position, layer_position, moves, sequence_position } =
+                    CubeLayout::new(size, P);
+                if !sequence_position.is_empty() {
+                    candle_core::bail!("a cube with sequences as moves needs libtorch: no outputs for them here");
+                }
                 let mut blocks = Vec::with_capacity(num_res_blocks);
                 for idx in 0..num_res_blocks {
                     blocks.push(MlpResidualBlock::new(hidden_dim, vb.pp(format!("res_{idx}")))?);

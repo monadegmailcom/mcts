@@ -11,6 +11,8 @@
 #   rows of "The comparison", the 4x4x4 rows of section 14 (scrambled with its 18 free turns).
 #   Wide beams rank by policy, which evaluates only the cubes a beam keeps: a snapshot costs
 #   about 50 million evaluations at most.
+#   SEQUENCE_MOVES=1 (cube-scramble sets it): the network has sequences of turns as moves on the
+#   3x3x3 and the 4x4x4. The cubes are the same, and limits and lengths count quarter turns.
 set -uo pipefail
 
 name="${1:-cube234s}"
@@ -21,6 +23,7 @@ log="$dir/$name.bench.log"
 mine="$(mktemp)"
 [[ -f $log ]] && cp "$log" "$mine"
 free4="turns=U,R,F,2U,2D,2L,2R,2F,2B"
+moves="sequence_moves=${SEQUENCE_MOVES:-0}"
 solved() { grep -E "solved [0-9]" || true; }
 while true; do
     for snapshot in "$dir/${name}"_epoch[0-9][0-9][0-9].safetensors; do
@@ -32,13 +35,13 @@ while true; do
             echo "--- 2x2x2: 100 full scrambles"
             "$bench" cube=2 model="$model" scramble=100 cubes=100 plan=beam:1,beam:16 out="${out}_c2" | solved
             echo "--- 3x3x3: 100 full scrambles, at most 40 moves"
-            "$bench" cube=3 slices=1 model="$model" scramble=100 cubes=100 budget_max=40 \
+            "$bench" cube=3 slices=1 "$moves" model="$model" scramble=100 cubes=100 budget_max=40 \
                 plan=beam:117,beam:117:policy,beam:1024:policy out="${out}_c3" | solved
             echo "--- 4x4x4: 100 cubes of 20 turns"
-            "$bench" cube=4 slices=1 model="$model" $free4 scramble=20 cubes=100 seed=2 \
+            "$bench" cube=4 slices=1 "$moves" model="$model" $free4 scramble=20 cubes=100 seed=2 \
                 plan=beam:2048:policy out="${out}_c4_20" | solved
             echo "--- 4x4x4: 40 full scrambles, at most 200 moves"
-            "$bench" cube=4 slices=1 model="$model" $free4 scramble=100 cubes=40 seed=2 budget_max=200 \
+            "$bench" cube=4 slices=1 "$moves" model="$model" $free4 scramble=100 cubes=40 seed=2 budget_max=200 \
                 plan=beam:4096:policy out="${out}_c4" | solved
             echo "done $(date -u '+%F %T')"
         } >> "$mine" 2>&1

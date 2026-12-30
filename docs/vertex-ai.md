@@ -330,6 +330,35 @@ A job that reads that folder must run image `1a803c2`: a later image has another
 `cube-scramble`, which would take `batch=2048` for an option of a new run named `cube234s` and
 start that from scratch. So later images have a runner folder of their own.
 
+**The run with sequences as moves** (`seq234`, Dec 30;
+[cube-ladder-plan.md](playbooks/cube-ladder-plan.md), section 20) is the same job on a runner
+folder of its own, `gs://rosi-487402-mcts/runner-seq234`. The job's config is
+`vertex/cube-scramble.yaml` with the image tag and that folder put in:
+
+```bash
+sed -e "s/IMAGE_TAG/<short commit>/" -e "s/runner-cube234s/runner-seq234/" vertex/cube-scramble.yaml > seq234.yaml
+```
+
+```bash
+export RUNNER_URL=gs://rosi-487402-mcts/runner-seq234
+```
+
+```bash
+vertex/runner add smoke cube-scramble seqsmoke sequence_moves=1 minutes=4 epoch=2 scramble=3000 warmup=300
+```
+
+```bash
+gcloud ai custom-jobs create --region=europe-west4 --display-name=cube-sequences --config=seq234.yaml
+```
+
+```bash
+vertex/runner add seq234 cube-scramble seq234 sequence_moves=1
+```
+
+`sequence_moves=1` must stand in every later entry of the run too (`vertex/runner add seq234-b
+cube-scramble seq234 sequence_moves=1`): it decides the network's outputs. Its benchmark solves
+the same cubes as `cube234s` and `scramble234`, with limits and lengths in quarter turns.
+
 ## Cost (unverified)
 
 List prices were not checked. As a rough guide: a T4 plus `n1-standard-8` for Vertex training is

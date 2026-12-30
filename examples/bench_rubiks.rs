@@ -39,6 +39,9 @@
 //!     each cube in `k` of its 24 views, the whole cube turned and recoloured, and count it as solved
 //!     by any) or `tries<k>` (a cube's next view only while it is unsolved, up to `k`, see
 //!     [`beam_solve_views`]). E.g. `beam:256:mix0.4:mass0.9:margin3`.
+//! - A beam step records each solved cube's shortest solution (`paths` in the results file). With
+//!   `tries<k>` and without views these are the cube's own moves; with `views<k>` they are turned
+//!   back from the view that found them.
 //! - All steps solve the same cubes. Each step records its network evaluations: requests to the
 //!   inference service for MCTS, cubes ranked for beam search.
 //! - `depths=16`, `cubes=128` (per depth), `seed=1`, `scramble=0` (`> 0`: instead, `cubes` cubes
@@ -49,8 +52,36 @@
 //!   `tidy=0` (`1`: the network comes from a tidy-up run of `train_rubiks`, whose values have two
 //!   bands, see [`mcts::mcts::Distance::Bands`]), `values=` (instead of a plan: the network's
 //!   value of the cubes these moves lead to from solved, e.g. `"values=R,R U,R U R' U'"`),
-//!   `budget_max=100` (the most moves a solution may take, up to 255; a cube scrambled with `n`
-//!   turns gets `2n + 10` of them)
+//!   `budget_max=100` (the most quarter turns a solution may take, up to 255; a cube scrambled
+//!   with `n` turns gets `2n + 10` of them), `walks=` (instead of a plan: what the network says
+//!   of this many scrambles of single turns, at every depth up to `walk_depth=30` with the value
+//!   scale `discount=0.9`: its value's error, how often it would undo the last turn, and the
+//!   cross-entropy of that turn among the turns, so that networks with other moves compare;
+//!   `walk_sequences=0`: this share of the steps is one of the cube's sequences in place of a
+//!   turn, and the report also says how often the network would undo it)
+//! - `sequence_moves=0` (`1`: the 3x3x3 and the 4x4x4 with sequences of turns as moves too, see
+//!   [`mcts::games::cube_sequences::one_group_commutators`]: the cubes are scrambled with single
+//!   turns all the same, and a solution's length and a cube's budget count a sequence's turns)
+//! - instead of a plan, without a network:
+//!   - `analyze=<results>`: what the solutions recorded in `<results>.jsonl` do on their way (see
+//!     [`mcts::games::cube_paths`]): whether the piece groups come into order one after another,
+//!     and stretches of moves that change few bricks or recur, each beside random walks back to
+//!     the solved cube or the solutions' own moves shuffled. `stretch=16` (the longest stretch
+//!     looked at), `walks=8` (random walks and shuffled orders per solution), `kinds=12` (the
+//!     kinds of stretches that change few bricks listed, the most frequent first), `seed=1`. `cube`
+//!     and `slices` as when the solutions were found. With `model=`, also what that network
+//!     says of the solutions' moves, in the stretches that change few bricks and outside them.
+//!   - `sequences=<k>`: the survey of the cube's sequences that change few bricks (see
+//!     [`mcts::games::cube_sequences`]): which effects can exist, which of them every sequence of
+//!     up to `k` moves has, and which the commutators of parts up to `parts=3` moves have between
+//!     setups, up to `longest=14` moves in all, and two of those in a row up to `pairs=` moves
+//!     (default twice `longest`). `bricks=` (the most bricks changed, default half of
+//!     what one turn changes), `exist=0` (do not count what can exist, which gets long above
+//!     four bricks), `known=<file>` (sequences to look up, one `name: moves` per line, the moves
+//!     as the layers that turn). The kinds are written to `checkpoints/sequences<n>.tsv`. `cube`
+//!     and `slices` choose the cube, here up to 15.
+//!   - `groups=<n>` or `groups=<from>-<to>`: the piece groups of these cube sizes and what the
+//!     moves keep of them (see [`mcts::games::cube_groups`]).
 //! - compute: `backend=tch|candle`, `device=gpu|cpu`, `infer_batch=512` (MCTS), `beam_batch=8192`
 //!   (positions per network call), `beam_children=262144` (new positions per beam step over all threads:
 //!   each thread searches groups of about `beam_children / (moves × width × threads)` cubes),
@@ -71,7 +102,13 @@ use mcts::alphazero::{AlphaZeroGame, NnEvaluator};
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::game::Game;
-use mcts::games::ncube::{Cube2, Cube4, Cube5, CubeViews, FreeCube4, SliceCube3, StickerCube};
+use mcts::games::cube_groups::PieceGroups;
+use mcts::games::cube_sequences::{Kind, SEARCHES, Sequences, shortened};
+use mcts::games::cube_paths::PathAnalysis;
+use mcts::games::ncube::{
+    Cube2, Cube4, Cube5, CubeTables, CubeViews, FreeCube4, MAX_SIZE, SequenceCube3, SequenceCube4, SliceCube3,
+    StickerCube, scramble_turn,
+};
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many, beam_solve_views};
 use mcts::games::rubiks_cube::{NO_MOVE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
 use mcts::hyperparams::AlphaZeroHyperparams;
@@ -279,6 +316,9 @@ struct StepRecord {
     /// Beam steps: per view the moves of each cube's solution, `null` where it found none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     solutions: Vec<Vec<Option<usize>>>,
+    /// Beam steps: each cube's shortest solution, in the cube's own moves by number.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    paths: Vec<Option<Vec<u8>>>,
 }
 
 fn main() {
@@ -290,19 +330,256 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let args = Args(std::env::args().skip(1).collect());
+    let groups: String = args.get("groups", String::new())?;
+    if !groups.is_empty() {
+        return print_groups(&groups);
+    }
+    let sequence_moves = args.get("sequence_moves", 0)? != 0;
     match args.get("cube", 3)? {
         2 => bench::<Cube2, 24, 144, 6>(args),
+        3 if sequence_moves => bench::<SequenceCube3, 54, 324, 122>(args),
         3 if args.get("slices", 0)? != 0 => bench::<SliceCube3, 54, 324, 18>(args),
         3 => bench::<RubiksCube, 54, 324, 12>(args),
+        4 if sequence_moves => bench::<SequenceCube4, 96, 576, 120>(args),
         4 if args.get("slices", 1)? == 0 => bench::<FreeCube4, 96, 576, 18>(args),
         4 => bench::<Cube4, 96, 576, 24>(args),
         5 => bench::<Cube5, 150, 900, 30>(args),
-        n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
+        n if (6..=MAX_SIZE).contains(&n) && args.get("sequences", 0)? > 0 => {
+            sequences(n, CubeTables::get(n).moves(), &args)
+        }
+        n => Err(format!("cube={n}: sizes 2 to 5 are built in, up to {MAX_SIZE} for sequences= only")),
     }
 }
 
+/// No network: an analysis of solutions alone.
+struct NoNet;
+
+impl<const I: usize, const P: usize> BatchEvaluator<I, P, 1> for NoNet {
+    fn evaluate_batch(&self, _: usize, _: &[[f32; I]], _: &mut [[f32; P]], _: &mut [[f32; 1]]) {
+        unreachable!("an analysis without a network asks it nothing")
+    }
+}
+
+/// The piece groups of the cube sizes `sizes` (`<n>` or `<from>-<to>`), and the types of group per size.
+fn print_groups(sizes: &str) -> Result<(), String> {
+    let size = |text: &str| text.parse::<usize>().ok().filter(|n| (2..=MAX_SIZE).contains(n));
+    let (from, to) = sizes.split_once('-').unwrap_or((sizes, sizes));
+    let range = size(from).zip(size(to));
+    let (from, to) = range.ok_or(format!("groups={sizes}: sizes 2 to {MAX_SIZE}, as <n> or <from>-<to>"))?;
+    let mut types = String::new();
+    for n in from..=to {
+        let tables = CubeTables::get(n);
+        let groups = PieceGroups::new(tables);
+        let bricks: usize = groups.groups.iter().map(|group| group.bricks.len()).sum();
+        let (moves, stickers, count) = (tables.moves(), 6 * n * n, groups.groups.len());
+        println!("{n}x{n}x{n} · {moves} moves · {stickers} stickers on {bricks} bricks in {count} groups");
+        println!("{}", groups.table());
+        let names: Vec<&str> = groups.types().into_iter().map(|kind| kind.name()).collect();
+        types += &format!("{n:>3}{:>8}{:>7}   {}\n", groups.groups.len(), names.len(), names.join(", "));
+    }
+    if from < to {
+        println!("{:>3}{:>8}{:>7}   types\n{types}", "n", "groups", "types");
+    }
+    Ok(())
+}
+
+/// The survey of the sequences of the `n`-cube with `moves` moves that change few bricks.
+fn sequences(n: usize, moves: usize, args: &Args) -> Result<(), String> {
+    let (tried, parts): (usize, usize) = (args.get("sequences", 0)?, args.get("parts", 3)?);
+    let (longest, bricks): (usize, usize) = (args.get("longest", 14)?, args.get("bricks", 0)?);
+    let tables = CubeTables::with_moves(n, moves);
+    let survey = Sequences::new(tables, (bricks > 0).then_some(bricks));
+    let (turn, limit) = (survey.turn, survey.limit);
+    println!("{n}x{n}x{n} · {moves} moves · one turn changes {turn} bricks · sequences that change 1 to {limit}");
+    let clock = Instant::now();
+    let seconds = |clock: Instant| clock.elapsed().as_secs_f64();
+    let possible = if args.get("exist", 1)? > 0 {
+        let (possible, order) = survey.possible();
+        println!("{} effects can exist of {order:.4e} cubes in all ({:.0} s)", possible.len(), seconds(clock));
+        possible
+    } else {
+        Default::default()
+    };
+    let clock = Instant::now();
+    let (all, counts) = survey.all(tried);
+    let counts = counts.iter().map(u64::to_string).collect::<Vec<_>>().join(" ");
+    let (effects, secs) = (all.len(), seconds(clock));
+    println!("every sequence of up to {tried} moves: {counts} per length, {effects} effects ({secs:.0} s)");
+    if !all.is_empty() {
+        println!("these effects by the bricks they change, their piece groups and moves:\n{}", survey.lengths(&all));
+    }
+    let clock = Instant::now();
+    let cores = survey.commutators(parts);
+    let commutators = survey.shown(&survey.with_setups(&cores, longest));
+    println!("commutators of parts up to {parts} moves: {} effects", survey.shown(&cores).len());
+    println!("between setups, up to {longest} moves in all: {} effects ({:.0} s)", commutators.len(), seconds(clock));
+    let clock = Instant::now();
+    let both: usize = args.get("pairs", 2 * longest)?;
+    let pairs = survey.pairs(&commutators, both);
+    println!("two of them in a row, up to {both} moves: {} effects ({:.0} s)\n", pairs.len(), seconds(clock));
+    let kinds = survey.kinds(&possible, [&all, &commutators, &pairs]);
+    println!("{}", survey.table(&kinds));
+    let cells = |word: &Vec<u8>| format!("{}\t{}", word.len(), survey.format(word));
+    let word = |word: &Option<Vec<u8>>| word.as_ref().map_or("\t".to_string(), cells);
+    let row = |kind: &Kind| {
+        let words: Vec<String> = kind.shortest.iter().map(word).collect();
+        format!("{}\t{}\t{}\t{}", kind.bricks, kind.what, kind.effects, words.join("\t"))
+    };
+    let mut rows: Vec<String> = kinds.values().map(row).collect();
+    rows.sort();
+    let path = checkpoints::path(&format!("sequences{n}.tsv"));
+    let head: String = SEARCHES.iter().map(|search| format!("\tk\t{search}")).collect();
+    let text = format!("bricks\twhat changes\teffects{head}\n{}\n", rows.join("\n"));
+    std::fs::write(&path, text).map_err(|e| format!("{}: {e}", path.display()))?;
+    println!("{} kinds in {}", kinds.len(), path.display());
+
+    let known: String = args.get("known", String::new())?;
+    if known.is_empty() {
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(&known).map_err(|e| format!("{known}: {e}"))?;
+    // A turn of an inner layer is two turns for who turns faces only (the two faces beside it).
+    let inner = |mv: u8| usize::from(tables.layers[mv as usize / 2].1 > 0);
+    let faces = |turns: &[u8]| turns.iter().map(|&mv| 1 + inner(mv)).sum::<usize>();
+    let (name, what) = ("known sequence", "what changes");
+    println!("\n{name:<46}{:>4}{:>6}{:>3}  {what:<52}{:>6}{:>6}{:>6}", "k", "faces", "D", "tried", "comm.", "two");
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        let (name, moves) = line.rsplit_once(':').ok_or(format!("{known}: `{line}` is not `name: moves`"))?;
+        let turns = tables.parse(moves)?;
+        let word = survey.words.moves(&turns);
+        let effect = survey.effect(&word);
+        let (bricks, what) = survey.describe(&effect);
+        let kind = kinds.get(&survey.kind(&effect));
+        let found = |search: usize| {
+            let word = kind.and_then(|kind| kind.shortest[search].as_ref());
+            word.map_or("-".to_string(), |word| word.len().to_string())
+        };
+        let (name, k, faces) = (name.trim(), word.len(), faces(&turns));
+        println!("{name:<46}{k:>4}{faces:>6}{bricks:>3}  {what:<52}{:>6}{:>6}{:>6}", found(0), found(1), found(2));
+    }
+    Ok(())
+}
+
+/// What the network says of the moves of `paths`: for the moves that begin a stretch changing few
+/// bricks, the other moves of such stretches and the rest, how often the move is the policy's
+/// first choice, the policy's probability of it, its part of the solutions' `-ln p` (what a
+/// ranking by policy pays for the path), and how often the value rises with it.
+fn network_report<C, E, const S: usize, const I: usize, const P: usize>(
+    net: &E,
+    analysis: &PathAnalysis,
+    paths: &[Vec<u8>],
+    stretch: usize,
+    batch: usize,
+) -> String
+where
+    C: StickerCube<S, I, P>,
+    E: BatchEvaluator<I, P, 1>,
+{
+    #[derive(Clone, Copy, Default)]
+    struct Moves {
+        count: usize,
+        first: usize,
+        p: f64,
+        cost: f64,
+        rises: usize,
+    }
+    let mut kinds = [Moves::default(); 3];
+    for path in paths {
+        let start = path.iter().rev().fold(C::solved(), |cube, &mv| C::turn(&cube, mv ^ 1));
+        let cubes: Vec<[u8; S]> = path
+            .iter()
+            .scan(start, |cube, &mv| Some(std::mem::replace(cube, C::turn(cube, mv))))
+            .chain([C::solved()])
+            .collect();
+        let mut states = vec![[0.0; I]; cubes.len()];
+        cubes.iter().zip(&mut states).for_each(|(cube, state)| C::encode_stickers(cube, state));
+        let (mut policies, mut values) = (vec![[0.0; P]; cubes.len()], vec![[0.0; 1]; cubes.len()]);
+        let outputs = policies.chunks_mut(batch).zip(values.chunks_mut(batch));
+        for (states, (policies, values)) in states.chunks(batch).zip(outputs) {
+            net.evaluate_batch(0, states, policies, values);
+        }
+        for (step, (&mv, &(within, begins))) in path.iter().zip(&analysis.in_few(path, stretch)).enumerate() {
+            let logits = &policies[step];
+            let top = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let total: f32 = logits.iter().map(|&logit| (logit - top).exp()).sum();
+            let p = f64::from((logits[mv as usize] - top).exp() / total);
+            let kind = &mut kinds[if begins { 0 } else if within { 1 } else { 2 }];
+            kind.count += 1;
+            kind.first += usize::from(logits[mv as usize] == top);
+            kind.p += p;
+            kind.cost -= p.max(1e-12).ln();
+            kind.rises += usize::from(values[step + 1][0] > values[step][0]);
+        }
+    }
+    let (moves, cost) = kinds.iter().fold((0, 0.0), |(moves, cost), kind| (moves + kind.count, cost + kind.cost));
+    let mut text = format!(
+        "What the network says of the solutions' moves\n{:<34}{:>8}{:>10}{:>16}{:>9}{:>14}{:>13}\n",
+        "moves", "count", "of all", "policy's first", "mean p", "of the -ln p", "value rises"
+    );
+    let names = ["that begin a few-brick stretch", "further in such a stretch", "outside"];
+    for (name, kind) in names.iter().zip(&kinds).filter(|(_, kind)| kind.count > 0) {
+        let share = |part: f64, whole: f64| 100.0 * part / whole;
+        let n = kind.count as f64;
+        text += &format!(
+            "{name:<34}{:>8}{:>9.1}%{:>15.1}%{:>9.2}{:>13.1}%{:>12.1}%\n",
+            kind.count,
+            share(n, moves as f64),
+            share(kind.first as f64, n),
+            kind.p / n,
+            share(kind.cost, cost),
+            share(kind.rises as f64, n)
+        );
+    }
+    text
+}
+
+/// The analysis of the solutions recorded in `<results>.jsonl`, step by step; with a network,
+/// also what it says of their moves.
+fn analyze<C, E, const S: usize, const I: usize, const P: usize>(
+    results: &str,
+    args: &Args,
+    net: Option<&E>,
+) -> Result<(), String>
+where
+    C: StickerCube<S, I, P>,
+    E: BatchEvaluator<I, P, 1>,
+{
+    let name = checkpoints::sanitize_name(results).ok_or("invalid results name")?;
+    let name = name.trim_end_matches(checkpoints::EXTENSION).trim_end_matches(".jsonl");
+    let path = checkpoints::path(&format!("{name}.jsonl"));
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let (stretch, walks, seed) = (args.get("stretch", 16)?, args.get("walks", 8)?, args.get("seed", 1)?);
+    let kinds: usize = args.get("kinds", 12)?;
+    let analysis = PathAnalysis::new(CubeTables::with_moves(C::SIZE, P));
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let record: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("{}: {e}", path.display()))?;
+        let paths: Vec<Option<Vec<u8>>> = match record.get("paths") {
+            Some(paths) => serde_json::from_value(paths.clone()).map_err(|e| format!("{}: {e}", path.display()))?,
+            None => continue,
+        };
+        let paths: Vec<Vec<u8>> = paths.into_iter().flatten().collect();
+        if let Some(mv) = paths.iter().flatten().find(|&&mv| mv as usize >= P) {
+            return Err(format!("{}: move {mv} is none of this cube's {P}: other `cube` or `slices`?", path.display()));
+        }
+        println!("=== {} · {}", record["step"].as_str().unwrap_or("?"), record["model"].as_str().unwrap_or("?"));
+        println!("{}", analysis.report(&paths, stretch, walks, kinds, seed));
+        if let Some(net) = net {
+            let batch = args.get("beam_batch", 8192)?;
+            println!("{}", network_report::<C, E, S, I, P>(net, &analysis, &paths, stretch, batch));
+        }
+    }
+    Ok(())
+}
+
 fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(args: Args) -> Result<(), String> {
+    if args.get("sequences", 0)? > 0 {
+        return sequences(C::SIZE, P, &args);
+    }
+    let results: String = args.get("analyze", String::new())?;
     let model: String = args.get("model", String::new())?;
+    if !results.is_empty() && model.is_empty() {
+        return analyze::<C, NoNet, S, I, P>(&results, &args, None);
+    }
     if model.is_empty() {
         return Err("model=<checkpoint> is required".into());
     }
@@ -332,6 +609,9 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     trainer.load_checkpoint(&path).map_err(err)?;
     let service = trainer.build_inference_service(infer_batch, &device.replicas(1)).map_err(err)?;
     println!("{device} · {net:?}");
+    if !results.is_empty() {
+        return analyze::<C, _, S, I, P>(&results, &args, Some(service.evaluator()));
+    }
     let turns: Vec<Vec<u8>> = match args.get("turns", String::new())?.as_str() {
         "" => Vec::new(),
         list => list.split(',').map(C::parse_moves).collect::<Result<_, _>>()?,
@@ -348,6 +628,12 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             println!("value {:+.3} · tidiness {:.3} · {}", value[0], C::tidiness(cube), moves.trim());
         }
         return Ok(());
+    }
+    let walks: usize = args.get("walks", 0)?;
+    if walks > 0 {
+        let distance = Distance::Discount(args.get("discount", RubiksSettings::default().discount)?);
+        let walks = (walks, args.get("walk_depth", 30)?, args.get("walk_sequences", 0.0)?);
+        return walks_report::<C, _, S, I, P>(service.evaluator(), walks, distance, seed);
     }
     let which = if scramble > 0 { format!("scrambled with {scramble} quarter turns") } else { format!("at depths 1–{depths}") };
     println!("📦 {} · {cubes} cubes {which} · plan {}", path.display(), plan.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "));
@@ -379,14 +665,14 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     for (i, &step) in plan.iter().enumerate() {
         println!("=== {} ({}/{})", step.name(), i + 1, plan.len());
         let t = Instant::now();
-        let (stats, evaluations, solutions) = match step {
+        let (stats, evaluations, solutions, paths) = match step {
             Step::Mcts(mcts) if mcts.solver => {
                 service.reset_stats();
                 let in_flight = if in_flight > 0 { in_flight } else { 64 };
                 let step_seed = seed * 1_000_003 + i as u64;
                 let solutions =
                     solve_with_mcts(&service, &settings, mcts, &cubes_list, threads, in_flight, step_seed);
-                (solve_stats(&solutions, cubes, depths), service.dedup_counts().0, Vec::new())
+                (solve_stats(&solutions, cubes, depths), service.dedup_counts().0, Vec::new(), Vec::new())
             }
             Step::Mcts(mcts) => {
                 let config = settings
@@ -399,7 +685,7 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                     .with_policy_temperature(mcts.policy_temperature.unwrap_or(1.0));
                 service.reset_stats();
                 let stats = settings.evaluate_cubes(&service, &config, &cubes_list);
-                (stats, service.dedup_counts().0, Vec::new())
+                (stats, service.dedup_counts().0, Vec::new(), Vec::new())
             }
             Step::Beam(search, views) => {
                 // About `beam_children` new cubes per step over all threads, so memory stays bounded.
@@ -407,6 +693,12 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                 let search = BeamSearch { max_batch: beam_batch, distance: settings.distance(), ..search };
                 // Per view each cube's solution; a cube counts as solved by its shortest solution of any view.
                 let mut by_view: Vec<Vec<Option<usize>>> = Vec::new();
+                let mut paths: Vec<Option<Vec<u8>>> = vec![None; tasks.len()];
+                let mut shorter = |cube: usize, solution: Vec<u8>| {
+                    if paths[cube].as_ref().is_none_or(|path| solution.len() < path.len()) {
+                        paths[cube] = Some(solution);
+                    }
+                };
                 let mut evaluations = 0;
                 match views {
                     Views::All(views) => {
@@ -418,7 +710,15 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                             let (found, n) = beam_solve_many::<C, _, _, _, _>(net, &seen, search, group, threads, None);
                             evaluations += n;
                             let mut moves = vec![None; tasks.len()];
-                            found.into_iter().for_each(|(cube, solution)| moves[cube] = solution.map(|s| s.len()));
+                            for (cube, solution) in found {
+                                moves[cube] = solution.as_deref().map(turn_count::<C, S, I, P>);
+                                if let Some(solution) = solution {
+                                    let own = all.solution::<C, I, P>(view, &tasks[cube].stickers, &solution);
+                                    let after = own.iter().fold(tasks[cube].stickers, |c, &mv| C::turn(&c, mv));
+                                    assert!(after == C::solved(), "a view's solution solves the cube");
+                                    shorter(cube, own);
+                                }
+                            }
                             by_view.push(moves);
                             if views > 1 {
                                 // Per view, so that a run cut short keeps what it measured.
@@ -436,19 +736,25 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                         for (cube, (solution, tries)) in found.iter().enumerate() {
                             assert!(solution.iter().all(|s| solves(cube, s)), "a view's solution solves the cube");
                             by_view.resize(by_view.len().max(*tries), vec![None; tasks.len()]);
-                            by_view[tries - 1][cube] = solution.as_ref().map(Vec::len);
+                            by_view[tries - 1][cube] = solution.as_deref().map(turn_count::<C, S, I, P>);
+                            solution.iter().for_each(|solution| shorter(cube, solution.clone()));
                         }
                         println!("   {}", tries_report(&by_view));
                     }
                 }
                 let shortest = |cube: usize| by_view.iter().filter_map(|moves| moves[cube]).min();
                 let solutions: Vec<Option<usize>> = (0..tasks.len()).map(shortest).collect();
-                (solve_stats(&solutions, cubes, depths), evaluations, by_view)
+                (solve_stats(&solutions, cubes, depths), evaluations, by_view, paths)
             }
         };
         let secs = t.elapsed().as_secs_f64();
         let result = if scramble > 0 {
-            format!("solved {}/{cubes}", stats.solved[0])
+            let turns = stats.solve_moves[0] as f64 / stats.solved[0].max(1) as f64;
+            let moves: Vec<u8> = paths.iter().flatten().flatten().copied().collect();
+            let sequences = moves.iter().filter(|&&mv| C::cost(mv) > 1).count() as f64 / moves.len().max(1) as f64;
+            let sequences = format!(", {:.0}% of the moves sequences", 100.0 * sequences);
+            let sequences = if C::turns() < P { sequences } else { String::new() };
+            format!("solved {}/{cubes} · {turns:.1} turns each{sequences}", stats.solved[0])
         } else {
             format!("score {:.2} ± {:.2} · best round {}", stats.score, stats.score_stderr, stats.best_round)
         };
@@ -459,10 +765,96 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             evaluations as f64 / 1e3 / cubes_list.len() as f64,
             stats.table()
         );
-        records.push(StepRecord { step: step.name(), model: model.clone(), secs, evaluations, stats, solutions });
+        let (step, model) = (step.name(), model.clone());
+        records.push(StepRecord { step, model, secs, evaluations, stats, solutions, paths });
         write_records(&records_path, &records).map_err(|e| format!("{}: {e}", records_path.display()))?;
     }
     println!("Results: {}", records_path.display());
+    Ok(())
+}
+
+/// The quarter turns of `solution`: its sequences turn by turn, without a turn beside its undoing.
+fn turn_count<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(solution: &[u8]) -> usize {
+    shortened(&C::expand(solution)).len()
+}
+
+/// What the network says of `walks` scrambles, each cube on the way to `depth` quarter turns: by
+/// depth its value's squared error from `distance`'s value of the depth and, after a turn, how
+/// often the turn that undoes it is the policy's first choice among the turns, that turn's
+/// cross-entropy among the turns, and what the policy gives the moves that are no turns. With
+/// `share` of the steps a sequence in place of a turn (as [`mcts::games::ncube::ScrambleWalks`]
+/// makes them), after a sequence also how often the one that undoes it is the first choice of
+/// all moves.
+fn walks_report<C, E, const S: usize, const I: usize, const P: usize>(
+    net: &E,
+    (walks, depth, share): (usize, usize, f64),
+    distance: Distance,
+    seed: u64,
+) -> Result<(), String>
+where
+    C: StickerCube<S, I, P>,
+    E: BatchEvaluator<I, P, 1>,
+{
+    let (turns, mut rng) = (C::turns(), SmallRng::seed_from_u64(seed));
+    let (moves, sequences): (Vec<u8>, Vec<u8>) = ((0..turns as u8).collect(), (turns as u8..P as u8).collect());
+    let share = if sequences.is_empty() { 0.0 } else { share };
+    // Per position: its cube, the move that undoes the last one, and the walk's quarter turns.
+    let (mut states, mut labels) = (Vec::new(), Vec::new());
+    for _ in 0..walks {
+        let (mut cube, mut last, mut before, mut turned) = (C::solved(), None, None, 0);
+        while turned < depth {
+            let sequence = share > 0.0 && rng.random_bool(share);
+            let mv = scramble_turn(if sequence { &sequences } else { &moves }, last, before, &mut rng);
+            cube = C::turn(&cube, mv);
+            (before, last, turned) = (last, Some(mv), turned + C::cost(mv));
+            let mut state = [0.0; I];
+            C::encode_stickers(&cube, &mut state);
+            states.push(state);
+            labels.push((usize::from(mv ^ 1), turned));
+        }
+    }
+    let (mut policies, mut values) = (vec![[0.0; P]; states.len()], vec![[0.0; 1]; states.len()]);
+    let outputs = policies.chunks_mut(4096).zip(values.chunks_mut(4096));
+    for (states, (policies, values)) in states.chunks(4096).zip(outputs) {
+        net.evaluate_batch(0, states, policies, values);
+    }
+    // Per five depths the sums: positions and squared value errors; after a turn positions, first
+    // choices, cross-entropy and the other moves' share; after a sequence positions and first choices.
+    let mut sums = vec![[0.0f64; 8]; depth.div_ceil(5)];
+    for ((logits, value), &(undoing, turned)) in policies.iter().zip(&values).zip(&labels) {
+        let log_sum = |logits: &[f32]| {
+            let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            f64::from(logits.iter().map(|&l| (l - max).exp()).sum::<f32>().ln() + max)
+        };
+        let first = |among: &[f32]| f64::from(u8::from(among.iter().all(|&l| l <= logits[undoing])));
+        let error = f64::from(value[0] - distance.value(turned as u32));
+        let added = if undoing < turns {
+            let (among_turns, among_all) = (log_sum(&logits[..turns]), log_sum(logits));
+            let (entropy, others) = (among_turns - f64::from(logits[undoing]), 1.0 - (among_turns - among_all).exp());
+            [1.0, error * error, 1.0, first(&logits[..turns]), entropy, others, 0.0, 0.0]
+        } else {
+            [1.0, error * error, 0.0, 0.0, 0.0, 0.0, 1.0, first(logits)]
+        };
+        let sum = &mut sums[(turned.min(depth) - 1) / 5];
+        *sum = std::array::from_fn(|k| sum[k] + added[k]);
+    }
+    let with = if share > 0.0 { format!(", {:.0}% of the steps a sequence", 100.0 * share) } else { String::new() };
+    println!("{walks} scrambles of single turns{with} · value scale {distance:?}");
+    let after = if share > 0.0 { " | after a sequence: undoes it" } else { "" };
+    let turns = "undoes the last turn | cross-entropy among turns | given to other moves";
+    println!("    depth | value error² | {turns}{after}");
+    let line = |name: String, rows: &[[f64; 8]]| {
+        let [n, error, after_turn, first, entropy, others, after_sequence, undone] =
+            std::array::from_fn(|k| rows.iter().map(|row| row[k]).sum::<f64>());
+        let (first, others, entropy) = (100.0 * first / after_turn, 100.0 * others / after_turn, entropy / after_turn);
+        let undone = format!(" | {:>27.1}%", 100.0 * undone / after_sequence.max(1.0));
+        let undone = if share > 0.0 { undone } else { String::new() };
+        println!("{name:>9} | {:>12.5} | {first:>19.1}% | {entropy:>25.3} | {others:>19.1}%{undone}", error / n);
+    };
+    for (i, rows) in sums.chunks(1).enumerate() {
+        line(format!("{}–{}", 5 * i + 1, (5 * i + 5).min(depth)), rows);
+    }
+    line("all".to_string(), &sums);
     Ok(())
 }
 

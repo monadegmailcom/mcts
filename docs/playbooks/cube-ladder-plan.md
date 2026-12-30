@@ -2537,3 +2537,444 @@ the whole search returned. A 3×3×3 test run of 100 cubes ended in "Failed to a
 on a Mac short of memory, and a long 4×4×4 search could have done the same on a phone. Each
 prediction now frees its outputs at once (`CoreMLEvaluator`); the test passes on all three
 sizes under the same load.
+
+## 17. Structure for bigger cubes: piece groups, and what the solutions do (Dec 29 to 30)
+
+Branch `cube-solution-analyzer`, from main. The question: the published learned solvers stop at
+the 5×5×5 (an ensemble of 69 networks at a beam of 16.8 million; the 6×6×6 at 2 of 6, §16), and
+our 4×4×4 already costs a phone about 2 million evaluations. Is there structure between the human
+recipe and a wide beam on a weak next-turn signal that a solver could use?
+
+### What is published (search of Dec 29)
+
+Read in the sources: Korf's macro table (AAAI-82: 238 macros found by search, no search at solve
+time, about 90 moves on the 3×3×3, an order of the pieces chosen by a rule); CayleyPy's NeurIPS
+version (6×6×6: 2 of 6, over 200 moves, "may require a larger size of the model and beam
+width"); the Kaggle Santa 2023 winners (hand-designed stages, three-piece sequences found by
+bidirectional search, the longest 14 moves; 454 moves on the 10×10×10, 4719 on the 33×33×33).
+Summarised from the papers' text: macros chosen for changing few variables (Allen et al. 2021,
+3×3×3, 378 moves), learned subgoals a few moves ahead (kSubS, AdaSubS; 3×3×3, trained on
+reversed scrambles), Demaine et al. 2011 (n²/log n moves by fixing many groups with one shared
+sequence). **No published learned solver was found that handles the 5×5×5 or larger by stages,
+subgoals or sub-puzzles.**
+
+### Piece groups (`src/games/cube_groups.rs`, `bench_rubiks groups=2-15`)
+
+Computed from the cube's bricks and moves alone. Two bricks are in one group when moves and
+turns of the whole cube take one to the other's place; no move mixes two groups. Decision: the
+whole cube's turns are counted in, because our cubes hold one layer per axis still and the
+corner that never moves on an even cube would otherwise be a group of its own.
+
+| Type | Where | Bricks | Ways to sit | Look-alikes | Odd under a turn of | First at n |
+|---|---|---|---|---|---|---|
+| corner | three faces | 8 | 3, sum kept | 1 | a face | 2 |
+| middle edge | two faces, middle layer | 12 | 2, sum kept | 1 | a face | 3 |
+| middle centre | one face, dead centre | 6 | 1 | 1 | nothing | 3 |
+| edge | two faces, off the middle | 24 | 1 | 1 | its own layer | 4 |
+| diagonal centre | one face, one layer both ways | 24 | 1 | 4 | a face | 4 |
+| cross centre | one face, one layer and the middle | 24 | 1 | 4 | a face, its layer | 5 |
+| oblique centre | one face, two layers | 24, two mirror groups | 1 | 4 | a face, both layers | 6 |
+
+Groups per size: 1, 3, 3, 6, 7, 11 for n = 2 to 7; 21 at n = 10; 51 at n = 15. Tested: the
+7×7×7 has all seven types, even cubes from 6 on have four, no size up to 15 has another; a type
+has the same bricks, ways to sit, twist sum and look-alikes at every size (2 to 11). Parities
+that go together: corners with the (middle) edges on odd cubes, none on even cubes.
+
+### The analyzer (`src/games/cube_paths.rs`, `bench_rubiks analyze=<results>`)
+
+Beam steps of `bench_rubiks` now record each cube's shortest solution (`paths`). The analysis
+needs no network: a solution undone gives the cube it solves. Decisions:
+
+- **Bricks count in place however the whole cube is held** (the best of the 24 ways). In the
+  cube's own frame a move of a held layer (`D`, `L`, `B` on the 4×4×4, a quarter of its moves)
+  shows as three layers out of place.
+- **Two yardsticks.** The bricks in place stand beside random walks back to the solved cube of
+  the same lengths, made like the scrambles of training (8 per solution): every path that ends
+  solved has all bricks in place at the end. The stretches of moves stand beside each solution's
+  own moves in a shuffled order (8 orders): the 4×4×4 solutions turn inner layers in 67.5% of
+  their moves (evenly drawn: 50%), so short patterns of inner turns come by chance more often
+  than in evenly drawn walks.
+- **A stretch of moves is known by what it changes**: played on the solved cube, the bricks out
+  of place; "few" is at most half of what one turn moves. Stretches are compared as layer turns
+  (a held layer's move leaves the whole cube turned, `Words`), and turned, mirrored or undone
+  count as one kind.
+
+### What the joint network's solutions do (`scramble234`, fully scrambled cubes)
+
+Files `paths3.jsonl`, `paths3_narrow.jsonl` (1000 cubes, seed 11), `paths4_4096.jsonl` (100
+cubes, seed 3) in `checkpoints/`. "Few-brick stretch": 2 to 16 moves that change at most 4
+bricks (3×3×3) or 6 (4×4×4).
+
+| Cube, beam | Moves | Solutions with a few-brick stretch | Shuffled | Moves that lie in one | Shuffled | Moves after one |
+|---|---|---|---|---|---|---|
+| 3×3×3, 16 with tries | 34.8 | 17.3% | 0.3% | 5.5% | 0.1% | 6.3 |
+| 3×3×3, 48 with tries | 33.1 | 15.2% | 0.2% | 5.2% | 0.0% | 7.7 |
+| 3×3×3, 160 | 25.9 | 6.4% | 0.1% | 2.6% | 0.0% | 3.5 |
+| 3×3×3, 2048 | 21.3 | 0.2% | 0.1% | 0.1% | 0.1% | 0 |
+| 4×4×4, 4096 with tries | 124.9 | 95% | 15.4% | 16.3% | 0.7% | 27.5 |
+
+- **The network finishes with commutators when the beam is narrow.** On the 3×3×3 almost all
+  such stretches cycle three edges (`U L 2F' L' U' L 2F L'`, 8 moves). A wide beam finds
+  shorter direct ways and they vanish.
+- **On the 4×4×4 a sixth of all moves lies in such stretches, late in the solution.** The most
+  frequent is `2U 2L 2U' 2L'` and its twin with one layer turned the other way: four moves of
+  two inner layers that change six centres and nothing else, 233 times in 100 solutions
+  against 15.6 in the shuffled orders. There are 206 kinds in all, up to 16 moves long; the
+  twelve most frequent change centres only. The first hundred moves of a solution are not
+  explained by them.
+- **"Set up, act, undo" recurs far above chance** on both sizes: the ten most frequent kinds of
+  four-move stretches are 7 to 10% of all, against 1.2 to 1.5% in the shuffled orders.
+- **No clean stages, but an early rough order on the 4×4×4.** 96 moves before the end 51% of
+  the corners, 32% of the edges and 44% of the centres are in place (random walks: 24, 14,
+  33), 32 moves before the end 71, 51 and 53%. On the 3×3×3 the lead over random walks is
+  smaller and later (8 moves before the end: corners 52% against 33).
+- **"In order for good" says little on these sizes.** Every move of the 4×4×4 moves edge
+  bricks, so edges can only come into order with the last move, and which of corners and
+  centres is earlier only tells a last face turn from a last inner turn. The corners are in
+  order 5.0 moves before the end (random walks 1.0). The measure is built for cubes with more
+  groups.
+- **The network does not know a stretch as a unit** (`analyze=paths4_4096 model=scramble234`).
+  Of the 4×4×4 solutions' moves, the ones inside a few-brick stretch are the policy's first
+  choice as often as the others (61.7% against 61.9%, mean probability 0.47 against 0.37), and
+  the move that begins a stretch less often (41.5%, 0.25). The stretches carry 16.4% of the
+  paths' `-ln p` for 16.3% of the moves: a ranking by policy pays for them like for any other
+  move. The value rises with 57% of the solutions' moves (3×3×3 at width 16: 67%), inside and
+  outside the stretches alike; a solution of 125 moves for a cube perhaps 50 from solved gets
+  nearer with about 70% of its moves at best, so this is a mediocre value, not a blind one.
+- **Consequence for stretches as beam moves.** A stretch has no prior, and its path costs the
+  policy as much move by move, so a stretch offered as one move can only gain from skipping
+  three rankings (estimated at most 5 cubes of 100 at width 4096) or from being ranked by the
+  value of its result, which is the network's weak side and costs an evaluation per stretch.
+  Not built; open whether to train the network to choose stretches (stretches as steps of the
+  scrambles, with outputs of their own).
+- **Limits of the sample**: 100 solutions of the 4×4×4 (12,488 moves) carry the group curves
+  and the four-move kinds; kinds of five moves and more come 10 to 33 times and are not
+  counted reliably. One network, one beam setting per row.
+
+## 18. k-sequences: which exist, and which a search finds (Dec 30)
+
+The idea under test (the user's): make the unit of scramble training and of the beam a
+*k-sequence*, `k` turns as one move, where a turn is the 1-sequence. A sequence has two numbers:
+`k`, its turns, and `D`, the bricks it takes out of place on a solved cube, however the cube is
+held after it. Low `D` is what lets a late solution fix a few bricks without undoing the rest.
+The sequences must come from a computation, not from a tutorial.
+
+`bench_rubiks cube=3 slices=1 sequences=8 parts=3 longest=16
+known=experiments/cube3_known_sequences.txt` ([`cube_sequences.rs`](../../src/games/cube_sequences.rs)),
+no network, 3 minutes. The kinds are in `checkpoints/sequences3.tsv`.
+
+### How the survey works, and its decisions
+
+- **A sequence is known by its effect**, what it does to the solved cube. Effects that are images
+  of one another (the cube turned or mirrored, the sequence undone) are one *kind*. The number of
+  effects of a kind is the number of moves it would add to a move set.
+- **What can exist is computed, not typed in.** Every arrangement of up to four bricks out of
+  place is tried and kept if the moves can reach it. That is decided by a stabilizer chain of the
+  group the moves generate (Schreier–Sims), which needs nothing but the moves. Its check: it counts
+  3,674,160 cubes for the 2×2×2 and 43,252,003,274,489,856,000 for the 3×3×3.
+- **Three searches are compared with it:** every sequence up to 8 turns (2.4 billion, one per
+  effect where same-axis turns and undoings tell); commutators `A B A' B'` of parts up to 3 turns
+  between setups, up to 16 turns in all; and two of those in a row.
+- **Commutators are built from the layers that turn**, not from the cube's own moves. A move of a
+  held layer leaves the whole cube turned, so the undoing would turn another layer and the bricks
+  would not return.
+- **`k` counts quarter turns of the 18 moves**: a half turn is 2, a middle-layer turn is 1. A
+  tutorial that turns faces only counts a middle-layer turn as 2.
+- **"Few" is `D ≤ 4`**, half of the 8 bricks one turn changes.
+
+### What exists on the 3×3×3
+
+| D | Kinds | Effects | What they are |
+|---|---|---|---|
+| 1 | 0 | 0 | No brick changes alone |
+| 2 | 7 | 122 | Two edges flipped (4 kinds), two corners twisted against each other (3) |
+| 3 | 45 | 2,880 | Three edges in a cycle (27), three corners in a cycle (15), three corners twisted (3) |
+| 4 | 1,040 | 59,172 | Two swaps, a swap of corners with a swap of edges, cycles with a twist, four flipped or twisted, four centres |
+
+### What the searches find
+
+| D | What changes | Kinds | Up to 8 turns: kinds, shortest | Commutators with setups: kinds, at most | Two in a row: kinds, at most | None |
+|---|---|---|---|---|---|---|
+| 2 | two corners twisted | 3 | 0 | 0 | 3 · 14 | 0 |
+| 2 | two edges flipped | 4 | 0 | 0 | 4 · 14 | 0 |
+| 3 | three corners twisted | 3 | 0 | 0 | 3 · 18 | 0 |
+| 3 | three corners in a cycle | 15 | 3 · 8 | 15 · 8 | 15 · 8 | 0 |
+| 3 | three edges in a cycle | 27 | 14 · 6 | 27 · 6 | 27 · 6 | 0 |
+| 4 | four centres, two swaps | 1 | 1 · 6 | 1 · 6 | 1 · 12 | 0 |
+| 4 | corners: a cycle with a twist, one twisted | 123 | 0 | 0 | 123 · 14 | 0 |
+| 4 | two corners twisted and two edges flipped | 52 | 0 | 0 | 0 | 52 |
+| 4 | corners: two swaps | 62 | 0 | 0 | 62 · 14 | 0 |
+| 4 | corners: two swaps with a twist | 62 | 2 · 8 | 51 · 8 | 62 · 12 | 0 |
+| 4 | four corners twisted | 12 | 0 | 0 | 12 · 16 | 0 |
+| 4 | a swap of corners and a swap of edges | 276 | 0 | 0 | 0 | 276 |
+| 4 | edges: a cycle with a flip, one flipped | 177 | 0 | 171 · 12 | 177 · 12 | 0 |
+| 4 | edges: two swaps | 170 | 12 · 6 | 170 · 8 | 170 · 8 | 0 |
+| 4 | edges: two swaps with a flip | 87 | 10 · 8 | 87 · 8 | 87 · 8 | 0 |
+| 4 | four edges flipped | 18 | 1 · 8 | 0 | 18 · 12 | 0 |
+
+- **Three levels of knowing.** What exists is exact for `D ≤ 4`. The shortest sequence is exact
+  for the 43 kinds that have one of up to 8 turns. For the others a length in the table is one
+  that was found, an upper bound: two edges flipped take 9 to 14 turns, not 14.
+- **Up to 8 turns the list is complete: 43 kinds, 2,550 effects.** No sequence of up to 8 turns
+  changes one or two bricks. The shortest are 6 turns: `U U 2R U U 2R'` (three edges),
+  `2U 2U 2R' 2U 2U 2R` (four centres), `2U 2U 2R' 2U 2U 2R'` (two swaps of edges).
+- **Commutators are nearly all of the short ones:** 42 of the 43 kinds. The one they miss is
+  `U 2R U 2R U 2R U 2R` (four edges flipped, 8 turns), which is one step four times, not a
+  commutator. In 8 kinds the full search has a shorter sequence than the commutator (7 or 8 turns
+  against 8 to 12).
+- **With setups the commutators are complete for the three-cycles** (all 42 kinds of three edges
+  or three corners) and reach 480 of the 1,040 kinds of four bricks.
+- **Flips and twists in place were found as two commutators in a row**, in at most 14 turns. No
+  single commutator of parts up to 3 turns makes one; with a longer part one does (the tutorial's
+  two twisted corners is `A U A' U'` with an `A` of 8 turns), so this is a limit of the bounds.
+- **One family no commutator makes, at any length:** a swap of two corners with a swap of two
+  edges (276 kinds). It is an odd rearrangement of each group and a commutator is even, so it is
+  a single turn together with an even effect.
+- **One family is not reached within these bounds:** two corners twisted with two edges flipped
+  (52 kinds). It is even, so longer parts or more than two in a row would make it.
+- **`D` of 5 to 7 is not surveyed.** Such sequences exist and are short: `R U R' U'` is (4, 7).
+
+### Tutorial sequences looked up
+
+Typed in from memory, so a sequence may differ from a given tutorial's by a closing turn of the
+top layer (J and Z got one, without it they change 6 bricks). The survey computes `k`, `D` and what
+changes, and the last column is the length the survey has for the same kind.
+
+| Sequence | Turns (faces only) | D | What changes | In the survey |
+|---|---|---|---|---|
+| Right-hand moves `R U R' U'` | 4 | 7 | two corner swaps, three edges | no: not few bricks |
+| Edge into the middle layer | 8 | 8 | three corners, five edges | no: not few bricks |
+| Yellow cross `F R U R' U' F'` | 6 | 7 | two corner swaps, three edges | no: not few bricks |
+| Turn yellow corners (Sune) | 8 | 7 | two corner swaps, three edges | no: not few bricks |
+| Place yellow corners, Niklas | 8 | 3 | three corners | yes, 8 (also among all short ones) |
+| Yellow edges `F2 U L R' F2 L' R U F2` | 10 (12) | 3 | three edges | yes, 10 |
+| Three corners (A) | 12 | 3 | three corners | yes, 12 |
+| Edges across (H) | 12 (20) | 4 | two swaps of edges | yes, 12 |
+| Edges side by side (Z) | 14 (22) | 4 | two swaps of edges | yes, 12 |
+| Two corners twisted | 18 | 2 | two corners twisted | as two in a row, 16 |
+| Two edges flipped | 14 (20) | 2 | two edges flipped | as two in a row, 14 |
+| T, J, Y | 15 to 17 | 4 | a swap of corners and one of edges | no: odd |
+| Four centres swapped (a pattern) | 12 | 4 | four centres | yes, 6 |
+
+- **Every tutorial sequence that changes few bricks evenly is recovered**, at the tutorial's
+  length or shorter: the three-cycles and double swaps as one commutator with a setup, the flips
+  and twists as two in a row.
+- **The early steps of a beginner's method are not low-`D` sequences.** They change 7 or 8
+  bricks, as many as a turn. What they keep is the part already solved, not the whole cube. `D`
+  on a solved cube does not see that, so the survey says nothing about the first phases of a
+  solution, where the 4×4×4 solutions of §17 spend most of their moves.
+
+### What it means for a move set
+
+- **Size.** Every kind with a sequence of up to 8 turns: 43 kinds, 2,550 moves beside the 18
+  turns. The 6-turn kinds alone: 4 kinds, 78 moves. Three-cycles only, up to 8 turns: 17 kinds,
+  1,224 moves.
+- **"Complete" depends on the question.** As single moves the set is complete up to a length and
+  open above it. As a set to build from it is complete for everything even: the three-cycles
+  make every even rearrangement in two or more steps, and the single turns supply the odd ones.
+- **Not measured:** whether a network learns to choose among such moves. The larger cubes are
+  in §19.
+
+## 19. k-sequences on the 4×4×4 and larger: how the set grows (Dec 30)
+
+The question (the user's): can the choice "every effect on up to three bricks" (`D ≤ 3`) go on
+for `n ≥ 4`, or does the set explode? And which other rule could choose sequences without
+knowledge of the cube?
+
+`bench_rubiks cube=4 sequences=8 parts=3 longest=18 bricks=3`, 16 minutes, kinds in
+`checkpoints/sequences4.tsv`; the same with `cube=5` and `cube=6` (`sequences=5`, `longest=14`),
+and the count alone for the 7×7×7. The survey command now takes sizes up to 15.
+
+### What changed in the survey for cubes with look-alike centres
+
+- **An effect is what one sees**, the colours of the solved cube after the sequence. Which of
+  four centres of a colour sits where does not count.
+- **What exists** is decided with the moves together with the swaps of two look-alike bricks,
+  which nobody sees. The check: the chain counts 7.07e53 for the 4×4×4, its known number of
+  sticker arrangements with one corner held, and twice that with the unseen swaps.
+- **Setups are tried on sticker effects**, look-alikes counted: a setup keeps the number of
+  bricks moved but may change how many of them one sees. Three centres in a cycle show as three
+  out of place, as a swap of two (two of the three have one colour), or as nothing.
+- **Two fixes from this work**, both without effect on §18, whose table the rerun reproduces
+  line by line: two sequences in a row are now joined as the cube's own moves (joined as layer
+  turns, the second was wrong where the first moves the corner the cube holds still), and the
+  shortest pair is kept every time (it depended on the order of the threads).
+- **Kinds are counted up to the way the cube is held** too, and the two mirror groups of
+  oblique centres go by one name, since a kind holds the mirror images.
+
+### The set grows with the square of the size
+
+| Size | Effects on ≤ 3 bricks | Kinds | With a sequence | Without | Mean turns |
+|---|---|---|---|---|---|
+| 3×3×3 | 3,002 | 52 | 3,002 | 0 | 10.0 |
+| 4×4×4 | 9,392 | 220 | 8,024 | 1,368 | 10.2 |
+| 5×5×5 | 12,926 | 308 | 12,650 | 276 | 9.9 |
+| 6×6×6 | 22,116 | 510 | 20,472 | 1,644 | 9.8 |
+| 7×7×7 | 28,450 | 668 | not searched | | |
+
+- **Every group of 24 bricks brings the same list**, whatever the size:
+
+  | Group | Effects on ≤ 3 bricks | Of them |
+  |---|---|---|
+  | 24 centres (4 of each colour) | 2,800 | 2,560 cycles of three, 240 swaps seen |
+  | 24 outer edges | 4,324 | 4,048 cycles of three, 276 swaps |
+  | 12 middle edges (odd sizes) | 1,826 | 1,760 cycles of three, 66 two flipped |
+  | 8 corners, odd sizes | 1,176 | 1,008 cycles, 168 twists in place |
+  | 8 corners, even sizes | 2,268 | the same and 1,092 with a swap |
+
+  The number of groups grows: `⌊(n−2)/2⌋` of outer edges and `⌊(n−2)²/4⌋` of centres. That gives
+  the table above exactly, about 64,000 for the 10×10×10 and 147,000 for the 15×15×15
+  (computed from the list, not counted).
+- **The sequences are the same with other layer numbers.** `U 2L U' 2R' U 2L' U' 2R` swaps two
+  centres on the 4×4×4; on the 5×5×5 `U 2L U' 3R' U 2L' U' 3R` does it in the next ring, on the
+  6×6×6 `U 3L U' 3R' U 3L' U' 3R` in the inner one. The same holds for the edges
+  (`U L 2D L' U' L 2D' L'`, then `3D`).
+- **The shortest sequence for three or fewer bricks is 8 turns on the 4×4×4** (6 on the
+  3×3×3). That is exact: all 23.7 billion sequences of 8 turns were tried, and the 2,256 effects
+  they have are the ones the commutators find at 8. On the 5×5×5 and 6×6×6 the shortest *found*
+  is 8 as well, 6 for the middle edges of the 5×5×5; all sequences were not tried there.
+- **Lengths:** 8 turns for a quarter of the effects, 10 for nearly half, 12 to 18 for the rest.
+  Above 8 they are lengths that were found, upper bounds.
+
+### What has no sequence here: the single swaps
+
+A swap of two outer edges alone, a swap of two corners alone (even sizes, where the centres
+hide the other half of it), and a corner swap with a third corner twisted: 1,368 effects on the
+4×4×4. Each is an odd rearrangement of its group. A commutator is even on every group, and so
+are any number of them in a row: no search here can find them, at any bound. They are one
+quarter turn of an inner layer (or of a face) together with an even effect. As single moves
+they would have to come from elsewhere, for example from solving that one position with the
+solver we have.
+
+### Short sequences that change more than three bricks
+
+`bench_rubiks cube=4 sequences=7 bricks=6 exist=0`: every sequence of up to 7 turns on the
+4×4×4 that changes up to six bricks.
+
+| Bricks changed | 4 turns | 6 turns |
+|---|---|---|
+| 4 | 0 | 48 |
+| 6 | 96 | 1,488 |
+
+- **All 1,632 are two cycles of three centres**, like `2U 2L 2U' 2L'`. Nothing of up to 7 turns
+  changes few bricks of any other group.
+- **These are the stretches the solver's own solutions use most** (§17: 233 of 546 uses were two
+  such four-turn kinds). They move six centres in 4 turns; a `D ≤ 3` sequence moves three in 8.
+  A rule that stops at three bricks leaves out the cheapest tool for the group that holds most
+  bricks of a large cube.
+
+### What it means for choosing the set
+
+- **`D ≤ 3` does not explode, but it is no list for a network's outputs from the 4×4×4 on:**
+  9,392 beside 24 turns, about `700·n²` in general. It can stay a *rule*: any three bricks of
+  one group. An output for it would be computed from the three places, as a turn's output is
+  computed from its layer today.
+- **The rule needs the parity turns beside it.** On even sizes the single swaps stay with the
+  single turns.
+- **Other rules that use no knowledge of the cube, for comparison:**
+  1. *Shortest only*: the effects with a sequence of the least length (8 turns: 2,256 on the
+     4×4×4). The search supplies the setup turns.
+  2. *One group*: every sequence that changes bricks of one group only, whatever their number:
+     the cycles of three as a rule, and the short ones a full search finds. Of the three it is
+     the one that keeps both the cycles of three and the four-turn centre sequences above. It
+     needs a limit on the turns (next table): without one it is far larger than `D ≤ 3`.
+  3. *By use*: the stretches that the solver's own solutions contain (§17), most used first.
+- **A rule "put a brick home with a cycle of three" does not solve every cube alone.** Half of
+  all positions are odd (on the 3×3×3 too) and need one single turn first, which a search or a
+  network has to choose. The claim made before this survey left that out.
+- **One group, counted** (`sequences=8 bricks=7 exist=0` on the 3×3×3, `sequences=7` on the
+  4×4×4; every sequence tried, effects on up to seven bricks, by the piece groups they change):
+
+  | Effects that change one group only | 3×3×3 | 4×4×4 |
+  |---|---|---|
+  | up to 4 turns | 104 | 96 |
+  | up to 6 turns | 2,198 | 1,632 |
+  | up to 7 turns | 6,626 | 1,632 |
+  | up to 8 turns | 48,710 | not counted |
+  | for comparison, `D ≤ 3` at any length | 3,002 | 9,392 |
+
+  On the 3×3×3 every effect on up to three bricks lies in one group anyway, so the rule only
+  adds: effects on 4 to 7 bricks of one group (1,326 / 13,584 / 10,352 / 22,224 up to 8 turns).
+  The four-turn ones are the commutators of two single turns that stay in one group:
+  `U 2R U' 2R'` (five edges in a cycle, 96 effects) and `2U 2F 2U' 2F'` (six centres, 8) on the
+  3×3×3, `2U 2L 2U' 2L'` (six centres, 96) on the 4×4×4. Effects that change two groups: 19,272
+  up to 8 turns on the 3×3×3, 2,496 up to 7 turns on the 4×4×4.
+- **Four bricks are no option for a list:** 322,676 effects in 7,185 kinds on the 4×4×4
+  (counted, not searched), 34 times the set for three.
+- **Not measured:** any of these in training or in the beam.
+
+## 20. Sequences as moves: the four-turn set in training and search (Dec 30)
+
+The first test of §19's sets in the network: the four-turn one-group set as extra moves, trained
+like `scramble234` and compared with it. Option `sequence_moves=1` in `train_rubiks`,
+`bench_rubiks` and `docker/cube-scramble`.
+
+### What is built
+
+| Cube | Turns | Sequences as moves | What they do |
+|---|---|---|---|
+| 2×2×2 | 6 | none | it has one piece group, so the rule selects nothing there |
+| 3×3×3 (`SequenceCube3`) | 18 | 104 | `U 2R U' 2R'`: five edges in a cycle (96); `2U 2F 2U' 2F'`: two cycles of three centres (8) |
+| 4×4×4 (`SequenceCube4`) | 24 | 96 | `2U 2L 2U' 2L'`: two cycles of three centres |
+
+- **The set is computed, not listed:** every commutator `A B A' B'` of two layer turns whose
+  effect changes bricks of one piece group only, one per effect on the stickers
+  (`one_group_commutators`). A test checks it against the full search of §19: on the 4×4×4 these
+  are all 96 one-group effects of up to four turns; on the 3×3×3 104 of 116 (the other 12 change
+  eight edges and are no commutators of two turns; §19's 104 counted up to seven bricks).
+- **A sequence is one move of the cube**, after the turns in the move list, in pairs like the
+  turns (`A B A' B'` and `B A B' A'` undo each other). So the scramble walks, the beam search,
+  the games and the views use it through the code they already had.
+- **A sequence counts as its four turns wherever turns are counted:** a scramble's depth and its
+  value label, a game's and a beam's budget, a solution's length. So budgets and lengths compare
+  with a network that has turns only.
+- **Scrambles:** a share of a walk's steps is a sequence in place of a turn
+  (`sequence_share=0.15`); its label is the sequence that undoes it. The benchmark's cubes are
+  scrambled with single turns only, the same cubes as before.
+- **Network:** the brick network gets a second set of output weights, computed from the
+  positions and directions of the two layers a sequence turns (`sequence_fc1`, `sequence_fc2`,
+  the last one starting at zero), as a turn's weights are computed from its layer's. The same
+  small network serves every size, so nothing is a list per size.
+- **In the benchmark** a solution is reported turn by turn, without a turn beside its undoing,
+  with the share of its moves that were sequences.
+
+### Decisions to know about
+
+| Decision | Why | What it costs |
+|---|---|---|
+| No sequence outputs in the candle network (libtorch only) | the iOS app is not part of this test | such a network cannot run in the app until that is built |
+| `sequence_share=0.15`, not tuned | a walk of 50 turns then holds about 5 sequences among 29 turns | another share may teach them better or worse |
+| The value counts a sequence as 4 turns | it is the length of the way back the label gives, as before | a cube after two sequences looks nearly solved and is labelled 8 turns: on scrambles of single turns the value's error is larger (below) |
+| The 2×2×2 has no sequences | one piece group | none |
+| The reference was trained by the trial trainer | it is the network in the app, with its snapshots per hour | equal learning per position was checked (§16); its speed was 140,000 against 161,000 positions a second, so the comparison is by positions and by minutes |
+| MCTS with sequences is untested | the run plays no games | `games=0` only, for now |
+
+### One measure for both kinds of network
+
+A policy loss over 122 outputs does not compare with one over 18. `bench_rubiks walks=<n>`
+measures any network on the same scrambles of single turns: the value's squared error, how often
+the turn that undoes the last one is the first choice among the turns, and that turn's
+cross-entropy among the turns; `walk_sequences=0.15` adds how often a sequence is undone. On
+`scramble234` it gives what the run recorded at its end: 3×3×3 2.015 (recorded 2.014), 4×4×4
+2.295 (2.296), value error 0.0049 (0.0048).
+
+### Check on the Mac: 5 minutes from scratch, 16.4M positions each
+
+| | Turns only | Sequences as moves, share 0 | Sequences, share 0.15 |
+|---|---|---|---|
+| 3×3×3 cross-entropy among turns | 2.348 | 2.347 | 2.360 |
+| 4×4×4 cross-entropy among turns | 2.617 | 2.617 | 2.626 |
+| 3×3×3 / 4×4×4 value error² | 0.0087 / 0.0082 | 0.0084 / 0.0082 | 0.0105 / 0.0156 |
+| Policy given to sequences | – | 0% | 13% / 14% |
+| A sequence within the first 5 turns is undone, 3×3×3 / 4×4×4 | – | – | 80% / 60% |
+| A sequence later than 10 turns is undone | – | – | 0% |
+| 3×3×3, 8 and 12 turns, width 64 by policy: solved of 100 | 95, 43 | 96, 42 | 95, 45 |
+| 4×4×4, 8 and 12 turns: solved of 100 | 92, 27 | 92, 34 | 90, 35 |
+| Mean solution, 3×3×3 at 12 turns | 12.4 turns | 11.8 | 12.1 (7% of the moves sequences) |
+| Positions per second | 55,000 | 50,000 | 52,000 |
+
+- The turns-only column repeats §16's reference (2.348 and 2.629 there), and share 0 equals it:
+  the new moves change nothing by being there.
+- With share 0.15 the turns are learned about as well in the same time, and the sequences near
+  the solved cube are learned; deeper ones not yet, after 5 minutes. Solve rates are level. This
+  check says the machinery works, nothing about what sequences are worth: that is the long run.

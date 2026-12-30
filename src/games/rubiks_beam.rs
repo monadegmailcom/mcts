@@ -24,7 +24,7 @@ use crate::alphazero::TrainingPosition;
 use crate::inference::BatchEvaluator;
 use crate::mcts::Distance;
 
-/// A cube to solve: its stickers and the most moves a solution may take.
+/// A cube to solve: its stickers and the most quarter turns a solution may take.
 #[derive(Clone, Copy, Debug)]
 pub struct BeamTask<const S: usize> {
     pub stickers: [u8; S],
@@ -288,13 +288,15 @@ impl BeamSearch {
     }
 }
 
-/// A cube of a beam: its stickers, the move that led to it, the log-probability of the path to
-/// it, the network's value of it, and the log-probabilities of its next moves (value 1 and
-/// log-probabilities 0 when the ranking doesn't use them).
+/// A cube of a beam: its stickers, the move that led to it, the quarter turns of the path to it
+/// ([`StickerCube::cost`]), the path's log-probability, the network's value of it, and the
+/// log-probabilities of its next moves (value 1 and log-probabilities 0 when the ranking doesn't
+/// use them).
 #[derive(Clone, Copy)]
 struct Node<const S: usize, const P: usize> {
     stickers: [u8; S],
     last: u8,
+    turns: u16,
     log_p: f32,
     value: f32,
     priors: [f32; P],
@@ -329,12 +331,13 @@ impl<const S: usize, const P: usize> Beam<S, P> {
     }
 }
 
-/// A new cube of a step: its beam, stickers, the move from its parent, the parent's index in the
-/// beam's frontier, and the log-probability of its path.
+/// A new cube of a step: its beam, stickers, the move from its parent, the quarter turns of its
+/// path, the parent's index in the beam's frontier, and the log-probability of its path.
 struct Child<const S: usize> {
     beam: usize,
     stickers: [u8; S],
     mv: u8,
+    turns: u16,
     parent: u32,
     log_p: f32,
 }
@@ -431,7 +434,7 @@ where
             let mut seen = SeenCubes::default();
             seen.insert(&t.stickers);
             Beam {
-                frontier: vec![Node { stickers: t.stickers, last: NO_MOVE, log_p: 0.0, value, priors }],
+                frontier: vec![Node { stickers: t.stickers, last: NO_MOVE, turns: 0, log_p: 0.0, value, priors }],
                 levels: vec![vec![(u32::MAX, NO_MOVE)]],
                 seen,
                 budget: t.budget,
@@ -445,6 +448,7 @@ where
     let mut children: Vec<Child<S>> = Vec::new();
     let mut scores: Vec<f32> = Vec::new();
     let mut moves: Vec<u8> = Vec::with_capacity(P);
+    let costs: [u16; P] = std::array::from_fn(|mv| C::cost(mv as u8) as u16);
     for step in 1.. {
         // Expand every live beam; children are grouped by beam, in beam order.
         children.clear();
@@ -459,7 +463,9 @@ where
             beam.seen.start_step(memory);
             'expand: for (parent, node) in beam.frontier.iter().enumerate() {
                 moves.clear();
-                moves.extend((0..P as u8).filter(|&mv| node.last == NO_MOVE || mv != node.last ^ 1));
+                // A task's budget is in quarter turns: a sequence takes several of them.
+                let fits = |mv: u8| usize::from(node.turns + costs[mv as usize]) <= beam.budget;
+                moves.extend((0..P as u8).filter(|&mv| (node.last == NO_MOVE || mv != node.last ^ 1) && fits(mv)));
                 if let BeamRanking::Top(k) = ranking {
                     moves.sort_unstable_by(|&x, &y| node.priors[y as usize].total_cmp(&node.priors[x as usize]));
                     moves.truncate(k);
@@ -484,7 +490,8 @@ where
                     }
                     if beam.seen.propose(&stickers) {
                         let log_p = node.log_p + node.priors[mv as usize];
-                        children.push(Child { beam: b, stickers, mv, parent: parent as u32, log_p });
+                        let turns = node.turns + costs[mv as usize];
+                        children.push(Child { beam: b, stickers, mv, turns, parent: parent as u32, log_p });
                     }
                 }
             }
@@ -549,7 +556,8 @@ where
         for ((&i, &value), &priors) in kept.iter().zip(&kept_values).zip(&kept_priors) {
             let c = &children[i];
             let beam = &mut beams[c.beam];
-            beam.frontier.push(Node { stickers: c.stickers, last: c.mv, log_p: c.log_p, value, priors });
+            let (stickers, last, turns) = (c.stickers, c.mv, c.turns);
+            beam.frontier.push(Node { stickers, last, turns, log_p: c.log_p, value, priors });
             beam.levels.last_mut().expect("a level per step").push((c.parent, c.mv));
         }
         for (beam, &got) in beams.iter_mut().zip(&got_children) {
@@ -650,8 +658,8 @@ where
 
 /// Training positions along `solution` from the cube `stickers`, labelled like a solved round of
 /// self-play: the policy target is the solution's move, the value target `distance.value(k)`
-/// (e.g. `γ^k`) for a cube `k` moves before the end (the self-play label of a round solved in the
-/// same moves).
+/// (e.g. `γ^k`) for a cube `k` quarter turns before the end (the self-play label of a round
+/// solved in the same moves).
 pub fn solution_positions<C, const S: usize, const I: usize, const P: usize>(
     stickers: [u8; S],
     solution: &[u8],
@@ -662,13 +670,14 @@ where
 {
     let mut cube = stickers;
     let mut positions = Vec::with_capacity(solution.len());
-    for (i, &mv) in solution.iter().enumerate() {
+    let mut to_go: usize = solution.iter().map(|&mv| C::cost(mv)).sum();
+    for &mv in solution {
         let mut state = [0.0; I];
         C::encode_stickers(&cube, &mut state);
         let mut policy = [0.0; P];
         policy[mv as usize] = 1.0;
-        let to_go = (solution.len() - i) as u32;
-        positions.push(TrainingPosition { state, policy, value: [distance.value(to_go)] });
+        positions.push(TrainingPosition { state, policy, value: [distance.value(to_go as u32)] });
+        to_go -= C::cost(mv);
         cube = C::turn(&cube, mv);
     }
     debug_assert_eq!(cube, C::solved(), "the solution does not solve the cube");

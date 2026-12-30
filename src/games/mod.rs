@@ -1,5 +1,8 @@
 //! Built-in game and puzzle implementations (`N = 1`, `N = 2`, ...).
 
+pub mod cube_groups;
+pub mod cube_paths;
+pub mod cube_sequences;
 pub mod ncube;
 pub mod nim;
 pub mod rubiks_beam;

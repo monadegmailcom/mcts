@@ -127,6 +127,10 @@
 //!   these by default, or one number for every size); they take the batch size of `batch`, the
 //!   value scales of `discount` and the turns of `free_scrambles`; `scramble_threads=0` (command
 //!   line only; `0`: up to 4, a core left free)
+//! - sequences: `sequence_moves=0` (`1`: the 3x3x3, with its middle layers, and the 4x4x4 have
+//!   sequences of turns as moves too, see [`mcts::games::cube_sequences::one_group_commutators`];
+//!   needs libtorch), `sequence_share=0.15` (the share of a scramble's steps that are such a move
+//!   in place of a turn)
 //! - training: `reuse=8` (an iteration takes as many SGD steps as train each new position of its
 //!   self-play this many times on average and each position of its beam search once per copy, so
 //!   runs and cube sizes that make data at different rates train on it alike), or `steps=` for a fixed number of steps per iteration (`reuse` is then `0`
@@ -179,7 +183,9 @@ use mcts::alphazero::{AlphaZeroGame, SelfPlayPool, SelfPlayResult, TrainingPosit
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many, solution_positions};
-use mcts::games::ncube::{Cube2, Cube4, Cube5, CubeTables, FreeCube4, ScrambleWalks, SliceCube3, StickerCube};
+use mcts::games::ncube::{
+    Cube2, Cube4, Cube5, CubeTables, FreeCube4, ScrambleWalks, SequenceCube3, SequenceCube4, SliceCube3, StickerCube,
+};
 use mcts::games::rubiks_cube::{RoundGame, RoundStats, RubiksCube, RubiksSettings, TidyStats, forget_failed_values};
 use mcts::hyperparams::{AlphaZeroHyperparams, resolve_threads};
 use mcts::inference::{BatchEvaluator, InferenceService};
@@ -229,9 +235,10 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 17] = [
+const FIXED: [&str; 18] = [
     "cube",
     "slices",
+    "sequence_moves",
     "net",
     "horizon",
     "tidy",
@@ -284,6 +291,9 @@ struct Settings {
     scramble: usize,
     /// The deepest scramble of those steps, by cube size.
     scramble_depths: [usize; LARGEST_CUBE + 1],
+    /// The share of a scramble's steps that are a sequence in place of a turn, on a cube that has
+    /// sequences as moves.
+    sequence_share: f64,
     /// The learning rate at the end of `minutes` (`0`: `hp.learning_rate` throughout).
     lr_end: f64,
     /// SGD steps after a start over which the learning rate rises to its own (see [`WarmUp`]).
@@ -1091,6 +1101,7 @@ impl Settings {
             tidy,
             scramble: args.get("scramble", 0)?,
             scramble_depths: scramble_depths.map(|depth| depth.max(1)),
+            sequence_share: args.get::<f64>("sequence_share", 0.15)?.clamp(0.0, 1.0),
             lr_end: args.get::<f64>("lr_end", 0.0)?.max(0.0),
             warmup: args.get("warmup", 0)?,
         })
@@ -1125,6 +1136,7 @@ impl Settings {
             batch: self.hp.batch_size,
             free: self.game.rounds.free_scrambles,
             depths: self.scramble_depths,
+            sequences: self.sequence_share,
             discounts: self.discounts,
         })
     }
@@ -1465,6 +1477,7 @@ struct WalkSettings {
     batch: usize,
     free: bool,
     depths: [usize; LARGEST_CUBE + 1],
+    sequences: f64,
     discounts: [f32; LARGEST_CUBE + 1],
 }
 
@@ -1476,9 +1489,11 @@ fn scramble_walks<C, const S: usize, const I: usize, const P: usize>(
 where
     C: StickerCube<S, I, P>,
 {
-    let moves = if s.game.rounds.free_scrambles { C::free_moves() } else { (0..P as u8).collect() };
+    let turns = C::turns() as u8;
+    let moves = if s.game.rounds.free_scrambles { C::free_moves() } else { (0..turns).collect() };
     let (batch, depth) = (s.hp.batch_size, s.scramble_depths[C::SIZE]);
-    Box::new(ScrambleWalks::<C, S, I, P>::new(batch, moves, depth, s.game.distance(), rng))
+    let walks = ScrambleWalks::<C, S, I, P>::new(batch, moves, depth, s.game.distance(), rng);
+    Box::new(walks.with_sequences((turns..P as u8).collect(), s.sequence_share))
 }
 
 /// The feed of the scramble steps: on each of `threads` threads walks of the run's own cube `C`
@@ -1746,11 +1761,15 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Args(std::env::args().skip(1).collect());
+    let (slices, sequences) = (cli.get("slices", -1)?, cli.get("sequence_moves", 0)? != 0);
     match cli.get("cube", 3)? {
+        3 | 4 if sequences && slices == 0 => Err("sequence_moves: not with slices=0, every layer must turn".into()),
         2 => train::<Cube2, 24, 144, 6>(cli),
-        3 if cli.get("slices", 0)? != 0 => train::<SliceCube3, 54, 324, 18>(cli),
+        3 if sequences => train::<SequenceCube3, 54, 324, 122>(cli),
+        3 if slices > 0 => train::<SliceCube3, 54, 324, 18>(cli),
         3 => train::<RubiksCube, 54, 324, 12>(cli),
-        4 if cli.get("slices", 1)? == 0 => train::<FreeCube4, 96, 576, 18>(cli),
+        4 if sequences => train::<SequenceCube4, 96, 576, 120>(cli),
+        4 if slices == 0 => train::<FreeCube4, 96, 576, 18>(cli),
         4 => train::<Cube4, 96, 576, 24>(cli),
         5 => train::<Cube5, 150, 900, 30>(cli),
         n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
@@ -1809,13 +1828,17 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let service = trainer.build_inference_service(infer_batch, &device.replicas(infer_workers)).map_err(err)?;
     let mut buffer = ReplayBuffer::<I, P, 1>::new(s.hp.buffer_capacity);
     let mut practice: Vec<Box<dyn Practice<I, P>>> = Vec::new();
+    let sequences = cli.get("sequence_moves", 0)? != 0;
     for cube in (2..=LARGEST_CUBE).filter(|&n| s.mix[n] > 0.0) {
         let devices = device.replicas(infer_workers);
+        let (t, batch) = (&mut trainer, infer_batch);
         practice.push(match cube {
-            2 => PracticeCube::<Cube2, 24, 144, 6>::boxed(&mut trainer, infer_batch, &devices, &s, &cli)?,
-            3 => PracticeCube::<SliceCube3, 54, 324, 18>::boxed(&mut trainer, infer_batch, &devices, &s, &cli)?,
-            4 => PracticeCube::<Cube4, 96, 576, 24>::boxed(&mut trainer, infer_batch, &devices, &s, &cli)?,
-            _ => PracticeCube::<Cube5, 150, 900, 30>::boxed(&mut trainer, infer_batch, &devices, &s, &cli)?,
+            2 => PracticeCube::<Cube2, 24, 144, 6>::boxed(t, batch, &devices, &s, &cli)?,
+            3 if sequences => PracticeCube::<SequenceCube3, 54, 324, 122>::boxed(t, batch, &devices, &s, &cli)?,
+            3 => PracticeCube::<SliceCube3, 54, 324, 18>::boxed(t, batch, &devices, &s, &cli)?,
+            4 if sequences => PracticeCube::<SequenceCube4, 96, 576, 120>::boxed(t, batch, &devices, &s, &cli)?,
+            4 => PracticeCube::<Cube4, 96, 576, 24>::boxed(t, batch, &devices, &s, &cli)?,
+            _ => PracticeCube::<Cube5, 150, 900, 30>::boxed(t, batch, &devices, &s, &cli)?,
         });
     }
     if resume {

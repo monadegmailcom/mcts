@@ -14,7 +14,7 @@ use tch::nn::{self, OptimizerConfig};
 use tch::{Device, Kind, Tensor};
 
 use crate::backend::NnDevice;
-use crate::games::ncube::{CubeLayout, POSITION_FEATURES, move_sets};
+use crate::games::ncube::{CubeLayout, POSITION_FEATURES, SEQUENCE_FEATURES, move_sets};
 use crate::nn::{AlphaZeroNetConfig, BlockLayout, POSITION_HIDDEN};
 
 type Result<T> = candle_core::Result<T>;
@@ -202,6 +202,10 @@ enum Trunk {
         policy_fc1: nn::Linear,
         layer_fc1: nn::Linear,
         layer_fc2: nn::Linear,
+        /// The output weights of a sequence that is a move, from the positions of its two layer
+        /// turns, as `layer_fc1` and `layer_fc2` give a turn's from its layer's: in a network
+        /// made for a cube with such moves.
+        sequence_fc: Option<(nn::Linear, nn::Linear)>,
         value_fc1: nn::Linear,
         value_fc2: nn::Linear,
     },
@@ -214,17 +218,21 @@ struct BrickGeometry {
     brick_position: Tensor,
     layer_position: Tensor,
     moves: Tensor,
+    /// `[sequences, SEQUENCE_FEATURES]`, if the cube has sequences as moves.
+    sequence_position: Option<Tensor>,
 }
 
 impl BrickGeometry {
     fn new(size: usize, moves: usize, device: Device) -> Self {
         let layout = CubeLayout::new(size, moves);
         let features = |x: &[f32]| Tensor::from_slice(x).view([-1, POSITION_FEATURES as i64]).to_device(device);
+        let sequences = Tensor::from_slice(&layout.sequence_position).view([-1, SEQUENCE_FEATURES as i64]);
         Self {
             stickers: Tensor::from_slice(&layout.stickers).to_device(device),
             brick_position: features(&layout.brick_position),
             layer_position: features(&layout.layer_position),
             moves: Tensor::from_slice(&layout.moves).to_device(device),
+            sequence_position: (!layout.sequence_position.is_empty()).then(|| sequences.to_device(device)),
         }
     }
 
@@ -332,8 +340,14 @@ impl TchNet {
             }
             AlphaZeroNetConfig::BrickNet { size, brick_dim, filters, hidden_dim, num_res_blocks, head_hidden } => {
                 assert_eq!((36 * size * size, true), (g, move_sets(size).contains(&pol)), "BrickNet requires a cube's G and P");
+                let cube = BrickGeometry::new(size, pol, p.device());
+                let sequence_fc = cube.sequence_position.is_some().then(|| {
+                    let fc1 = linear(p / "sequence_fc1", SEQUENCE_FEATURES, POSITION_HIDDEN);
+                    (fc1, linear_zero(p / "sequence_fc2", POSITION_HIDDEN, head_hidden))
+                });
                 Trunk::Brick {
-                    cubes: vec![BrickGeometry::new(size, pol, p.device())],
+                    cubes: vec![cube],
+                    sequence_fc,
                     colors_fc: linear(p / "colors_fc", 36, brick_dim),
                     position_fc: linear(p / "position_fc", POSITION_FEATURES, brick_dim),
                     brick_norm: layer_norm(p / "brick_norm", brick_dim),
@@ -446,11 +460,12 @@ impl TchNet {
                 policy_fc1,
                 layer_fc1,
                 layer_fc2,
+                sequence_fc,
                 value_fc1,
                 value_fc2,
             } => {
                 let cube = cubes.iter().find(|c| c.inputs() == xs.size()[1]).expect("no cube of this input's size was added");
-                let BrickGeometry { stickers, brick_position, layer_position, moves } = cube;
+                let BrickGeometry { stickers, brick_position, layer_position, moves, sequence_position } = cube;
                 let bricks = brick_position.size()[0];
                 // A blank sticker at the end stands for the sides on which a brick has none.
                 let blank = Tensor::zeros([b, 1, 6], (xs.kind(), xs.device()));
@@ -463,7 +478,12 @@ impl TchNet {
                 }
                 let head = h.apply(policy_fc1).relu();
                 let weights = layer_position.apply(layer_fc1).relu().apply(layer_fc2).view([-1, head.size()[1]]);
-                let logits = head.matmul(&weights.transpose(0, 1)).index_select(1, moves);
+                let mut logits = head.matmul(&weights.transpose(0, 1)).index_select(1, moves);
+                if let Some(positions) = sequence_position {
+                    let (fc1, fc2) = sequence_fc.as_ref().expect("a network made for a cube with sequences as moves");
+                    let weights = positions.apply(fc1).relu().apply(fc2);
+                    logits = Tensor::cat(&[logits, head.matmul(&weights.transpose(0, 1))], 1);
+                }
                 (logits, h.apply(value_fc1).relu().apply(value_fc2).tanh())
             }
         }
