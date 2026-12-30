@@ -12,7 +12,7 @@
 //! beyond what MCTS solves with the same network, and [`solution_positions`] turns them into
 //! training positions (expert iteration): the network then learns from cubes its own search fails.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::Mutex;
@@ -33,6 +33,57 @@ pub struct BeamTask<const S: usize> {
 
 /// A solution: the moves from the task's cube to the solved cube.
 pub type Solution = Vec<u8>;
+
+/// The moves a beam may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeamMoves {
+    /// Every move of the cube.
+    All,
+    /// Single quarter turns only ([`StickerCube::turns`]), with the policy among them: the
+    /// sequences are left out before the probabilities are taken.
+    Turns,
+    /// Single quarter turns only, with the probabilities the policy gives them beside the
+    /// sequences: a cube whose policy prefers a sequence ranks its turns lower.
+    TurnsAsGiven,
+}
+
+/// Why a search ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BeamStop {
+    Solved,
+    /// A kept cube had a known rest of the way ([`BeamSearch::endings`]), of this many moves.
+    Ending(usize),
+    /// The task's quarter turns were used up.
+    Budget,
+    /// Every cube the beam reached was one it remembered.
+    NothingNew,
+    /// [`BeamSearch::max_evaluations`] was reached.
+    Evaluations,
+}
+
+/// A cube a search kept that had the fewest stickers unlike the solved cube's (the first such),
+/// the quarter turns of the path to it, and the step that kept it (0: the task's cube).
+#[derive(Clone, Copy, Debug)]
+pub struct Nearest<const S: usize> {
+    pub stickers: [u8; S],
+    pub unlike: usize,
+    pub turns: usize,
+    pub step: usize,
+}
+
+/// How one cube's search ended: its solution if it found one, why it stopped and after how many
+/// steps, and with [`BeamSearch::nearest`] the kept cubes nearest to solved, one per class of
+/// path, each with its class.
+#[derive(Clone, Debug)]
+pub struct BeamEnd<const S: usize> {
+    pub solution: Option<Solution>,
+    pub stop: BeamStop,
+    pub steps: usize,
+    pub nearest: Vec<(u64, Nearest<S>)>,
+}
+
+/// Cubes with a known rest of the way: each one's stickers with the single turns that solve it.
+pub type Endings = HashMap<Vec<u8>, Vec<u8>>;
 
 /// No move: the start of a search.
 const NO_MOVE: u8 = u8::MAX;
@@ -233,6 +284,22 @@ impl fmt::Display for BeamRanking {
 /// 4×4×4 cubes, 1 or 2 steps solved 2 of 100 where 8 steps and all solved 22.
 ///
 /// `distance` is how the network's values measure the moves to solved (as in its training).
+///
+/// `moves` are the moves the beam may take (all by default), and `nearest` makes each search
+/// note the kept cubes nearest to solved ([`Nearest`], off by default): both for looking into
+/// what a search does, see [`beam_search`]. `nearest` gives per move the classes it changes, as
+/// bits (a move beyond the slice changes none), and a search notes one cube per class of path:
+/// the classes its moves changed an odd number of times. With the parities a move changes
+/// ([`super::cube_groups::PieceGroups::odd`]), the paths of one class lead to cubes of one
+/// parity, of which only one holds the solved cube; in the others the nearest cube is a swap of
+/// two bricks, which shows fewer stickers amiss than anything the solved cube's class has.
+///
+/// `endings` are cubes with a known rest of the way (none by default), also for looking into a
+/// search and not a way to solve: a search ends as soon as it keeps one of them and the task's
+/// turns suffice for the rest, of several in a step the one with the fewest turns in all. The
+/// rest costs no evaluation and no ranking, as a sequence that solves the cube costs none as a
+/// move of its own: so the endings taken tell which sequences the cube's moves lack
+/// ([`super::cube_sequences::chosen_sequences`] were chosen so).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BeamSearch {
     pub width: usize,
@@ -243,6 +310,9 @@ pub struct BeamSearch {
     pub max_evaluations: u64,
     pub memory: usize,
     pub distance: Distance,
+    pub moves: BeamMoves,
+    pub nearest: Option<&'static [u64]>,
+    pub endings: Option<&'static Endings>,
 }
 
 impl BeamSearch {
@@ -259,6 +329,9 @@ impl BeamSearch {
             max_evaluations: u64::MAX,
             memory: usize::MAX,
             distance: Distance::Discount(0.9),
+            moves: BeamMoves::All,
+            nearest: None,
+            endings: None,
         }
     }
 
@@ -289,14 +362,15 @@ impl BeamSearch {
 }
 
 /// A cube of a beam: its stickers, the move that led to it, the quarter turns of the path to it
-/// ([`StickerCube::cost`]), the path's log-probability, the network's value of it, and the
-/// log-probabilities of its next moves (value 1 and log-probabilities 0 when the ranking doesn't
-/// use them).
+/// ([`StickerCube::cost`]), the path's class ([`BeamSearch::nearest`]), its log-probability, the
+/// network's value of the cube, and the log-probabilities of its next moves (value 1 and
+/// log-probabilities 0 when the ranking doesn't use them).
 #[derive(Clone, Copy)]
 struct Node<const S: usize, const P: usize> {
     stickers: [u8; S],
     last: u8,
     turns: u16,
+    class: u64,
     log_p: f32,
     value: f32,
     priors: [f32; P],
@@ -315,6 +389,12 @@ struct Beam<const S: usize, const P: usize> {
     evaluations: u64,
     solved: Option<Solution>,
     alive: bool,
+    /// Why the search ended, once it has.
+    stop: BeamStop,
+    /// Whether the budget kept a cube of the current step from a move.
+    cut: bool,
+    /// Per class of path the kept cube nearest to solved, if the search notes them.
+    nearest: Vec<(u64, Nearest<S>)>,
 }
 
 impl<const S: usize, const P: usize> Beam<S, P> {
@@ -331,13 +411,14 @@ impl<const S: usize, const P: usize> Beam<S, P> {
     }
 }
 
-/// A new cube of a step: its beam, stickers, the move from its parent, the quarter turns of its
-/// path, the parent's index in the beam's frontier, and the log-probability of its path.
+/// A new cube of a step: its beam, stickers, the move from its parent, the quarter turns and the
+/// class of its path, the parent's index in the beam's frontier, and the path's log-probability.
 struct Child<const S: usize> {
     beam: usize,
     stickers: [u8; S],
     mv: u8,
     turns: u16,
+    class: u64,
     parent: u32,
     log_p: f32,
 }
@@ -349,6 +430,8 @@ struct Net<'a, C, E, const I: usize, const P: usize> {
     /// The inference worker the batches are evaluated as (it picks the evaluator's model replica).
     worker: usize,
     max_batch: usize,
+    /// The moves the probabilities are taken among: the first so many.
+    among: usize,
     evaluations: u64,
     inputs: Vec<[f32; I]>,
     policies: Vec<[f32; P]>,
@@ -376,27 +459,21 @@ where
             }
             self.evaluator.evaluate_batch(self.worker, &self.inputs[..n], &mut self.policies[..n], &mut self.outputs[..n]);
             values.extend(self.outputs[..n].iter().map(|v| v[0]));
-            priors.extend(self.policies[..n].iter().map(log_softmax));
+            priors.extend(self.policies[..n].iter().map(|logits| log_softmax(logits, self.among)));
             self.evaluations += n as u64;
         }
     }
 }
 
-fn log_softmax<const P: usize>(logits: &[f32; P]) -> [f32; P] {
-    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-    let log_sum = logits.iter().map(|&l| (l - max).exp()).sum::<f32>().ln() + max;
-    logits.map(|l| l - log_sum)
+/// The log-probabilities of the first `among` moves among themselves; the others get none.
+fn log_softmax<const P: usize>(logits: &[f32; P], among: usize) -> [f32; P] {
+    let max = logits[..among].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let log_sum = logits[..among].iter().map(|&l| (l - max).exp()).sum::<f32>().ln() + max;
+    std::array::from_fn(|mv| if mv < among { logits[mv] - log_sum } else { f32::NEG_INFINITY })
 }
 
-/// Solves `tasks` by beam search as `search` says, evaluating cubes as inference worker `worker`
-/// (a libtorch evaluator runs them on its model replica `worker % replicas`). Returns per task the
-/// solution found (`None`: none within the budget), and the number of network evaluations.
-///
-/// Every step expands each live beam by all moves except undoing the last one ([`BeamRanking::Top`]:
-/// its most likely ones). A beam ends with a solve as soon as one of its new cubes is solved;
-/// cubes its search has seen before are dropped (so it never walks in circles); of the rest, the
-/// `width` ranked highest form the next beam. A beam also ends when its budget is used up or
-/// nothing new is left.
+/// [`beam_search`] for the solutions alone: per task the solution found (`None`: none within the
+/// budget), and the number of network evaluations.
 pub fn beam_solve<C, E, const S: usize, const I: usize, const P: usize>(
     evaluator: &E,
     worker: usize,
@@ -407,14 +484,50 @@ where
     C: StickerCube<S, I, P>,
     E: BatchEvaluator<I, P, 1>,
 {
+    let (ends, evaluations) = beam_search::<C, E, S, I, P>(evaluator, worker, tasks, search);
+    (ends.into_iter().map(|end| end.solution).collect(), evaluations)
+}
+
+/// Solves `tasks` by beam search as `search` says, evaluating cubes as inference worker `worker`
+/// (a libtorch evaluator runs them on its model replica `worker % replicas`). Returns per task how
+/// its search ended ([`BeamEnd`]), and the number of network evaluations.
+///
+/// Every step expands each live beam by all moves except undoing the last one ([`BeamRanking::Top`]:
+/// its most likely ones). A beam ends with a solve as soon as one of its new cubes is solved;
+/// cubes its search has seen before are dropped (so it never walks in circles); of the rest, the
+/// `width` ranked highest form the next beam. A beam also ends when its budget is used up or
+/// nothing new is left.
+pub fn beam_search<C, E, const S: usize, const I: usize, const P: usize>(
+    evaluator: &E,
+    worker: usize,
+    tasks: &[BeamTask<S>],
+    search: BeamSearch,
+) -> (Vec<BeamEnd<S>>, u64)
+where
+    C: StickerCube<S, I, P>,
+    E: BatchEvaluator<I, P, 1>,
+{
     let solved_stickers = C::solved();
     let BeamSearch { width, ranking, max_batch, mass, margin, max_evaluations, memory, .. } = search;
     let width = width.max(1);
+    let allowed = if search.moves == BeamMoves::All { P } else { C::turns() };
+    let unlike = |stickers: &[u8; S]| stickers.iter().zip(&solved_stickers).filter(|(a, b)| a != b).count();
+    let classes: [u64; P] = std::array::from_fn(|mv| search.nearest.and_then(|c| c.get(mv)).copied().unwrap_or(0));
+    // Notes `stickers` if no cube of its class noted so far is as near to solved.
+    let note = |noted: &mut Vec<(u64, Nearest<S>)>, stickers: &[u8; S], class: u64, turns: u16, step: usize| {
+        let cube = Nearest { stickers: *stickers, unlike: unlike(stickers), turns: usize::from(turns), step };
+        match noted.iter_mut().find(|(c, _)| *c == class) {
+            Some((_, nearest)) if cube.unlike < nearest.unlike => *nearest = cube,
+            Some(_) => {}
+            None => noted.push((class, cube)),
+        }
+    };
     let mut net = Net::<C, E, I, P> {
         cube: std::marker::PhantomData,
         evaluator,
         worker,
         max_batch: max_batch.max(1),
+        among: if search.moves == BeamMoves::Turns { allowed } else { P },
         evaluations: 0,
         inputs: Vec::new(),
         policies: Vec::new(),
@@ -433,14 +546,22 @@ where
             let value = values.get(i).copied().unwrap_or(1.0);
             let mut seen = SeenCubes::default();
             seen.insert(&t.stickers);
+            let mut nearest = Vec::new();
+            if search.nearest.is_some() {
+                note(&mut nearest, &t.stickers, 0, 0, 0);
+            }
+            let start = Node { stickers: t.stickers, last: NO_MOVE, turns: 0, class: 0, log_p: 0.0, value, priors };
             Beam {
-                frontier: vec![Node { stickers: t.stickers, last: NO_MOVE, turns: 0, log_p: 0.0, value, priors }],
+                frontier: vec![start],
                 levels: vec![vec![(u32::MAX, NO_MOVE)]],
                 seen,
                 budget: t.budget,
                 evaluations: u64::from(search.uses_priors()),
                 solved: solved.then(Vec::new),
                 alive: !solved && t.budget > 0,
+                stop: if solved { BeamStop::Solved } else { BeamStop::Budget },
+                cut: false,
+                nearest,
             }
         })
         .collect();
@@ -449,6 +570,7 @@ where
     let mut scores: Vec<f32> = Vec::new();
     let mut moves: Vec<u8> = Vec::with_capacity(P);
     let costs: [u16; P] = std::array::from_fn(|mv| C::cost(mv as u8) as u16);
+    let mut steps = vec![0; beams.len()];
     for step in 1.. {
         // Expand every live beam; children are grouped by beam, in beam order.
         children.clear();
@@ -457,15 +579,33 @@ where
                 continue;
             }
             if step > beam.budget {
-                beam.alive = false;
+                (beam.alive, beam.stop) = (false, BeamStop::Budget);
                 continue;
             }
+            if let Some(endings) = search.endings {
+                let rest = |node: &Node<S, P>| endings.get(node.stickers.as_slice());
+                let known = |(i, node)| rest(node).map(|rest| (usize::from(node.turns) + rest.len(), i, rest));
+                let within = |(turns, ..): &(usize, usize, &Vec<u8>)| *turns <= beam.budget;
+                let ended = beam.frontier.iter().enumerate().filter_map(known).filter(within).min();
+                if let Some((_, index, rest)) = ended {
+                    let (first, then) = rest.split_first().expect("a cube with a rest of the way is not solved");
+                    beam.solved = Some([beam.path(index, *first).as_slice(), then].concat());
+                    (beam.alive, beam.stop) = (false, BeamStop::Ending(rest.len()));
+                    continue;
+                }
+            }
+            steps[b] = step;
             beam.seen.start_step(memory);
+            beam.cut = false;
             'expand: for (parent, node) in beam.frontier.iter().enumerate() {
                 moves.clear();
                 // A task's budget is in quarter turns: a sequence takes several of them.
                 let fits = |mv: u8| usize::from(node.turns + costs[mv as usize]) <= beam.budget;
-                moves.extend((0..P as u8).filter(|&mv| (node.last == NO_MOVE || mv != node.last ^ 1) && fits(mv)));
+                let onward = |mv: &u8| node.last == NO_MOVE || *mv != node.last ^ 1;
+                moves.extend((0..allowed as u8).filter(onward));
+                let all = moves.len();
+                moves.retain(|&mv| fits(mv));
+                beam.cut |= moves.len() < all;
                 if let BeamRanking::Top(k) = ranking {
                     moves.sort_unstable_by(|&x, &y| node.priors[y as usize].total_cmp(&node.priors[x as usize]));
                     moves.truncate(k);
@@ -485,13 +625,14 @@ where
                     let stickers = C::turn(&node.stickers, mv);
                     if stickers == solved_stickers {
                         beam.solved = Some(beam.path(parent, mv));
-                        beam.alive = false;
+                        (beam.alive, beam.stop) = (false, BeamStop::Solved);
                         break 'expand;
                     }
                     if beam.seen.propose(&stickers) {
                         let log_p = node.log_p + node.priors[mv as usize];
                         let turns = node.turns + costs[mv as usize];
-                        children.push(Child { beam: b, stickers, mv, turns, parent: parent as u32, log_p });
+                        let class = node.class ^ classes[mv as usize];
+                        children.push(Child { beam: b, stickers, mv, turns, class, parent: parent as u32, log_p });
                     }
                 }
             }
@@ -556,28 +697,30 @@ where
         for ((&i, &value), &priors) in kept.iter().zip(&kept_values).zip(&kept_priors) {
             let c = &children[i];
             let beam = &mut beams[c.beam];
-            let (stickers, last, turns) = (c.stickers, c.mv, c.turns);
-            beam.frontier.push(Node { stickers, last, turns, log_p: c.log_p, value, priors });
+            let (stickers, last, turns, class) = (c.stickers, c.mv, c.turns, c.class);
+            if search.nearest.is_some() {
+                note(&mut beam.nearest, &stickers, class, turns, step);
+            }
+            beam.frontier.push(Node { stickers, last, turns, class, log_p: c.log_p, value, priors });
             beam.levels.last_mut().expect("a level per step").push((c.parent, c.mv));
         }
-        for (beam, &got) in beams.iter_mut().zip(&got_children) {
-            beam.alive &= got && beam.evaluations < max_evaluations;
+        for (beam, &got) in beams.iter_mut().zip(&got_children).filter(|(beam, _)| beam.alive) {
+            if !got {
+                (beam.alive, beam.stop) = (false, if beam.cut { BeamStop::Budget } else { BeamStop::NothingNew });
+            } else if beam.evaluations >= max_evaluations {
+                (beam.alive, beam.stop) = (false, BeamStop::Evaluations);
+            }
         }
         if beams.iter().all(|b| !b.alive) {
             break;
         }
     }
-    (beams.into_iter().map(|b| b.solved).collect(), net.evaluations)
+    let end = |(b, steps): (Beam<S, P>, usize)| BeamEnd { solution: b.solved, stop: b.stop, steps, nearest: b.nearest };
+    (beams.into_iter().zip(steps).map(end).collect(), net.evaluations)
 }
 
-/// [`beam_solve`] on `threads` threads, each solving groups of `group` tasks in lockstep. With a
-/// `deadline`, no group starts after it (groups already started finish), so only some tasks may
-/// be searched. Returns the searched tasks' indices with their solutions, in index order, and the
-/// number of network evaluations.
-///
-/// Thread `i` evaluates as inference worker `i`, so the threads spread over the evaluator's model
-/// replicas (one per GPU and worker). Threads on the same replica take turns on it, while the rest
-/// of their search (moves, hashing, encoding, ranking) runs in parallel.
+/// [`beam_search_many`] for the solutions alone: the searched tasks' indices with their
+/// solutions, in index order, and the number of network evaluations.
 pub fn beam_solve_many<C, E, const S: usize, const I: usize, const P: usize>(
     evaluator: &E,
     tasks: &[BeamTask<S>],
@@ -586,6 +729,30 @@ pub fn beam_solve_many<C, E, const S: usize, const I: usize, const P: usize>(
     threads: usize,
     deadline: Option<Instant>,
 ) -> (Vec<(usize, Option<Solution>)>, u64)
+where
+    C: StickerCube<S, I, P>,
+    E: BatchEvaluator<I, P, 1>,
+{
+    let (ends, evaluations) = beam_search_many::<C, E, S, I, P>(evaluator, tasks, search, group, threads, deadline);
+    (ends.into_iter().map(|(i, end)| (i, end.solution)).collect(), evaluations)
+}
+
+/// [`beam_search`] on `threads` threads, each solving groups of `group` tasks in lockstep. With a
+/// `deadline`, no group starts after it (groups already started finish), so only some tasks may
+/// be searched. Returns the searched tasks' indices with how their searches ended, in index
+/// order, and the number of network evaluations.
+///
+/// Thread `i` evaluates as inference worker `i`, so the threads spread over the evaluator's model
+/// replicas (one per GPU and worker). Threads on the same replica take turns on it, while the rest
+/// of their search (moves, hashing, encoding, ranking) runs in parallel.
+pub fn beam_search_many<C, E, const S: usize, const I: usize, const P: usize>(
+    evaluator: &E,
+    tasks: &[BeamTask<S>],
+    search: BeamSearch,
+    group: usize,
+    threads: usize,
+    deadline: Option<Instant>,
+) -> (Vec<(usize, BeamEnd<S>)>, u64)
 where
     C: StickerCube<S, I, P>,
     E: BatchEvaluator<I, P, 1>,
@@ -606,9 +773,10 @@ where
                         break;
                     }
                     let end = (start + group).min(tasks.len());
-                    let (solutions, evaluations) = beam_solve::<C, E, S, I, P>(evaluator, worker, &tasks[start..end], search);
+                    let tasks = &tasks[start..end];
+                    let (ends, evaluations) = beam_search::<C, E, S, I, P>(evaluator, worker, tasks, search);
                     let mut r = results.lock().expect("beam results poisoned");
-                    r.0.extend(solutions.into_iter().enumerate().map(|(i, s)| (start + i, s)));
+                    r.0.extend(ends.into_iter().enumerate().map(|(i, end)| (start + i, end)));
                     r.1 += evaluations;
                 }
             });
@@ -749,6 +917,77 @@ mod tests {
         // Without any budget nothing is solved, and an already solved cube needs no moves.
         let none = [BeamTask { stickers: tasks[3].stickers, budget: 0 }, BeamTask { stickers: SOLVED_STICKERS, budget: 5 }];
         assert_eq!(beam_solve::<RubiksCube, _, _, _, _>(&sticker_value(), 0, &none, by_value(8, 8)).0, vec![None, Some(Vec::new())]);
+    }
+
+    #[test]
+    fn a_search_tells_why_it_ended_and_which_kept_cube_was_nearest() {
+        let stickers = replay(SOLVED_STICKERS, &[0, 2, 4]);
+        let unlike = |s: &[u8; NUM_STICKERS]| s.iter().zip(&SOLVED_STICKERS).filter(|(a, b)| a != b).count();
+        let tasks = [BeamTask { stickers, budget: 8 }, BeamTask { stickers, budget: 2 }];
+        // One class for every path, and then a class per parity of the turns.
+        let search = BeamSearch { nearest: Some(&[]), ..by_value(4096, 1000) };
+        let (ends, _) = beam_search::<RubiksCube, _, _, _, _>(&sticker_value(), 0, &tasks, search);
+        let solved = &ends[0];
+        assert_eq!((solved.stop, solved.steps, solved.solution.as_ref().map(Vec::len)), (BeamStop::Solved, 3, Some(3)));
+        // Two turns do not undo three: the search ends at its budget, a turn from solved at best.
+        assert_eq!((ends[1].stop, ends[1].steps, &ends[1].solution), (BeamStop::Budget, 2, &None));
+        let [(0, nearest)] = ends[1].nearest[..] else { panic!("one class, one cube: {:?}", ends[1].nearest) };
+        assert_eq!((nearest.step, nearest.turns, nearest.unlike), (2, 2, unlike(&nearest.stickers)));
+        assert!(nearest.unlike < unlike(&stickers));
+        assert!((0..18).any(|mv| apply_move_stickers(&nearest.stickers, mv) == SOLVED_STICKERS));
+        let by_parity = BeamSearch { nearest: Some(&[1; 18]), ..search };
+        let (ends, _) = beam_search::<RubiksCube, _, _, _, _>(&sticker_value(), 0, &tasks, by_parity);
+        let [(0, even), (1, odd)] = ends[1].nearest[..] else { panic!("two classes: {:?}", ends[1].nearest) };
+        assert_eq!((even.turns, even.stickers, odd.turns), (2, nearest.stickers, 1));
+        // Unasked, no cube is noted.
+        let (ends, _) = beam_search::<RubiksCube, _, _, _, _>(&sticker_value(), 0, &tasks, by_value(4096, 1000));
+        assert!(ends.iter().all(|end| end.nearest.is_empty()));
+    }
+
+    #[test]
+    fn a_kept_cube_with_a_known_rest_of_the_way_ends_the_search() {
+        // Five turns from solved, and the cubes two turns from solved known with their rest.
+        let scramble = [0, 2, 4, 6, 8];
+        let stickers = replay(SOLVED_STICKERS, &scramble);
+        let rest: Vec<u8> = scramble[..2].iter().rev().map(|mv| mv ^ 1).collect();
+        let known = replay(SOLVED_STICKERS, &scramble[..2]).to_vec();
+        let endings: &Endings = Box::leak(Box::new(HashMap::from([(known, rest)])));
+        let tasks = [BeamTask { stickers, budget: 5 }, BeamTask { stickers, budget: 4 }];
+        let search = BeamSearch { endings: Some(endings), ..by_value(4096, 1000) };
+        let (ends, _) = beam_search::<RubiksCube, _, _, _, _>(&sticker_value(), 0, &tasks, search);
+        let solution = ends[0].solution.as_ref().expect("three turns to the known cube and its two");
+        assert_eq!((ends[0].stop, ends[0].steps, solution.len()), (BeamStop::Ending(2), 3, 5));
+        assert_eq!(replay(stickers, solution), SOLVED_STICKERS);
+        // The rest counts against the task's turns as the moves before it do.
+        assert_eq!((ends[1].stop, &ends[1].solution), (BeamStop::Budget, &None));
+        // A task's own cube may be one of them.
+        let tasks = [BeamTask { stickers: replay(SOLVED_STICKERS, &scramble[..2]), budget: 2 }];
+        let (ends, evaluations) = beam_search::<RubiksCube, _, _, _, _>(&sticker_value(), 0, &tasks, search);
+        assert_eq!((ends[0].stop, ends[0].steps, evaluations), (BeamStop::Ending(2), 0, 0));
+    }
+
+    #[test]
+    fn a_beam_of_single_turns_takes_no_sequence() {
+        use crate::games::ncube::SequenceCube3 as Cube;
+        let flat = FnBatchEvaluator(|_: &[[f32; 324]], p: &mut [[f32; 122]], v: &mut [[f32; 1]]| {
+            p.iter_mut().for_each(|p| p.fill(0.0));
+            v.iter_mut().for_each(|v| v[0] = 0.5);
+        });
+        let turns = <Cube as StickerCube<54, 324, 122>>::turns();
+        let sequence = turns as u8;
+        let task = [BeamTask { stickers: Cube::turn(&Cube::solved(), sequence), budget: 4 }];
+        let solve = |moves| {
+            let search = BeamSearch { moves, ..by_value(8192, 8192) };
+            beam_solve::<Cube, _, 54, 324, 122>(&flat, 0, &task, search).0[0].clone().expect("four turns undo it")
+        };
+        assert_eq!(solve(BeamMoves::All), vec![sequence ^ 1]);
+        for moves in [BeamMoves::Turns, BeamMoves::TurnsAsGiven] {
+            let solution = solve(moves);
+            assert!(solution.len() == 4 && solution.iter().all(|&mv| usize::from(mv) < turns), "{solution:?}");
+        }
+        // Among the turns alone their probabilities add up to one, and a sequence has none.
+        let (all, two) = (log_softmax(&[0.0, 0.0, 1.0], 3), log_softmax(&[0.0, 0.0, 1.0], 2));
+        assert!((two[0] - 0.5f32.ln()).abs() < 1e-6 && two[2] == f32::NEG_INFINITY && all[0] < two[0]);
     }
 
     #[test]

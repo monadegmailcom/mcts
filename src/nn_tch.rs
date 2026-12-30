@@ -743,12 +743,16 @@ impl TchTrainer {
         m.vs.save(path).map_err(err)
     }
 
-    /// Loads weights; the weight average restarts at them.
+    /// Loads weights; the weight average restarts at them. A file of a network without sequences
+    /// as moves may start a network with them: its outputs for them stay as made, at zero.
     pub fn load(&mut self, path: &Path) -> Result<()> {
         {
             let mut m = lock(&self.model);
             let _mps = mps_guard(m.device);
-            m.vs.load(path).map_err(err)?;
+            let missing = m.vs.load_partial(path).map_err(err)?;
+            if let Some(name) = missing.iter().find(|name| !name.starts_with("sequence_fc")) {
+                return Err(candle_core::Error::Msg(format!("{}: no weights for {name}", path.display())));
+            }
         }
         self.reset_ewa()
     }

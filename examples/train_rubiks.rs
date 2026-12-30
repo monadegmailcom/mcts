@@ -129,7 +129,10 @@
 //!   line only; `0`: up to 4, a core left free)
 //! - sequences: `sequence_moves=0` (`1`: the 3x3x3, with its middle layers, and the 4x4x4 have
 //!   sequences of turns as moves too, see [`mcts::games::cube_sequences::one_group_commutators`];
-//!   needs libtorch), `sequence_share=0.15` (the share of a scramble's steps that are such a move
+//!   `2`: those chosen from where searches with single turns end, see
+//!   [`mcts::games::cube_sequences::chosen_sequences`]; needs libtorch; `init=` may name a
+//!   network of single turns, whose outputs for the sequences then start at zero),
+//!   `sequence_share=0.15` (the share of a scramble's steps that are such a move
 //!   in place of a turn)
 //! - training: `reuse=8` (an iteration takes as many SGD steps as train each new position of its
 //!   self-play this many times on average and each position of its beam search once per copy, so
@@ -184,7 +187,8 @@ use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many, solution_positions};
 use mcts::games::ncube::{
-    Cube2, Cube4, Cube5, CubeTables, FreeCube4, ScrambleWalks, SequenceCube3, SequenceCube4, SliceCube3, StickerCube,
+    ChosenCube3, ChosenCube4, Cube2, Cube4, Cube5, CubeTables, FreeCube4, ScrambleWalks, SequenceCube3, SequenceCube4,
+    SliceCube3, StickerCube,
 };
 use mcts::games::rubiks_cube::{RoundGame, RoundStats, RubiksCube, RubiksSettings, TidyStats, forget_failed_values};
 use mcts::hyperparams::{AlphaZeroHyperparams, resolve_threads};
@@ -1761,14 +1765,17 @@ fn main() {
 
 fn run() -> Result<(), String> {
     let cli = Args(std::env::args().skip(1).collect());
-    let (slices, sequences) = (cli.get("slices", -1)?, cli.get("sequence_moves", 0)? != 0);
+    let (slices, sequences): (i32, u8) = (cli.get("slices", -1)?, cli.get("sequence_moves", 0)?);
     match cli.get("cube", 3)? {
-        3 | 4 if sequences && slices == 0 => Err("sequence_moves: not with slices=0, every layer must turn".into()),
+        _ if sequences > 2 => Err(format!("sequence_moves={sequences}: 0 (none), 1 or 2")),
+        3 | 4 if sequences > 0 && slices == 0 => Err("sequence_moves: not with slices=0, every layer must turn".into()),
         2 => train::<Cube2, 24, 144, 6>(cli),
-        3 if sequences => train::<SequenceCube3, 54, 324, 122>(cli),
+        3 if sequences == 2 => train::<ChosenCube3, 54, 324, 138>(cli),
+        3 if sequences == 1 => train::<SequenceCube3, 54, 324, 122>(cli),
         3 if slices > 0 => train::<SliceCube3, 54, 324, 18>(cli),
         3 => train::<RubiksCube, 54, 324, 12>(cli),
-        4 if sequences => train::<SequenceCube4, 96, 576, 120>(cli),
+        4 if sequences == 2 => train::<ChosenCube4, 96, 576, 168>(cli),
+        4 if sequences == 1 => train::<SequenceCube4, 96, 576, 120>(cli),
         4 if slices == 0 => train::<FreeCube4, 96, 576, 18>(cli),
         4 => train::<Cube4, 96, 576, 24>(cli),
         5 => train::<Cube5, 150, 900, 30>(cli),
@@ -1828,15 +1835,17 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let service = trainer.build_inference_service(infer_batch, &device.replicas(infer_workers)).map_err(err)?;
     let mut buffer = ReplayBuffer::<I, P, 1>::new(s.hp.buffer_capacity);
     let mut practice: Vec<Box<dyn Practice<I, P>>> = Vec::new();
-    let sequences = cli.get("sequence_moves", 0)? != 0;
+    let sequences: u8 = cli.get("sequence_moves", 0)?;
     for cube in (2..=LARGEST_CUBE).filter(|&n| s.mix[n] > 0.0) {
         let devices = device.replicas(infer_workers);
         let (t, batch) = (&mut trainer, infer_batch);
         practice.push(match cube {
             2 => PracticeCube::<Cube2, 24, 144, 6>::boxed(t, batch, &devices, &s, &cli)?,
-            3 if sequences => PracticeCube::<SequenceCube3, 54, 324, 122>::boxed(t, batch, &devices, &s, &cli)?,
+            3 if sequences == 2 => PracticeCube::<ChosenCube3, 54, 324, 138>::boxed(t, batch, &devices, &s, &cli)?,
+            3 if sequences == 1 => PracticeCube::<SequenceCube3, 54, 324, 122>::boxed(t, batch, &devices, &s, &cli)?,
             3 => PracticeCube::<SliceCube3, 54, 324, 18>::boxed(t, batch, &devices, &s, &cli)?,
-            4 if sequences => PracticeCube::<SequenceCube4, 96, 576, 120>::boxed(t, batch, &devices, &s, &cli)?,
+            4 if sequences == 2 => PracticeCube::<ChosenCube4, 96, 576, 168>::boxed(t, batch, &devices, &s, &cli)?,
+            4 if sequences == 1 => PracticeCube::<SequenceCube4, 96, 576, 120>::boxed(t, batch, &devices, &s, &cli)?,
             4 => PracticeCube::<Cube4, 96, 576, 24>::boxed(t, batch, &devices, &s, &cli)?,
             _ => PracticeCube::<Cube5, 150, 900, 30>::boxed(t, batch, &devices, &s, &cli)?,
         });

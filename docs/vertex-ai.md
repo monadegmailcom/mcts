@@ -344,7 +344,7 @@ export RUNNER_URL=gs://rosi-487402-mcts/runner-seq234
 ```
 
 ```bash
-vertex/runner add smoke cube-scramble seqsmoke sequence_moves=1 minutes=4 epoch=2 scramble=3000 warmup=300
+vertex/runner add smoke cube-scramble seqsmoke sequence_moves=1 bench_ranking=policy eval_games=8 minutes=4 epoch=2 scramble=3000 warmup=300
 ```
 
 ```bash
@@ -352,12 +352,53 @@ gcloud ai custom-jobs create --region=europe-west4 --display-name=cube-sequences
 ```
 
 ```bash
-vertex/runner add seq234 cube-scramble seq234 sequence_moves=1
+vertex/runner add seq234 cube-scramble seq234 sequence_moves=1 bench_ranking=policy eval_games=8
 ```
 
-`sequence_moves=1` must stand in every later entry of the run too (`vertex/runner add seq234-b
-cube-scramble seq234 sequence_moves=1`): it decides the network's outputs. Its benchmark solves
-the same cubes as `cube234s` and `scramble234`, with limits and lengths in quarter turns.
+These three options must stand in every later entry of the run too (`vertex/runner add seq234-b
+cube-scramble seq234 sequence_moves=1 bench_ranking=policy eval_games=8`): the first decides
+the network's outputs, the other two keep an epoch's end short (with 120 moves per cube the
+trainer's own evaluation otherwise takes several times as long). In the smoke entry's
+`seqsmoke.bench.log` the 3×3×3 and 4×4×4 rows must say "% of the moves sequences": without it
+the benchmark solved with turns only. Its cubes are those of `cube234s` and `scramble234`, with
+limits and lengths in quarter turns.
+
+If the registry answers 404 for a new tag while GitHub has it (step 2 of
+[Before a job](#before-a-job)), fetch the manifest by the digest the build printed
+(`…/manifests/sha256:<digest>`) and name the image so in the config: `mcts-runpod@sha256:<digest>`.
+
+```bash
+python3 -I experiments/cube_compare.py seq234 sequence_moves=1
+```
+
+prints the run beside `scramble234` per hour of training.
+
+### New code on a running machine, without a new image
+
+The image holds git, the Rust toolchain and its own build (`/src/target`), and the runner
+takes any program of the image. A machine that is already running can therefore build a pushed
+branch itself in a few minutes (only this crate compiles), in place of an image build and a new
+job:
+
+```bash
+export RUNNER_URL=gs://rosi-487402-mcts/runner-seq234
+vertex/runner add build1 git clone --depth 1 --branch <branch> https://github.com/monadegmailcom/mcts /tmp/mcts-src
+vertex/runner add build2 mcts-build /tmp/mcts-src
+vertex/runner add build3 install /tmp/mcts-src/docker/cube-scramble /tmp/mcts-src/docker/cube-scramble-bench /usr/local/bin/
+```
+
+Add the run's entry when `done` shows exit code 0 for all three. `mcts-build` installs the
+programs only, so the third entry installs the scripts that changed. This holds for the
+machine, not for the job: a job started again after a lost machine has the image's programs
+and skips the build entries as done, so add them again under new ids before the run's entry
+goes on.
+
+The run with the sequences chosen from where searches end (`chosen234`, plan section 22)
+started so, from the network of `scramble234`:
+
+```bash
+vertex/runner add chosen234 cube-scramble chosen234 sequence_moves=2 init=scramble234.safetensors lr=0.0005 minutes=720 bench_ranking=policy eval_games=8
+```
 
 ## Cost (unverified)
 

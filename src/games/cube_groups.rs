@@ -25,7 +25,7 @@
 //! other layers are the middle one, one layer twice or two layers. Bigger cubes have more groups
 //! but no type beyond these seven; the 7×7×7 is the smallest with all of them.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 
 use super::ncube::{CubeTables, FACE_NORMALS, rotate_cw, sticker_geometry, sticker_index};
@@ -164,6 +164,9 @@ pub struct PieceGroup {
     pub alike: usize,
     /// The layers (1: a face) whose turn swaps the bricks an odd number of times.
     pub odd_layers: Vec<usize>,
+    /// Every way a brick of the group can lie in the cube: the places of its stickers, in the
+    /// order of the first brick's.
+    placements: Vec<Vec<u16>>,
 }
 
 /// The piece groups of a cube with one of its move sets.
@@ -235,7 +238,8 @@ impl PieceGroups {
             let first = &bricks[group[0]];
             let ways = reach(vec![first[0]]).len() / group.len();
             let fits = |placed: &&Vec<u16>| placed.iter().zip(first).all(|(&to, &own)| color(to) == color(own));
-            let alike = reach(first.clone()).iter().filter(fits).count();
+            let placements = reach(first.clone());
+            let alike = placements.iter().filter(fits).count();
             // A brick's twist changes by the slot its first sticker goes to; the changes of all
             // bricks in one move add up to the same whatever sticker counts as a brick's first.
             let slot = |to: &Vec<u16>, b: usize| brick_of[to[bricks[b][0] as usize] as usize].1;
@@ -265,6 +269,7 @@ impl PieceGroups {
                 sum_kept,
                 alike,
                 odd_layers: odd_layers.into_iter().collect(),
+                placements: placements.into_iter().collect(),
             });
         }
         let turned = turns
@@ -281,6 +286,35 @@ impl PieceGroups {
     /// The groups whose bricks move `mv` swaps an odd number of times, as bits.
     pub fn odd(&self, mv: u8) -> u64 {
         self.odd[mv as usize]
+    }
+
+    /// Per move, the groups without look-alikes whose bricks it swaps an odd number of times, as
+    /// bits: the parities one can see, which a move changes or keeps whatever the cube.
+    pub fn seen_odd(&self) -> Vec<u64> {
+        let told_apart = self.groups.iter().enumerate().filter(|(_, group)| group.alike == 1);
+        let seen = told_apart.fold(0, |bits, (g, _)| bits | 1 << g);
+        self.odd.iter().map(|odd| odd & seen).collect()
+    }
+
+    /// The groups without look-alikes whose bricks the cube `stickers` has rearranged oddly from
+    /// the cube `solved`, as bits: what [`Self::seen_odd`] adds up to over any moves between them.
+    pub fn parities(&self, stickers: &[u8], solved: &[u8]) -> u64 {
+        let colors = |placed: &[u16], cube: &[u8]| placed.iter().map(|&s| cube[s as usize]).collect::<Vec<u8>>();
+        let mut odd = 0;
+        for (g, group) in self.groups.iter().enumerate().filter(|(_, group)| group.alike == 1) {
+            let place = |placed: &[u16]| group.bricks.iter().position(|brick| brick.contains(&placed[0]));
+            let place = |placed: &[u16]| place(placed).expect("a placement lies on a brick's place");
+            // A brick shows its colours in the order of some placement on its own place.
+            let home = |placed: &Vec<u16>| (colors(placed, solved), place(placed));
+            let home: HashMap<Vec<u8>, usize> = group.placements.iter().map(home).collect();
+            let mut from = vec![0; group.bricks.len()];
+            for placed in &group.placements {
+                from[place(placed)] = *home.get(&colors(placed, stickers)).expect("a cube the moves reach");
+            }
+            let places: Vec<usize> = (0..from.len()).collect();
+            odd |= u64::from((from.len() - count_cycles(&places, |b| from[b])) % 2 == 1) << g;
+        }
+        odd
     }
 
     /// Per group, the most of its bricks that sit right in one way of holding the whole cube.
@@ -303,6 +337,23 @@ impl PieceGroups {
             (bricks, groups)
         };
         self.turned.iter().map(out).min().expect("a cube turns 24 ways")
+    }
+
+    /// Per group, the bricks that do not sit as in the cube `solved`: those that show their own
+    /// colours another way round (turned in place, or a look-alike of theirs turned), and the
+    /// others, which show another brick's colours.
+    pub fn amiss(&self, stickers: &[u8], solved: &[u8]) -> Vec<(usize, usize)> {
+        let colors = |brick: &[u16], cube: &[u8]| {
+            let mut colors: Vec<u8> = brick.iter().map(|&s| cube[s as usize]).collect();
+            colors.sort_unstable();
+            colors
+        };
+        let count = |group: &PieceGroup| {
+            let amiss = group.bricks.iter().filter(|brick| !sits(brick, stickers, solved));
+            let turned = amiss.clone().filter(|brick| colors(brick, stickers) == colors(brick, solved)).count();
+            (turned, amiss.count() - turned)
+        };
+        self.groups.iter().map(count).collect()
     }
 
     /// The smallest sets of groups without look-alikes whose parities every move changes
@@ -434,6 +485,38 @@ mod tests {
 
     fn turned(tables: &CubeTables, stickers: &[u8], mv: u8) -> Vec<u8> {
         tables.permutation(mv).iter().map(|&from| stickers[from as usize]).collect()
+    }
+
+    #[test]
+    fn a_cube_shows_the_parities_its_moves_added_up_and_what_is_amiss() {
+        for (n, moves) in [(3, 18), (4, 24), (5, 30)] {
+            let (tables, groups) = (CubeTables::with_moves(n, moves), groups(n, moves));
+            let solved: Vec<u8> = (0..6 * n * n).map(|i| (i / (n * n)) as u8).collect();
+            let seen_odd = groups.seen_odd();
+            assert!(seen_odd.iter().any(|&odd| odd != 0), "{n}: some move is odd");
+            let (mut cube, mut odd) = (solved.clone(), 0);
+            for step in 0..60 {
+                let mv = (step * 7 + step / 5) % moves;
+                (cube, odd) = (turned(tables, &cube, mv as u8), odd ^ seen_odd[mv]);
+                assert_eq!(groups.parities(&cube, &solved), odd, "{n}: after {} moves", step + 1);
+            }
+            // One turn of a face: its four corners and the edges beside them show other colours,
+            // none its own another way round, and what sits right is not amiss.
+            let amiss = groups.amiss(&turned(tables, &solved, 0), &solved);
+            assert_eq!(amiss[0], (0, 4), "{n}");
+            assert!(amiss.iter().all(|&(own, _)| own == 0), "{n}");
+            assert!(groups.amiss(&solved, &solved).iter().all(|&count| count == (0, 0)), "{n}");
+        }
+        // Two edges flipped in place on the 3x3x3 show their own colours.
+        let groups = groups(3, 18);
+        let solved: Vec<u8> = (0..54).map(|i| (i / 9) as u8).collect();
+        let edges = groups.groups.iter().position(|g| g.bricks[0].len() == 2).unwrap();
+        let mut flipped = solved.clone();
+        for brick in &groups.groups[edges].bricks[..2] {
+            flipped.swap(brick[0] as usize, brick[1] as usize);
+        }
+        assert_eq!(groups.amiss(&flipped, &solved)[edges], (2, 0));
+        assert_eq!(groups.parities(&flipped, &solved), 0);
     }
 
     #[test]

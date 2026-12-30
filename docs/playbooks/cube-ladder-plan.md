@@ -2947,7 +2947,8 @@ like `scramble234` and compared with it. Option `sequence_moves=1` in `train_rub
 | The value counts a sequence as 4 turns | it is the length of the way back the label gives, as before | a cube after two sequences looks nearly solved and is labelled 8 turns: on scrambles of single turns the value's error is larger (below) |
 | The 2×2×2 has no sequences | one piece group | none |
 | The reference was trained by the trial trainer | it is the network in the app, with its snapshots per hour | equal learning per position was checked (§16); its speed was 140,000 against 161,000 positions a second, so the comparison is by positions and by minutes |
-| MCTS with sequences is untested | the run plays no games | `games=0` only, for now |
+| MCTS with sequences only at an epoch's end, on few cubes (`eval_games=8`) | the run plays no games, and with 120 moves per cube the evaluation is slow (Mac: 207 s for 32 cubes per depth, 188 s for 8) | the MCTS score is a rough figure in this run |
+| The trainer's own benchmark ranks by policy (`bench_ranking=policy`) | ranked by value mixed with policy it evaluates every child: 15 minutes per epoch on the Mac in place of 1 | its widths 8 and 16 do not compare with earlier runs' `mix0.4` |
 
 ### One measure for both kinds of network
 
@@ -2966,11 +2967,14 @@ cross-entropy among the turns; `walk_sequences=0.15` adds how often a sequence i
 | 4×4×4 cross-entropy among turns | 2.617 | 2.617 | 2.626 |
 | 3×3×3 / 4×4×4 value error² | 0.0087 / 0.0082 | 0.0084 / 0.0082 | 0.0105 / 0.0156 |
 | Policy given to sequences | – | 0% | 13% / 14% |
-| A sequence within the first 5 turns is undone, 3×3×3 / 4×4×4 | – | – | 80% / 60% |
-| A sequence later than 10 turns is undone | – | – | 0% |
+| A sequence within the first 5 turns is undone: first choice of all moves, 3×3×3 / 4×4×4 | – | – | 80% / 60% |
+| The same, first choice among the sequences | – | – | 91% / 78% |
+| A sequence at 6 to 10 turns, first choice among the sequences | – | – | 19% / 9% |
+| A sequence later than 10 turns, among the sequences (by chance 1%) | – | – | 1 to 3% |
 | 3×3×3, 8 and 12 turns, width 64 by policy: solved of 100 | 95, 43 | 96, 42 | 95, 45 |
 | 4×4×4, 8 and 12 turns: solved of 100 | 92, 27 | 92, 34 | 90, 35 |
 | Mean solution, 3×3×3 at 12 turns | 12.4 turns | 11.8 | 12.1 (7% of the moves sequences) |
+| Seconds for the 3×3×3 at 12 turns (equal evaluations, 2,000 a cube) | 1 | 4 | 4 |
 | Positions per second | 55,000 | 50,000 | 52,000 |
 
 - The turns-only column repeats §16's reference (2.348 and 2.629 there), and share 0 equals it:
@@ -2978,3 +2982,359 @@ cross-entropy among the turns; `walk_sequences=0.15` adds how often a sequence i
 - With share 0.15 the turns are learned about as well in the same time, and the sequences near
   the solved cube are learned; deeper ones not yet, after 5 minutes. Solve rates are level. This
   check says the machinery works, nothing about what sequences are worth: that is the long run.
+- **Equal width is not equal solving time.** A beam by policy evaluates the cubes it keeps, so
+  the evaluations are equal; but every kept cube now has 121 or 119 children to turn and look
+  up in place of 17 or 23, which is the 4 seconds against 1. A beam by value evaluates every
+  child: 5 to 7 times the evaluations. The comparison therefore gives evaluations and seconds.
+- Also checked: the new benchmark gives the reference's recorded result on its last snapshot
+  (3×3×3, width 1024 by policy: 100 of 100, 22.1 turns, 20,000 evaluations a cube), so counting
+  the budget in turns changed nothing for a cube with turns only; at width 117 by policy the
+  mean is 25.7 turns where 25.9 was recorded, because lengths are now counted without a turn
+  beside its undoing. An epoch's end with its evaluation, snapshot and a restart run through.
+
+### The run on Vertex: `seq234` (from Dec 30)
+
+| | |
+|---|---|
+| Settings | those of §16 (`docker/cube-scramble`), from scratch, plus `sequence_moves=1 bench_ranking=policy eval_games=8`; `sequence_share` 0.15 |
+| Image | commit `8c63e68`, named by its digest `sha256:5c75d5e2…` (Google's registry answered "unknown" for the tag) |
+| Job | `cube-sequences`, 822656317888921600, runner folder `gs://rosi-487402-mcts/runner-seq234` |
+| Reference | `scramble234`: its hourly snapshots, their recorded benchmark and the `walks` measure of each (`checkpoints/scramble234.walks.txt`) |
+| Comparison | `python3 -I experiments/cube_compare.py seq234 sequence_moves=1`: per hour both runs' positions, losses on the same scrambles of single turns, and the wide beams' solves, lengths in turns, evaluations and seconds |
+
+The reference's hours hold fewer positions than a `train_rubiks` run's, so the table gives the
+positions beside the hours (the smoke entry trained 136,000 to 145,000 positions a second with
+sequences, where the turns-only run made 161,000 on the same machine).
+
+**How to read it:**
+
+- The reference alone moves from hour to hour between 83 and 96 of 100 on the 3×3×3 at width
+  117 by policy, and between 2 and 10 of 40 on full 4×4×4 scrambles. Differences inside that
+  scatter are level.
+- Lengths compare on the width-1024 row of the 3×3×3, where both solve nearly every cube; means
+  over different sets of solved cubes do not.
+- Equal width is not equal solving time. At hours 1, 6, 12 and the end both snapshots are solved
+  again on the idle Mac, the sequence network at the width whose seconds match the reference's.
+
+**Smoke entry** (4 training minutes, image and machine as the run): `tch CUDA`, a line per size,
+both epochs with their evaluation (62 s) and the trainer's benchmark (about 60 s), and
+`seqsmoke.bench.log` with "% of the moves sequences" on the 3×3×3 and 4×4×4 rows. The wide
+benchmark of one snapshot took 8 minutes (reference: 2.5), 341 s of them the 40 full 4×4×4
+scrambles and 39 s the 3×3×3 at width 117 by value (21.9M evaluations, reference 5.9M).
+
+**Hour 1** (`seq234_epoch001` against `scramble234_m0060`; 0.53 and 0.49 billion positions):
+
+| | Turns only | With sequences |
+|---|---|---|
+| 3×3×3 cross-entropy among turns · last turn undone · value error² | 2.098 · 34.9% · 0.0057 | 2.133 · 34.2% · 0.0074 |
+| 4×4×4 the same | 2.382 · 29.2% · 0.0060 | 2.403 · 28.9% · 0.0134 |
+| Policy given to sequences, 3×3×3 / 4×4×4 | | 11% / 11% |
+| 3×3×3 width 117 by value: solved, turns, evaluations per cube, L4 seconds | 30 · 31.3 · 59k · 17 | 5 · 36.8 · 218k · 51 |
+| 3×3×3 width 117 by policy | 65 · 29.1 · 4k · 1 | 82 · 31.4 · 3k · 3 |
+| 3×3×3 width 1024 by policy | 100 · 24.2 · 22k · 6 | 100 · 28.3 · 18k · 18 |
+| 4×4×4 of 20 turns, width 2048 | 41 · 26.1 · 78k · 32 | 69 · 29.9 · 58k · 74 |
+| 4×4×4 full, width 4096 (of 40) | 4 · 108.5 · 774k · 133 | 17 · 148.2 · 694k · 401 |
+| Moves that are sequences: 3×3×3 at 1024 / 4×4×4 of 20 turns / full | | 16% / 15% / 4% |
+
+- **By policy the sequence network solves more cubes with fewer evaluations**, most on the
+  4×4×4: 17 of 40 full scrambles where the reference had 4 at hour 1 and never more than 10 in
+  20 hours. On the L4 it takes three times the seconds for them: there the 120 children of a
+  kept cube, not the network, set the time.
+- **Its solutions are longer**: 4 turns on the 3×3×3 where both solve all cubes, 40 on the
+  4×4×4 (over different cubes).
+- **Its value is worse**, twice the error on the 4×4×4, and the beam by value falls from 30 to 5.
+  Scrambles with sequences in them are further from "turns since solved" than scrambles of turns.
+- **The turns are learned a little worse** (cross-entropy 0.02 to 0.035 higher), with 11% of the
+  policy on sequences in positions where a turn was the last move.
+
+The 3×3×3 again on the idle Mac, same 100 cubes, by policy (`checkpoints/eq_h01_{ref,seq}_c3.jsonl`).
+The Mac's seconds follow the evaluations (5 µs each for both networks), unlike the L4's:
+
+| Width | Turns only: solved · turns · evaluations per cube · s | With sequences |
+|---|---|---|
+| 32 | | 47 · 32.6 · 1k · 2 |
+| 64 | | 71 · 31.0 · 2k · 4 |
+| 117 | 71 · 29.7 · 4k · 2 | 83 · 31.3 · 3k · 9 |
+| 256 | | 97 · 30.0 · 5k · 7 |
+| 512 | | 98 · 29.1 · 9k · 6 |
+| 1024 | 100 · 24.4 · 22k · 12 | 100 · 28.5 · 18k · 10 |
+| 2048 | 100 · 23.2 · 41k · 20 | |
+| 4096 | 100 · 22.1 · 77k · 36 | |
+
+- **Solving at all:** with sequences 97 of 100 at 5,000 evaluations a cube; turns only 71 at
+  4,000 and all at 22,000. The Mac's seconds below width 1024 are not steady enough to rank them
+  (width 117 took longer than width 512).
+- **Length, on the cubes both solve:** at width 1024 the sequence network's solution is longer
+  on 78 of 100 cubes and shorter on 18 (28.5 against 24.4 turns). The reference at twice the
+  evaluations gains another turn; the sequence network at half of them loses less than one.
+- **Not separated yet:** whether the sequences as moves do this, or the scrambles with sequences
+  in training. A beam that ranks by the policy's product also charges a sequence one step where
+  four turns cost four, which lets longer solutions stay in the beam.
+
+The 40 full 4×4×4 scrambles on the idle Mac, by policy, at most 200 turns
+(`checkpoints/eq_h01_{ref,seq}_c4_<width>.jsonl`):
+
+| Hour-1 network | Width | Solved of 40 | Turns | Evaluations per cube | Seconds |
+|---|---|---|---|---|---|
+| Turns only | 4096 | 4 | 136.0 | 785k | 179 |
+| Turns only | 12,288 | 9 | 101.1 | 2,156k | 478 |
+| With sequences | 1024 | 5 | 139.6 | 186k | 48 |
+| With sequences | 4096 | 19 | 153.6 | 676k | 170 |
+
+- **At equal time on the Mac the sequence network solves 19 where the reference solves 4**, and
+  more than the reference at three times the evaluations (9). A quarter of the width gives it the
+  reference's count (5 against 4) in a quarter of the time.
+- **The solved cubes differ:** of the reference's 9 at width 12,288 the sequence network solves
+  2 at width 4096, and 17 others. On those 2 its solutions are 17 turns longer (120 against 103).
+- 19 here and 17 on the L4 for the same cubes and width: the two machines batch differently.
+
+**Hour 3** (1.52 billion positions each; `seq234` · `scramble234`): 3×3×3 width 117 by policy
+96 · 83 of 100, width 1024 100 · 100 with 27.1 · 23.2 turns; 4×4×4 of 20 turns 72 · 61 of 100;
+full 4×4×4 25 · 8 of 40 (26 · 9 at hour 2) with 124.9 · 94.5 turns, 552k · 724k evaluations
+and 320 · 130 seconds on the L4. Cross-entropy among turns 2.112 · 2.064 and 2.370 · 2.342,
+value error² 0.0077 · 0.0053 and 0.0125 · 0.0056. The lead on the 4×4×4 holds over three
+hours, the losses on single turns and the value stay behind by the same amount.
+
+**Hour 5** (2.54 · 2.46 billion positions; `seq234` · `scramble234`): 3×3×3 width 117 by policy
+98 · 93 of 100, width 1024 100 · 100 with 27.5 · 22.8 turns; 4×4×4 of 20 turns 74 · 60 of 100;
+full 4×4×4 30 · 4 of 40 (28 · 2 at hour 4) with 505k · 779k evaluations and 287 · 135 seconds
+on the L4. Cross-entropy among turns 2.096 · 2.052 and 2.352 · 2.327, value error² 0.0075 ·
+0.0051 and 0.0125 · 0.0055. The same picture as at hour 3. With the known endings of §22 the
+lead on the 4×4×4 stays (39 · 26 of 40), on the 3×3×3 both solve all.
+
+## 21. Where failed searches end, and what the sequences add (Dec 30)
+
+Two questions (the user's second choice in the discussion of §20: look at what the solver fails
+in, then choose sequences for exactly that):
+
+1. Do the searches that find no solution end near the solved cube, or far from it?
+2. Is the sequence network of §20 better because of its moves, or because of its training?
+
+Both are options of a beam step in `bench_rubiks` (`src/games/rubiks_beam.rs`: `BeamSearch::nearest`,
+`BeamMoves`, `beam_search`), off by default:
+
+- **`nearest`**: each search notes the cubes it kept with the fewest stickers unlike the solved
+  cube's, and the report counts the bricks amiss in them per piece group (`PieceGroups::amiss`),
+  the turns that led to them and why the search ended. Beside it, the bricks amiss in the solved
+  searches' cubes 3 to 40 turns before their end.
+- **`turns`**: the beam takes single turns only, the policy taken among them. **`turnsasgiven`**:
+  the same with the probabilities the policy gives the turns beside the sequences.
+
+**One nearest cube per search is not enough, and the first tally was wrong for it.** A turn
+changes parities of the cube (`PieceGroups::seen_odd`: on the 4×4×4 a face turn the corners',
+an inner turn the outer edges'), so only the paths of one class of parities can end at the
+solved cube. Among the others the nearest possible cube is a swap of two bricks, which shows
+fewer stickers amiss than anything the solved cube's class holds. The first tally took the
+fewest stickers over all paths and named "two outer edges swapped" the commonest failure of the
+4×4×4: those were cubes no turn count could have solved from. The search now notes a nearest
+cube per class of path, and the report tells a cube's parities from its stickers
+(`PieceGroups::parities`, tested against the moves on the 3×3×3, 4×4×4 and 5×5×5; the report
+asserts it for every noted cube) and judges a search by the class that holds the solved cube.
+
+Cubes and beams as in §20: 100 full 3×3×3 scrambles (width 117 by policy, 40 turns), 40 full
+4×4×4 scrambles (width 4096 by policy, 200 turns). Results in `checkpoints/near_*.jsonl`.
+
+### Failed searches end a few bricks from solved
+
+The nearest cube among the paths that can end solved:
+
+| Network | Cube | No solution | Bricks amiss (of all) | At the start | After turns (median) | What is amiss |
+|---|---|---|---|---|---|---|
+| `scramble234`, hour 1 | 3×3×3 | 29 of 100 | 3 to 6, median 3 (of 26) | 20 | 27 of 40 | 18 × 3 edges · 5 × 4 edges · 4 × 3 corners and 3 edges · 2 × 5 edges |
+| `scramble234`, hour 20 (the app's) | 3×3×3 | 6 of 100 | 3 | 19 | 24 of 40 | 6 × 3 edges |
+| `seq234`, hour 1 | 3×3×3 | 17 of 100 | 3 to 6, median 3 | 19 | 32 of 40 | 9 × 3 edges · 5 × 3 corners and 3 edges · 1 × 3 corners · 1 × 4 edges · 1 × 5 edges |
+| `scramble234`, hour 1 | 4×4×4 | 36 of 40 | 2 to 7, median 4 (of 56) | 49 | 100 of 200 | 16 × 4 edges · 7 × 3 edges · 6 × edges with centres · 7 × 2 to 5 centres |
+| `scramble234`, hour 20 (the app's) | 4×4×4 | 33 of 40 | 2 to 5, median 3 | 49 | 106 of 200 | 21 × 3 edges · 3 × 4 edges · 2 × 3 edges and 2 centres · 6 × 2 to 4 centres · 1 other |
+| `seq234`, hour 1 | 4×4×4 | 21 of 40 | 2 to 4, median 3 | 49 | 128 of 200 | 13 × 3 edges · 5 × 4 edges · 3 × 2 or 3 centres |
+
+- **Every failed search of every network came within a few bricks of solved**, with a third to a
+  half of its turns left, and ended when the turns were used up. None ended for lack of new cubes.
+- **Few bricks amiss is not few turns from solved.** A solved search's cube three turns before
+  its end has 18 bricks amiss on the 3×3×3 and 30 on the 4×4×4: single turns always pass through
+  cubes that look far. The cubes above have 2 to 4 bricks amiss and are at least 6 turns away
+  (8 on the 4×4×4, §19), through cubes that look worse at every turn.
+- **The app's network kept a cube one cycle of three edges from solved** in all 6 of its
+  failures on the 3×3×3 and in 21 of its 33 on the 4×4×4 (there the outer edges). Next come four
+  edges (two swaps; the commonest case of the hour-1 reference on the 4×4×4, 16 of 36) and, on
+  the 4×4×4, two to four centres.
+- **The measure favours edges, so it does not rule the rest out.** Three edges in a cycle show 3
+  to 6 stickers unlike, three corners or two twisted corners 6 or more: where a search kept
+  both, the report names the edges. Corners were named in 10 cubes of 142 (9 of them beside
+  three edges), a brick turned in place in 1. What the table supports is that cycles of three
+  edges alone would cover those searches, not that corners and twists never block one.
+- **Among the other paths** the nearest cube is the swap: two corners and two edges on the
+  3×3×3 (41 of 52 searches), two outer edges on the 4×4×4 (60 of 90). These are not what a
+  search fails in: every search has such paths, one turn beside the others.
+- **Not measured:** how many turns each nearest cube is from solved, whether the search stays
+  near it or leaves again, and the same for the solved searches.
+
+### What makes the sequence network better: its moves
+
+Hour-1 networks, solved and mean turns:
+
+| | Turns only network | Sequence network, all moves | Single turns, policy among them | Single turns, probabilities as given |
+|---|---|---|---|---|
+| 3×3×3, width 117 (of 100) | 71 · 29.7 | 83 · 31.3 | 64 · 29.1 | 45 · 31.4 |
+| 3×3×3, width 1024 | 100 · 24.4 | 100 · 28.5 | 100 · 25.2 | 99 · 27.0 |
+| 4×4×4, width 4096 (of 40) | 4 · 136.0 | 19 · 153.6 | 11 · 112.2 | 4 · 139.0 |
+
+- **3×3×3: the moves do it.** Without its sequences the sequence network is no better than
+  the reference (64 against 71, inside the scatter; a beam of single turns also handicaps a
+  network trained to answer a sequence with a sequence). The longer solutions come from the
+  moves as well: with single turns they are within a turn of the reference's.
+- **4×4×4: the moves account for at least half** (19 with them, 11 without, the same network on
+  the same cubes). Whether the rest (11 against the reference's 4) is the training is open: it
+  crosses two trainers (`scramble234` was trained by `fit_scrambles`, `seq234` by
+  `train_rubiks`) on 40 cubes of one seed, just outside the reference's own scatter of 2 to 10.
+  No turns-only run of `train_rubiks` from scratch with these settings exists to tell them apart.
+- **Two things stay joined in "the moves":** the sequences themselves, and the ranking, which
+  charges a sequence one step's probability where four turns pay four.
+- **What the four-turn sequences do not change:** the sequence network fails in the same
+  situation as the reference, three or four edges, a few bricks from solved.
+
+### What it means for choosing sequences
+
+- **The choice can come from the failures, not from a rule.** The situations are few and the
+  same on both sizes: three edges in a cycle first, then four edges, then (4×4×4) a few centres.
+- **Sequences for the cycles exist in the surveys:** three edges of the 3×3×3 in 6 to 10 turns
+  (§18, 27 kinds), three outer edges of the 4×4×4 from 8 turns (§19, 4,048 effects), three
+  centres from 8. Four edges in two swaps change four bricks and are outside §19's list; two
+  cycles of three make them.
+- **Whether the turns suffice is shown for the app's network only**, whose nearest cube comes
+  at turn 24 of 40 and 106 of 200. The sequence network's comes at turn 32 of 40 on the 3×3×3,
+  where a cycle costs 6 to 10 turns.
+- **Not shown:** that a search with such sequences as moves finishes these cubes. The four-turn
+  set did not help by repairing an end like this (it has no cycle of three), and still helped.
+- **The next count needs no network outputs and no training.** A search ends as soon as a new
+  cube is solved, before any ranking. So a failed search that kept a cube one sequence from
+  solved, with the turns left for it, would be finished by that sequence as a move, whatever
+  the policy says. Counting those per failed search, for the sequences on up to three bricks of
+  §18 and §19, turns "not shown" into a number.
+
+## 22. Known endings: the sequences the failures need, without training (Dec 30)
+
+The question (the user's): `seq234` trains with a set chosen beforehand; should the deployed
+network not be re-trained with the sequences that finish the situations it fails in (§21)?
+
+**What was built.** `BeamSearch::endings`: a table of cubes with a known rest of the way. A
+search ends as soon as it keeps one of them and the task's turns suffice for the rest. The
+table is `Sequences::endings`: every cube that a commutator between setups makes of the
+solved cube and that shows up to three bricks out of place (§18, §19), with that sequence
+undone. It is computed from the moves alone, in 2 s for the 3×3×3 (2,752 cubes, 6 to 14 turns)
+and 17 s for the 4×4×4 (7,856 cubes, 8 to 16 turns). In the benchmark: the beam option
+`endings` (`beam:4096:policy:endings`, with `longest=18` for the 4×4×4).
+
+**Why this answers the question about moves.** A search ends on a solved new cube before any
+ranking (§21). A sequence that solves a kept cube therefore finishes the search as a move
+whatever the policy says of it, and the table does the same without the move: no output of
+the network, no training, no more children per kept cube. What the table cannot show is a
+sequence used in the middle of a solution.
+
+**Result, the deployed network `scramble234` (hour 20), beam by policy:**
+
+| Cubes | Width | Without | With known endings | Evaluations per cube | Seconds, all cubes |
+|---|---|---|---|---|---|
+| 3×3×3, the 100 of §20 | 117 | 94 · 25.7 turns | 100 · 27.9 | 3k → 2k | 2 → 4 |
+| 3×3×3, the 100 of §20 | 32 | 51 · 27.5 | 97 · 30.1 | 1k → 1k | 1 → 1 |
+| 3×3×3, 100 others (`seed=7`) | 117 | 90 · 26.5 | 100 · 27.9 | 3k → 2k | 2 → 4 |
+| 3×3×3, 100 others (`seed=7`) | 32 | 42 · 27.4 | 95 · 30.6 | 1k → 1k | 1 → 1 |
+| 4×4×4 full, the 40 of §20 | 4096 | 7 · 90.9 | 35 · 105.0 | 733k → 440k | 167 → 101 |
+| 4×4×4 full, the 40 of §20 | 1024 | 1 · 162.0 | 14 · 116.6 | 202k → 170k | 51 → 59 |
+| 4×4×4 full, 100 others (`seed=5`) | 4096 | 12 · 97.5 | 73 · 100.7 | 761k → 489k | 447 → 304 |
+
+- **The endings finish what §21 found, and they are cycles of three edges.** On the 3×3×3 all
+  96 endings used at width 117 (84 at width 32) are three edges in a cycle, of 6 to 10 turns. On
+  the 4×4×4 at width 4096, 28 of the 34 are three outer edges in a cycle and 6 are three
+  centres, of 8 to 10 turns (up to 12 on the other cubes). No corner cycle was used. The table
+  was not chosen from the test cubes: it is the rule "up to three bricks", and other cubes give
+  the same.
+- **Solutions get longer on the 3×3×3:** on the 94 cubes both solve at width 117, 25.7 turns
+  without and 28.1 with (longer on 69, shorter on 15). Nearly every search now ends at a kept
+  cube with a known rest before it finds its own way. The means on the 4×4×4 are over
+  different cubes.
+- **Fewer evaluations**, because the searches end earlier; the 3×3×3's seconds include the
+  2 s for the table.
+- **Not in the table:** what takes two commutators in a row (two edges flipped, three corners
+  twisted) and everything on four bricks (two swaps of edges, the second commonest case of
+  §21).
+
+**Both networks at hour 5 with the known endings** (Mac, beam by policy; `seq234` with its
+sequences as moves and the endings of single turns · `scramble234`):
+
+| Cubes | Width | `seq234` hour 5 | `scramble234` hour 5 |
+|---|---|---|---|
+| 3×3×3, the 100 of §20 | 117 | 99 · 31.4 turns · 10 s | 100 · 29.9 · 4 s |
+| 3×3×3, the 100 of §20 | 32 | 81 · 33.1 (76 without) | 83 · 31.1 (40 without) |
+| 4×4×4 full, the 40 of §20 | 4096 | 39 · 106.6 · 335k evaluations · 102 s | 26 · 102.6 · 526k · 134 s |
+| 4×4×4 full, the 40 of §20 | 1024 | 27 · 129.9 · 130k · 34 s (5 without) | 8 · 114.2 · 184k · 44 s |
+
+- **3×3×3: level.** The endings give the reference what the sequences as moves gave `seq234`.
+- **4×4×4: the two add up.** `seq234` keeps its lead with the endings (39 against 26 at width
+  4096, 27 against 8 at width 1024), in less time. Its four-turn centre sequences and the
+  endings repair different things: 30 of its 37 endings are three outer edges, 7 three centres.
+- **The reference at hour 5 gains less than at hour 20** (26 against 35 of 40): the endings
+  need a network that brings the cube near enough.
+
+**What it means for the re-training.** For finishing, the deployed network needs no
+re-training: the endings do it as they are. A re-training with these sequences as moves
+would add 1,760 to 2,752 moves on the 3×3×3 and 4,048 to 7,856 on the 4×4×4 beside 18 and 24
+turns, with outputs to learn and as many more children per kept cube, to reach what the table
+reaches. It would pay only where a sequence helps in the middle of a solution, which nothing
+here shows. Not checked: whether `init=scramble234` loads into a network with outputs for
+sequences. The table is knowledge in the search, computed from the moves, not learned by the
+network. Open: the 5 of 40 and 27 of 100 the 4×4×4 still fails (wider tables: four bricks,
+two sequences in a row), a search that goes on for a shorter way, and the memory of the table
+on the phone (7,856 cubes of 96 stickers with their turns, under 2 MB).
+
+### Which kinds the failures need: the curated set (Dec 31)
+
+The user's decision: no endings in the solver. The table stays a measuring tool; the
+sequences it names go into the move set, and the network learns to use them (as `seq234`
+does with its set). The tally below is that choice: the deployed network on fresh cubes
+(`seed=11`), the endings its searches used by kind (a kind is one sequence with all its images
+under turning and mirroring the cube).
+
+- **3×3×3** (300 cubes at width 32 and at width 117, 263 and 281 endings, 23 kinds of the
+  table's 41): the commonest kind is 71 and 50 of them: **three edges of one middle layer in
+  a cycle, two of them flipped**, 10 turns (`U L F L' 2F' L F' L' 2F U'`; 24 copies under
+  turning and mirroring the cube). It is not the 6-turn cycle of the same three edges
+  (`U U 2R U U 2R'`), which the searches find themselves. Then come cycles of three edges
+  that leave a middle layer, 8 turns, 96 copies each: `L' U L 2U L' U' L 2U'` (33 and 46),
+  `L' U 2F U' L U 2F' U'` (31 and 42), `2F' R F R' 2F R F' R'` (30 and 26),
+  `F' D F 2U F' D' F 2U'` (16 and 20). Corners: 2 of 263.
+- **4×4×4** (100 cubes, width 4096, 85 endings, 32 kinds of 176): one kind is 34 of them
+  (40%): the same sequence as the 3×3×3's commonest, on **three outer edges**
+  (`U F L F' 2L' F L' F' 2L U'`, 10 turns, 48 copies). The rest is thin: no other kind above
+  5, centres 18 in all over 15 kinds.
+
+**The chosen set** (`chosen_sequences`, `sequence_moves=2`), counted as originally different
+sequences: on the 3×3×3 two, the commonest and `L' U L 2U L' U' L 2U'` (the second and third
+are level, one was taken to keep the move count at that of `seq234`); on the 4×4×4 the
+commonest, beside the four-turn centre sequence of `seq234`, which helps there. As moves with
+their copies: 18 + 120 and 24 + 144.
+
+**Built (Dec 31):** a sequence as a move is any word of up to 10 turns, costs its turns, and
+the network sees it turn by turn (`SEQUENCE_TURNS`; files of `seq234` no longer load, the
+binary `target/release/examples/bench_rubiks_seq234` reads them). A network of single turns
+starts one with sequences (`init=`): the outputs for the sequences are new, at zero.
+
+**Kickstart check on the Mac** (deployed network, `init=scramble234.safetensors
+sequence_moves=2 lr=0.0005`, batch 1024; beam by policy, the cubes of §20):
+
+| | 3×3×3 width 117 | 3×3×3 width 32 | 4×4×4 full, width 4096 |
+|---|---|---|---|
+| Deployed network, single turns | 94 of 100 · 25.7 turns | 51 · 27.5 | 7 of 40 · 90.9 |
+| With the chosen moves, no training | 18 · 35.6 | 18 · 35.1 | 0 |
+| After 4 minutes of training | 100 · 32.5 | 87 · 33.3 | 35 · 141.9 |
+| The same, its sequences switched off | 93 · 26.4 | | |
+
+Untrained, the new outputs take the policy's weight from the turns and the searches fail; a
+few minutes of training make them useful, and the turns stay as good as they were. Solutions
+are longer (32.5 against 25.7 turns on the 3×3×3).
+
+What the move set needs in code for these: a sequence as any word of turns (today a
+commutator of two layer turns, four turns), its cost as its turns, network inputs for a
+word, and the move count of the cube types. Kickstart from `scramble234`: the loader is
+strict (`vs.load`), so the outputs for sequences have to be allowed to be missing
+(`load_partial`); they start at zero.
+

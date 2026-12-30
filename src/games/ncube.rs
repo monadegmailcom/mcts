@@ -46,7 +46,7 @@ use std::sync::OnceLock;
 
 use rand::prelude::{Rng, RngExt, SmallRng};
 
-use super::cube_sequences::{Commutator, one_group_commutators};
+use super::cube_sequences::{Sequence, chosen_sequences, one_group_commutators};
 use crate::alphazero::AlphaZeroGame;
 use crate::game::{Game, GameRules, GameStatus, PlayerIndex};
 use crate::hyperparams::AlphaZeroHyperparams;
@@ -131,7 +131,7 @@ pub struct CubeTables {
     /// The layers that turn, two moves each: clockwise and counter-clockwise.
     pub layers: Vec<(usize, usize)>,
     /// The moves after the turns: sequences of turns done as one move.
-    pub sequences: Vec<Commutator>,
+    pub sequences: Vec<Sequence>,
     /// The moves of the layers that turn in every move set: all but those of the layers that
     /// never turn otherwise.
     pub free: Vec<u8>,
@@ -142,7 +142,7 @@ pub struct CubeTables {
 
 impl CubeTables {
     fn new(n: usize, moves: usize) -> Self {
-        let turns = if moves == 6 * n + sequence_moves(n) { 6 * n } else { moves };
+        let turns = if move_sets(n)[2..].contains(&moves) { 6 * n } else { moves };
         if turns < moves {
             return Self::with_sequences(n, turns, moves);
         }
@@ -179,12 +179,15 @@ impl CubeTables {
         Self { n, layers, sequences: Vec::new(), free, perms, neighbours: neighbours(n) }
     }
 
-    /// The `n`-cube with `turns` turns and, after them, its [`one_group_commutators`] as moves:
-    /// `moves` in all.
+    /// The `n`-cube with `turns` turns and, after them, sequences of them as moves, `moves` in
+    /// all: its [`one_group_commutators`] or its [`chosen_sequences`], as `moves` says.
     fn with_sequences(n: usize, turns: usize, moves: usize) -> Self {
         let base = Self::with_moves(n, turns);
-        let sequences = one_group_commutators(base);
-        let done = |sequence: &Commutator| {
+        let commutators = moves == turns + sequence_moves(n);
+        let sequences = if commutators { one_group_commutators(base) } else { chosen_sequences(base) };
+        let seen = |sequence: &Sequence| sequence.turns.len() <= SEQUENCE_TURNS;
+        assert!(sequences.iter().all(seen), "a sequence of more turns than a network sees");
+        let done = |sequence: &Sequence| {
             let start: Vec<u16> = (0..6 * n as u16 * n as u16).collect();
             let turned = |perm: Vec<u16>, &mv: &u8| base.perms[mv as usize].iter().map(|&i| perm[i as usize]).collect();
             sequence.moves.iter().fold(start, turned)
@@ -201,8 +204,8 @@ impl CubeTables {
 
     /// The tables of the `n`-cube with one of its [`move_sets`], built on first use.
     pub fn with_moves(n: usize, moves: usize) -> &'static Self {
-        type Sets = [OnceLock<CubeTables>; 3];
-        static TABLES: [Sets; MAX_SIZE + 1] = [const { [const { OnceLock::new() }; 3] }; MAX_SIZE + 1];
+        type Sets = [OnceLock<CubeTables>; 4];
+        static TABLES: [Sets; MAX_SIZE + 1] = [const { [const { OnceLock::new() }; 4] }; MAX_SIZE + 1];
         assert!((2..=MAX_SIZE).contains(&n), "cube size {n} not in 2..={MAX_SIZE}");
         let set = move_sets(n).iter().position(|&m| m == moves).unwrap_or_else(|| panic!("no {moves} moves on the {n}-cube"));
         TABLES[n][set].get_or_init(|| Self::new(n, moves))
@@ -227,7 +230,7 @@ impl CubeTables {
         let mut turns = Vec::with_capacity(moves.len());
         for &mv in moves {
             match (mv as usize).checked_sub(self.turns()) {
-                Some(sequence) => turns.extend(self.sequences[sequence].moves),
+                Some(sequence) => turns.extend(&self.sequences[sequence].moves),
                 None => turns.push(mv),
             }
         }
@@ -264,12 +267,12 @@ impl CubeTables {
     }
 
     /// Move `mv` in notation: the layer's depth from its face (when not the face itself), the
-    /// face, and `'` for counter-clockwise (`U`, `2R'`); a sequence as the commutator of its two
-    /// layer turns (`[2U,2L']` is `2U 2L' 2U' 2L`, read as the layers that turn).
+    /// face, and `'` for counter-clockwise (`U`, `2R'`); a sequence as its turns in brackets
+    /// (`(2U 2L 2U' 2L')`, read as the layers that turn).
     pub fn move_name(&self, mv: u8) -> String {
         if let Some(sequence) = (mv as usize).checked_sub(self.turns()) {
-            let [a, b] = self.sequences[sequence].turns.map(|turn| self.move_name(turn));
-            return format!("[{a},{b}]");
+            let turns: Vec<String> = self.sequences[sequence].turns.iter().map(|&turn| self.move_name(turn)).collect();
+            return format!("({})", turns.join(" "));
         }
         let (face, depth) = self.layers[mv as usize / 2];
         let layer = if depth > 0 { (depth + 1).to_string() } else { String::new() };
@@ -333,13 +336,17 @@ pub struct CubeLayout {
     pub layer_position: Vec<f32>,
     /// `[turns]`: `2 × layer + (0: clockwise, 1: counter-clockwise as seen from the axis' high end)`.
     pub moves: Vec<i64>,
-    /// `[sequences, SEQUENCE_FEATURES]`: for each of a sequence's two layer turns, the layer's
-    /// position features and which way it turns, as in `moves`.
+    /// `[sequences, SEQUENCE_FEATURES]`: for each turn of a sequence, as the layers that turn,
+    /// the layer's position features and which way it turns, as in `moves`; nothing for the
+    /// turns a shorter sequence lacks of [`SEQUENCE_TURNS`].
     pub sequence_position: Vec<f32>,
 }
 
+/// The most turns of a sequence that is a move.
+pub const SEQUENCE_TURNS: usize = 10;
+
 /// Features of a sequence that is a move: see [`CubeLayout::sequence_position`].
-pub const SEQUENCE_FEATURES: usize = 2 * (POSITION_FEATURES + 2);
+pub const SEQUENCE_FEATURES: usize = SEQUENCE_TURNS * (POSITION_FEATURES + 2);
 
 impl CubeLayout {
     /// The `n`-cube with `moves` moves, one of its [`move_sets`].
@@ -720,15 +727,24 @@ pub const fn sequence_moves(n: usize) -> usize {
     }
 }
 
+/// As [`sequence_moves`], of the `n`-cube's [`chosen_sequences`].
+pub const fn chosen_moves(n: usize) -> usize {
+    match n {
+        3 => 24 + 96,
+        4 => sequence_moves(n) + 48,
+        _ => 0,
+    }
+}
+
 /// The numbers of moves the `n`-cube can have, the usual one first: `6 n` with every layer
 /// turning, `6 (n - 1)` without the layers that never turn (see the module's notes on moves),
-/// and every layer turning together with its [`sequence_moves`].
-pub const fn move_sets(n: usize) -> [usize; 3] {
+/// and every layer turning together with its [`sequence_moves`] or its [`chosen_moves`].
+pub const fn move_sets(n: usize) -> [usize; 4] {
     let (free, all) = (6 * (n - 1), 6 * n);
     match n {
-        2 => [free, free, free],
-        3 => [free, all, all + sequence_moves(n)],
-        _ => [all, free, all + sequence_moves(n)],
+        2 => [free, free, free, free],
+        3 => [free, all, all + sequence_moves(n), all + chosen_moves(n)],
+        _ => [all, free, all + sequence_moves(n), all + chosen_moves(n)],
     }
 }
 
@@ -753,12 +769,16 @@ pub type Cube5 = NCube<5, 150, 900, 30>;
 pub type SequenceCube3 = NCube<3, 54, 324, 122>;
 /// The 4×4×4 with its 96 [`one_group_commutators`] as moves too.
 pub type SequenceCube4 = NCube<4, 96, 576, 120>;
+/// The 3×3×3 of [`SliceCube3`] with its 120 [`chosen_sequences`] as moves too.
+pub type ChosenCube3 = NCube<3, 54, 324, 138>;
+/// The 4×4×4 with its 144 [`chosen_sequences`] as moves too.
+pub type ChosenCube4 = NCube<4, 96, 576, 168>;
 
 impl<const N: usize, const S: usize, const I: usize, const P: usize> NCube<N, S, I, P> {
     const SIZES_MATCH: () = {
         assert!(S == 6 * N * N && I == 6 * S);
         let sets = move_sets(N);
-        assert!((P == sets[0] || P == sets[1] || P == sets[2]) && P < NO_MOVE as usize);
+        assert!((P == sets[0] || P == sets[1] || P == sets[2] || P == sets[3]) && P < NO_MOVE as usize);
     };
 
     fn tables() -> &'static CubeTables {
@@ -1232,7 +1252,11 @@ mod tests {
     }
     #[test]
     fn sequences_are_moves_that_undo_in_pairs_and_cost_their_turns() {
-        fn check<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(sequences: usize) {
+        /// `lengths`: the turns of the sequences from each first one on, the last such first.
+        fn check<C, const S: usize, const I: usize, const P: usize>(sequences: usize, lengths: &[(usize, usize)])
+        where
+            C: StickerCube<S, I, P>,
+        {
             let mut rng = SmallRng::seed_from_u64(5);
             let turns = C::turns();
             assert_eq!((turns, P - turns), (6 * C::SIZE, sequences));
@@ -1241,7 +1265,8 @@ mod tests {
                 assert_eq!(C::turn(&C::turn(&cube, mv), mv ^ 1), cube, "move {mv} and its undoing");
                 let turned = C::expand(&[mv]).iter().fold(cube, |cube, &turn| C::turn(&cube, turn));
                 assert_eq!((turned, C::expand(&[mv]).len()), (C::turn(&cube, mv), C::cost(mv)));
-                assert_eq!(C::cost(mv), if usize::from(mv) < turns { 1 } else { 4 });
+                let length = lengths.iter().find(|(first, _)| usize::from(mv) >= turns + first).map_or(1, |l| l.1);
+                assert_eq!(C::cost(mv), length);
             }
             // Every view of the cube has the same moves.
             let views = CubeViews::<S>::new::<C, I, P>();
@@ -1250,9 +1275,16 @@ mod tests {
                 assert_eq!(views.solution::<C, I, P>(view, &cube, &moves).len(), P);
             }
         }
-        check::<SequenceCube3, 54, 324, 122>(104);
-        check::<SequenceCube4, 96, 576, 120>(96);
-        assert_eq!(SequenceCube4::move_name(24), "[2U,2L]");
+        check::<SequenceCube3, 54, 324, 122>(104, &[(0, 4)]);
+        check::<SequenceCube4, 96, 576, 120>(96, &[(0, 4)]);
+        check::<ChosenCube3, 54, 324, 138>(120, &[(24, 8), (0, 10)]);
+        check::<ChosenCube4, 96, 576, 168>(144, &[(96, 10), (0, 4)]);
+        // Scrambled with turns only: the same cubes as without the sequences.
+        let rng = || SmallRng::seed_from_u64(1);
+        assert_eq!(SequenceCube3::scramble(100, &mut rng()), SliceCube3::scramble(100, &mut rng()));
+        assert_eq!(SequenceCube4::scramble(100, &mut rng()), Cube4::scramble(100, &mut rng()));
+        assert_eq!(SequenceCube4::move_name(24), "(2U 2L 2U' 2L')");
+        assert_eq!(ChosenCube4::move_name(24 + 96), "(U F L F' 2L' F L' F' 2L U')");
         // A game spends a sequence's turns, and offers none it has no turns left for.
         let stickers = SequenceCube4::scramble(20, &mut SmallRng::seed_from_u64(5));
         let state = NCubeState { stickers, remaining_steps: 5, last_move: NO_MOVE, tidy: false };

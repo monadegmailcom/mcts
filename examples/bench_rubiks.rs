@@ -38,7 +38,15 @@
 //!     `n` steps only), see [`BeamSearch`]; `views<k>` (search
 //!     each cube in `k` of its 24 views, the whole cube turned and recoloured, and count it as solved
 //!     by any) or `tries<k>` (a cube's next view only while it is unsolved, up to `k`, see
-//!     [`beam_solve_views`]). E.g. `beam:256:mix0.4:mass0.9:margin3`.
+//!     [`beam_solve_views`]). E.g. `beam:256:mix0.4:mass0.9:margin3`. To look into a search:
+//!     `turns` (single turns only, the policy taken among them) or `turnsasgiven` (with the
+//!     probabilities the policy gives them beside the sequences), for a network with sequences
+//!     as moves; `nearest` (report where the searches without a solution came nearest to
+//!     one, see [`nearest_report`]); and `endings` (a kept cube that one sequence on up to
+//!     three bricks solves ends the search with it, see [`BeamSearch::endings`]: the commutators
+//!     of parts up to `parts=3` moves between setups, up to `longest=14` moves in all; the
+//!     report tells the kinds of sequences taken, the candidates for moves, see
+//!     [`endings_report`]).
 //! - A beam step records each solved cube's shortest solution (`paths` in the results file). With
 //!   `tries<k>` and without views these are the cube's own moves; with `views<k>` they are turned
 //!   back from the view that found them.
@@ -58,9 +66,11 @@
 //!   scale `discount=0.9`: its value's error, how often it would undo the last turn, and the
 //!   cross-entropy of that turn among the turns, so that networks with other moves compare;
 //!   `walk_sequences=0`: this share of the steps is one of the cube's sequences in place of a
-//!   turn, and the report also says how often the network would undo it)
+//!   turn, and the report also says how often the network would undo it, as its first choice
+//!   among the sequences and among all moves)
 //! - `sequence_moves=0` (`1`: the 3x3x3 and the 4x4x4 with sequences of turns as moves too, see
-//!   [`mcts::games::cube_sequences::one_group_commutators`]: the cubes are scrambled with single
+//!   [`mcts::games::cube_sequences::one_group_commutators`]; `2`: with those of
+//!   [`mcts::games::cube_sequences::chosen_sequences`]: the cubes are scrambled with single
 //!   turns all the same, and a solution's length and a cube's budget count a sequence's turns)
 //! - instead of a plan, without a network:
 //!   - `analyze=<results>`: what the solutions recorded in `<results>.jsonl` do on their way (see
@@ -91,7 +101,9 @@
 //!
 //! Run: `cargo run --release --features metal,tch --example bench_rubiks -- model=rubiks_vertex_run1.safetensors`
 
+use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::task::Poll;
 use std::time::Instant;
 
@@ -102,14 +114,17 @@ use mcts::alphazero::{AlphaZeroGame, NnEvaluator};
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
 use mcts::game::Game;
-use mcts::games::cube_groups::PieceGroups;
-use mcts::games::cube_sequences::{Kind, SEARCHES, Sequences, shortened};
+use mcts::games::cube_groups::{PieceGroup, PieceGroups};
+use mcts::games::cube_sequences::{Colors, Kind, SEARCHES, Sequences, shortened};
 use mcts::games::cube_paths::PathAnalysis;
 use mcts::games::ncube::{
-    Cube2, Cube4, Cube5, CubeTables, CubeViews, FreeCube4, MAX_SIZE, SequenceCube3, SequenceCube4, SliceCube3,
-    StickerCube, scramble_turn,
+    ChosenCube3, ChosenCube4, Cube2, Cube4, Cube5, CubeTables, CubeViews, FreeCube4, MAX_SIZE, SequenceCube3,
+    SequenceCube4, SliceCube3, StickerCube, scramble_turn,
 };
-use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_many, beam_solve_views};
+use mcts::games::rubiks_beam::{
+    BeamEnd, BeamMoves, BeamRanking, BeamSearch, BeamStop, BeamTask, Endings, Nearest, beam_search_many,
+    beam_solve_views,
+};
 use mcts::games::rubiks_cube::{NO_MOVE, RoundGame, RoundStats, RubiksCube, RubiksSettings};
 use mcts::hyperparams::AlphaZeroHyperparams;
 use mcts::inference::{BatchEvaluator, InferenceService};
@@ -266,6 +281,14 @@ impl Step {
                         views = Views::Until(count(k).ok_or_else(bad)?);
                     } else if let Some(steps) = option.strip_prefix("memory") {
                         search.memory = steps.parse().ok().filter(|&n| n > 0).ok_or_else(bad)?;
+                    } else if *option == "turns" {
+                        search.moves = BeamMoves::Turns;
+                    } else if *option == "turnsasgiven" {
+                        search.moves = BeamMoves::TurnsAsGiven;
+                    } else if *option == "nearest" {
+                        search.nearest = Some(&[]);
+                    } else if *option == "endings" {
+                        search.endings = Some(no_endings());
                     } else {
                         search.ranking = option.parse()?;
                     }
@@ -292,6 +315,17 @@ impl Step {
                 }
                 if search.memory != usize::MAX {
                     name += &format!(":memory{}", search.memory);
+                }
+                name += match search.moves {
+                    BeamMoves::All => "",
+                    BeamMoves::Turns => ":turns",
+                    BeamMoves::TurnsAsGiven => ":turnsasgiven",
+                };
+                if search.nearest.is_some() {
+                    name += ":nearest";
+                }
+                if search.endings.is_some() {
+                    name += ":endings";
                 }
                 match views {
                     Views::All(1) => {}
@@ -334,13 +368,16 @@ fn run() -> Result<(), String> {
     if !groups.is_empty() {
         return print_groups(&groups);
     }
-    let sequence_moves = args.get("sequence_moves", 0)? != 0;
+    let sequence_moves: u8 = args.get("sequence_moves", 0)?;
     match args.get("cube", 3)? {
+        _ if sequence_moves > 2 => Err(format!("sequence_moves={sequence_moves}: 0 (none), 1 or 2")),
         2 => bench::<Cube2, 24, 144, 6>(args),
-        3 if sequence_moves => bench::<SequenceCube3, 54, 324, 122>(args),
+        3 if sequence_moves == 2 => bench::<ChosenCube3, 54, 324, 138>(args),
+        3 if sequence_moves == 1 => bench::<SequenceCube3, 54, 324, 122>(args),
         3 if args.get("slices", 0)? != 0 => bench::<SliceCube3, 54, 324, 18>(args),
         3 => bench::<RubiksCube, 54, 324, 12>(args),
-        4 if sequence_moves => bench::<SequenceCube4, 96, 576, 120>(args),
+        4 if sequence_moves == 2 => bench::<ChosenCube4, 96, 576, 168>(args),
+        4 if sequence_moves == 1 => bench::<SequenceCube4, 96, 576, 120>(args),
         4 if args.get("slices", 1)? == 0 => bench::<FreeCube4, 96, 576, 18>(args),
         4 => bench::<Cube4, 96, 576, 24>(args),
         5 => bench::<Cube5, 150, 900, 30>(args),
@@ -381,6 +418,60 @@ fn print_groups(sizes: &str) -> Result<(), String> {
         println!("{:>3}{:>8}{:>7}   types\n{types}", "n", "groups", "types");
     }
     Ok(())
+}
+
+/// A beam step's mark that it asks for endings, until the cube's are made ([`endings`]).
+fn no_endings() -> &'static Endings {
+    static NONE: OnceLock<Endings> = OnceLock::new();
+    NONE.get_or_init(Endings::new)
+}
+
+/// The cubes of `C` that one sequence on up to three bricks solves, each with that sequence
+/// ([`Sequences::endings`]): made once for all steps.
+fn endings<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
+    args: &Args,
+) -> Result<&'static Endings, String> {
+    static MADE: OnceLock<Endings> = OnceLock::new();
+    let (parts, longest): (usize, usize) = (args.get("parts", 3)?, args.get("longest", 14)?);
+    Ok(MADE.get_or_init(|| {
+        let clock = Instant::now();
+        // Of the cube's single turns: a rest of the way costs a quarter turn a move.
+        let endings = Sequences::new(CubeTables::with_moves(C::SIZE, C::turns()), Some(3)).endings(parts, longest);
+        let lengths = spread(endings.values().map(Vec::len).collect());
+        println!("endings: {} cubes, moves median {lengths} ({:.0} s)", endings.len(), clock.elapsed().as_secs_f64());
+        endings
+    }))
+}
+
+/// What the known endings `rests` that finished searches of `C` do, by kind
+/// ([`Sequences::describe`]), with their moves.
+fn endings_report<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
+    table: &Endings,
+    rests: &[&[u8]],
+) -> String {
+    let survey = Sequences::new(CubeTables::with_moves(C::SIZE, C::turns()), Some(3));
+    let kind = |rest: &[u8]| survey.kind(&survey.effect(rest));
+    // Per kind the endings used, and how many the table holds of it with their moves.
+    let mut used: BTreeMap<Colors, Vec<&[u8]>> = BTreeMap::new();
+    rests.iter().for_each(|rest| used.entry(kind(rest)).or_default().push(rest));
+    let mut held: BTreeMap<Colors, Vec<usize>> = BTreeMap::new();
+    table.values().for_each(|rest| held.entry(kind(rest)).or_default().push(rest.len()));
+    let mut used: Vec<(Colors, Vec<&[u8]>)> = used.into_iter().collect();
+    used.sort_by_key(|(_, rests)| std::cmp::Reverse(rests.len()));
+    let (cubes, kinds) = (rests.len(), used.len());
+    let mut text = format!("   solved by a known ending: {cubes} cubes, {kinds} kinds of {}\n", held.len());
+    for (kind, rests) in &used {
+        let shortest = rests.iter().min_by_key(|rest| rest.len()).expect("a kind used");
+        text += &format!(
+            "      {:3} × {} · {} such endings, moves median {} · e.g. {}\n",
+            rests.len(),
+            survey.describe(&survey.effect(shortest)).1,
+            held[kind].len(),
+            spread(held[kind].clone()),
+            survey.format(shortest)
+        );
+    }
+    text
 }
 
 /// The survey of the sequences of the `n`-cube with `moves` moves that change few bricks.
@@ -690,7 +781,15 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             Step::Beam(search, views) => {
                 // About `beam_children` new cubes per step over all threads, so memory stays bounded.
                 let group = (beam_children / ((P - 1) * search.width * threads)).max(1);
-                let search = BeamSearch { max_batch: beam_batch, distance: settings.distance(), ..search };
+                // A search that notes its nearest cubes tells its paths apart by the parities they change.
+                let groups = search.nearest.map(|_| PieceGroups::new(CubeTables::with_moves(C::SIZE, P)));
+                let nearest = groups.as_ref().map(|groups| &*groups.seen_odd().leak());
+                let endings = match search.endings {
+                    Some(_) => Some(endings::<C, S, I, P>(&args)?),
+                    None => None,
+                };
+                let (max_batch, distance) = (beam_batch, settings.distance());
+                let search = BeamSearch { max_batch, distance, nearest, endings, ..search };
                 // Per view each cube's solution; a cube counts as solved by its shortest solution of any view.
                 let mut by_view: Vec<Vec<Option<usize>>> = Vec::new();
                 let mut paths: Vec<Option<Vec<u8>>> = vec![None; tasks.len()];
@@ -707,10 +806,24 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                             let seen = |t: &BeamTask<S>| BeamTask { stickers: all.apply(view, &t.stickers), ..*t };
                             let seen: Vec<BeamTask<S>> = tasks.iter().map(seen).collect();
                             let net = service.evaluator();
-                            let (found, n) = beam_solve_many::<C, _, _, _, _>(net, &seen, search, group, threads, None);
+                            let found = beam_search_many::<C, _, _, _, _>(net, &seen, search, group, threads, None);
+                            let (found, n) = found;
                             evaluations += n;
+                            let mut known: Vec<&[u8]> = Vec::new();
+                            for (_, end) in &found {
+                                if let (BeamStop::Ending(moves), Some(solution)) = (end.stop, &end.solution) {
+                                    known.push(&solution[solution.len() - moves..]);
+                                }
+                            }
+                            if !known.is_empty() {
+                                print!("{}", endings_report::<C, S, I, P>(endings.expect("asked for"), &known));
+                            }
+                            if let Some(groups) = &groups {
+                                let ends: Vec<&BeamEnd<S>> = found.iter().map(|(_, end)| end).collect();
+                                print!("{}", nearest_report::<C, S, I, P>(groups, &seen, &ends));
+                            }
                             let mut moves = vec![None; tasks.len()];
-                            for (cube, solution) in found {
+                            for (cube, BeamEnd { solution, .. }) in found {
                                 moves[cube] = solution.as_deref().map(turn_count::<C, S, I, P>);
                                 if let Some(solution) = solution {
                                     let own = all.solution::<C, I, P>(view, &tasks[cube].stickers, &solution);
@@ -773,6 +886,111 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     Ok(())
 }
 
+/// The median of `counts` with their least, their most and how many they are.
+fn spread(mut counts: Vec<usize>) -> String {
+    counts.sort_unstable();
+    match counts.as_slice() {
+        [] => "none".to_string(),
+        [first, .., last] | [first @ last] => {
+            format!("{} (from {first} to {last}, {} cubes)", counts[counts.len() / 2], counts.len())
+        }
+    }
+}
+
+/// Where the searches that found no solution came nearest to one ([`mcts::games::rubiks_beam::Nearest`]):
+/// why they ended, and the bricks amiss in the nearest cube they kept, with the turns that led
+/// to it. A search's paths fall into classes by the parities their moves changed
+/// ([`PieceGroups::seen_odd`]): the report tells the nearest cube of the class that holds the
+/// solved cube from the nearest of the others, where no path can end solved. To read the
+/// numbers by, also the bricks amiss in the solved searches' cubes so many turns before their
+/// end. A brick is amiss where the cube differs from the solved one as the search knows it.
+fn nearest_report<C, const S: usize, const I: usize, const P: usize>(
+    groups: &PieceGroups,
+    tasks: &[BeamTask<S>],
+    ends: &[&BeamEnd<S>],
+) -> String
+where
+    C: StickerCube<S, I, P>,
+{
+    const BEFORE: [usize; 5] = [3, 5, 10, 20, 40];
+    let solved = C::solved();
+    let amiss = |cube: &[u8; S]| groups.amiss(cube, &solved);
+    let all = |cube: &[u8; S]| amiss(cube).iter().map(|&(own, other)| own + other).sum::<usize>();
+    let failed: Vec<(&BeamTask<S>, &BeamEnd<S>)> =
+        tasks.iter().zip(ends.iter().copied()).filter(|(_, end)| end.solution.is_none()).collect();
+    let stopped = |stop: BeamStop| failed.iter().filter(|(_, end)| end.stop == stop).count();
+    let mut text = format!(
+        "   no solution for {} of {} cubes: the turns used up in {}, nothing new left in {}, the evaluations in {}\n",
+        failed.len(),
+        ends.len(),
+        stopped(BeamStop::Budget),
+        stopped(BeamStop::NothingNew),
+        stopped(BeamStop::Evaluations),
+    );
+    let bricks: usize = groups.groups.iter().map(|g| g.bricks.len()).sum();
+    text += &format!(
+        "   of {bricks} bricks amiss at their start: median {}\n",
+        spread(failed.iter().map(|(task, _)| all(&task.stickers)).collect())
+    );
+    // The paths that can end solved change the parities the task's cube shows.
+    let mut same = Vec::new();
+    let mut other = Vec::new();
+    for (task, end) in &failed {
+        let start = groups.parities(&task.stickers, &solved);
+        for (class, cube) in &end.nearest {
+            let parities = groups.parities(&cube.stickers, &solved);
+            assert_eq!(parities, start ^ class, "a path's class is its cube's parities");
+        }
+        same.extend(end.nearest.iter().find(|(class, _)| *class == start).map(|(_, cube)| *cube));
+        let others = end.nearest.iter().filter(|(class, _)| *class != start).map(|(_, cube)| *cube);
+        other.extend(others.min_by_key(|cube| cube.unlike));
+    }
+    let mut describe = |which: &str, nearest: &[Nearest<S>]| {
+        if nearest.is_empty() {
+            return;
+        }
+        text += &format!(
+            "   their nearest cube {which}: bricks amiss median {}, after turns median {}, stickers unlike median {}\n",
+            spread(nearest.iter().map(|n| all(&n.stickers)).collect()),
+            spread(nearest.iter().map(|n| n.turns).collect()),
+            spread(nearest.iter().map(|n| n.unlike).collect())
+        );
+        // What is amiss in each nearest cube, the commonest first: per group the bricks amiss,
+        // those that show their own colours another way round apart.
+        let mut kinds = BTreeMap::<String, usize>::new();
+        for cube in nearest {
+            let part = |(group, &(own, other)): (&PieceGroup, &(usize, usize))| {
+                let turned = if own > 0 { format!(", {own} of them turned in place") } else { String::new() };
+                (own + other > 0).then(|| format!("{} {}{turned}", own + other, group.name))
+            };
+            let kind: Vec<String> = groups.groups.iter().zip(&amiss(&cube.stickers)).filter_map(part).collect();
+            *kinds.entry(kind.join(" and ")).or_default() += 1;
+        }
+        let mut kinds: Vec<(String, usize)> = kinds.into_iter().collect();
+        kinds.sort_by_key(|(_, cubes)| std::cmp::Reverse(*cubes));
+        let kinds: Vec<String> = kinds.iter().take(10).map(|(kind, cubes)| format!("{cubes} × {kind}")).collect();
+        text += &format!("      amiss in them: {}\n", kinds.join(" · "));
+    };
+    describe("among the paths that can end solved", &same);
+    describe("among the other paths", &other);
+    let mut before: Vec<Vec<usize>> = vec![Vec::new(); BEFORE.len()];
+    for (task, end) in tasks.iter().zip(ends) {
+        let Some(solution) = &end.solution else { continue };
+        let turns = C::expand(solution);
+        let mut cube = task.stickers;
+        for (done, &turn) in turns.iter().enumerate() {
+            if let Some(k) = BEFORE.iter().position(|&k| k == turns.len() - done) {
+                before[k].push(all(&cube));
+            }
+            cube = C::turn(&cube, turn);
+        }
+    }
+    for (k, counts) in BEFORE.iter().zip(before) {
+        text += &format!("   solved cubes {k} turns before their end, bricks amiss: median {}\n", spread(counts));
+    }
+    text
+}
+
 /// The quarter turns of `solution`: its sequences turn by turn, without a turn beside its undoing.
 fn turn_count<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(solution: &[u8]) -> usize {
     shortened(&C::expand(solution)).len()
@@ -783,8 +1001,8 @@ fn turn_count<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: 
 /// often the turn that undoes it is the policy's first choice among the turns, that turn's
 /// cross-entropy among the turns, and what the policy gives the moves that are no turns. With
 /// `share` of the steps a sequence in place of a turn (as [`mcts::games::ncube::ScrambleWalks`]
-/// makes them), after a sequence also how often the one that undoes it is the first choice of
-/// all moves.
+/// makes them), after a sequence also how often the one that undoes it is the first choice
+/// among the sequences, and among all moves.
 fn walks_report<C, E, const S: usize, const I: usize, const P: usize>(
     net: &E,
     (walks, depth, share): (usize, usize, f64),
@@ -819,8 +1037,9 @@ where
         net.evaluate_batch(0, states, policies, values);
     }
     // Per five depths the sums: positions and squared value errors; after a turn positions, first
-    // choices, cross-entropy and the other moves' share; after a sequence positions and first choices.
-    let mut sums = vec![[0.0f64; 8]; depth.div_ceil(5)];
+    // choices, cross-entropy and the other moves' share; after a sequence positions and first
+    // choices among the sequences and among all moves.
+    let mut sums = vec![[0.0f64; 9]; depth.div_ceil(5)];
     for ((logits, value), &(undoing, turned)) in policies.iter().zip(&values).zip(&labels) {
         let log_sum = |logits: &[f32]| {
             let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -831,23 +1050,24 @@ where
         let added = if undoing < turns {
             let (among_turns, among_all) = (log_sum(&logits[..turns]), log_sum(logits));
             let (entropy, others) = (among_turns - f64::from(logits[undoing]), 1.0 - (among_turns - among_all).exp());
-            [1.0, error * error, 1.0, first(&logits[..turns]), entropy, others, 0.0, 0.0]
+            [1.0, error * error, 1.0, first(&logits[..turns]), entropy, others, 0.0, 0.0, 0.0]
         } else {
-            [1.0, error * error, 0.0, 0.0, 0.0, 0.0, 1.0, first(logits)]
+            [1.0, error * error, 0.0, 0.0, 0.0, 0.0, 1.0, first(&logits[turns..]), first(logits)]
         };
         let sum = &mut sums[(turned.min(depth) - 1) / 5];
         *sum = std::array::from_fn(|k| sum[k] + added[k]);
     }
     let with = if share > 0.0 { format!(", {:.0}% of the steps a sequence", 100.0 * share) } else { String::new() };
     println!("{walks} scrambles of single turns{with} · value scale {distance:?}");
-    let after = if share > 0.0 { " | after a sequence: undoes it" } else { "" };
+    let after = if share > 0.0 { " | undoes the last sequence: among sequences, among all" } else { "" };
     let turns = "undoes the last turn | cross-entropy among turns | given to other moves";
     println!("    depth | value error² | {turns}{after}");
-    let line = |name: String, rows: &[[f64; 8]]| {
-        let [n, error, after_turn, first, entropy, others, after_sequence, undone] =
+    let line = |name: String, rows: &[[f64; 9]]| {
+        let [n, error, after_turn, first, entropy, others, after_sequence, among, undone] =
             std::array::from_fn(|k| rows.iter().map(|row| row[k]).sum::<f64>());
         let (first, others, entropy) = (100.0 * first / after_turn, 100.0 * others / after_turn, entropy / after_turn);
-        let undone = format!(" | {:>27.1}%", 100.0 * undone / after_sequence.max(1.0));
+        let per = 100.0 / after_sequence.max(1.0);
+        let undone = format!(" | {:>40.1}% {:>9.1}%", among * per, undone * per);
         let undone = if share > 0.0 { undone } else { String::new() };
         println!("{name:>9} | {:>12.5} | {first:>19.1}% | {entropy:>25.3} | {others:>19.1}%{undone}", error / n);
     };

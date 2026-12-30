@@ -8,7 +8,9 @@
 #   Run it where the checkpoints are (on a pod: /workspace/mcts), in tmux. Options go to
 #   train_rubiks before the ones below and override them, e.g. `batch=512 minutes=2880`, or
 #   `init=scramble234.safetensors lr=0.0006 minutes=1100` for a new run from another's network,
-#   or `sequence_moves=1` for the 3x3x3 and the 4x4x4 with sequences of turns as moves too.
+#   or `sequence_moves=1` for the 3x3x3 and the 4x4x4 with sequences of turns as moves too
+#   (`2`: those chosen from where searches with single turns end; with `init=` of a network of
+#   single turns, whose outputs for the sequences start at zero).
 #
 # An iteration is 20000 steps, a few minutes; every 60 minutes of training an epoch ends with a
 # snapshot, the evaluation by MCTS and the benchmark of every size at widths 8 and 16.
@@ -38,7 +40,9 @@ fi
 set -m
 bench=""
 # The benchmark solves with the moves the network was trained with.
-[[ " $* " == *" sequence_moves=1 "* ]] && export SEQUENCE_MOVES=1
+for option in "$@"; do
+    [[ $option == sequence_moves=* ]] && export SEQUENCE_MOVES="${option#sequence_moves=}"
+done
 if [[ ${BENCH:-1} != 0 ]]; then
     cube-scramble-bench "$name" &
     bench=$!
