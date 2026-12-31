@@ -8,11 +8,15 @@
 # Usage: cube-scramble-bench [<name>] [once]     (default name: cube234s)
 #   once: the snapshots that are there now, then it ends.
 #   The cubes and limits are those of docs/playbooks/cube-ladder-plan.md: the 2x2x2 and 3x3x3
-#   rows of "The comparison", the 4x4x4 rows of section 14 (scrambled with its 18 free turns).
+#   rows of "The comparison", the 4x4x4 row of section 14 (scrambled with its 18 free turns),
+#   at three widths: full scrambles only, since cubes of 20 turns fail by their limit of 50
+#   turns alone and say nothing about a width (plan section 22).
 #   Wide beams rank by policy, which evaluates only the cubes a beam keeps: a snapshot costs
 #   about 50 million evaluations at most.
-#   SEQUENCE_MOVES=1 or 2 (cube-scramble sets it): the network has sequences of turns as moves on the
-#   3x3x3 and the 4x4x4. The cubes are the same, and limits and lengths count quarter turns.
+#   SEQUENCE_MOVES=1 or 2 (cube-scramble sets it): the network's cubes have sequences of turns as
+#   moves, those recorded in each snapshot. The cubes are the same, and limits and lengths count
+#   quarter turns.
+#   LARGEST_CUBE=5 (cube-scramble sets it): also the 5x5x5, 20 full scrambles at two widths.
 set -uo pipefail
 
 name="${1:-cube234s}"
@@ -37,12 +41,14 @@ while true; do
             echo "--- 3x3x3: 100 full scrambles, at most 40 moves"
             "$bench" cube=3 slices=1 "$moves" model="$model" scramble=100 cubes=100 budget_max=40 \
                 plan=beam:117,beam:117:policy,beam:1024:policy out="${out}_c3" | solved
-            echo "--- 4x4x4: 100 cubes of 20 turns"
-            "$bench" cube=4 slices=1 "$moves" model="$model" $free4 scramble=20 cubes=100 seed=2 \
-                plan=beam:2048:policy out="${out}_c4_20" | solved
             echo "--- 4x4x4: 40 full scrambles, at most 200 moves"
             "$bench" cube=4 slices=1 "$moves" model="$model" $free4 scramble=100 cubes=40 seed=2 budget_max=200 \
-                plan=beam:4096:policy out="${out}_c4" | solved
+                plan=beam:4096:policy,beam:1024:policy,beam:256:policy out="${out}_c4" | solved
+            if [[ ${LARGEST_CUBE:-4} -ge 5 ]]; then
+                echo "--- 5x5x5: 20 full scrambles, at most 400 moves"
+                "$bench" cube=5 "$moves" model="$model" scramble=100 cubes=20 seed=2 turn_limit=400 \
+                    plan=beam:1024:policy,beam:256:policy out="${out}_c5" | solved
+            fi
             echo "done $(date -u '+%F %T')"
         } >> "$mine" 2>&1
         cp "$mine" "$log.tmp" && mv -f "$log.tmp" "$log"

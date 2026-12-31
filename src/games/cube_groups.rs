@@ -195,7 +195,7 @@ impl PieceGroups {
         // Where every sticker goes: in each move, and in each turn of the whole cube.
         let moved = |mv: usize| {
             let mut to = vec![0; 6 * n * n];
-            tables.permutation(mv as u8).iter().enumerate().for_each(|(i, &from)| to[from as usize] = i as u16);
+            tables.permutation(mv).iter().enumerate().for_each(|(i, &from)| to[from as usize] = i as u16);
             to
         };
         let moves: Vec<Vec<u16>> = (0..tables.moves()).map(moved).collect();

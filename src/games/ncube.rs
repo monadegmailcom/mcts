@@ -23,12 +23,15 @@
 //! from `U`, `R` or `F`), each clockwise then counter-clockwise: move `m`'s inverse is `m ^ 1`.
 //!
 //! ### Sequences as moves
-//! A cube can have sequences of turns as moves of their own, beside its `6 n` turns: the
-//! commutators of two layer turns that change bricks of one piece group only
-//! ([`one_group_commutators`]; [`SequenceCube3`], [`SequenceCube4`]). They come in pairs like the
-//! turns, so move `m`'s inverse is `m ^ 1` there too. A sequence counts as its four turns
-//! wherever turns are counted ([`StickerCube::cost`]): in a scramble's depth, a game's budget
-//! and a solution's length.
+//! A cube can have sequences of turns as moves of their own, beside its `6 n` turns
+//! ([`SequenceCube3`] and the like): the sequences given to its size before its first use
+//! ([`set_sequences`]), each with its images under turning and mirroring the whole cube
+//! ([`images`]). Such a cube has room for [`SLOTTED_MOVES`] moves, of which the turns and the
+//! sequences it was given are moves ([`StickerCube::moves`]); a network has outputs for all of
+//! them and reads a sequence turn by turn, so that the same weights serve whatever sequences a
+//! cube has. They come in pairs like the turns, so move `m`'s inverse is `m ^ 1` there too. A
+//! sequence counts as its turns wherever turns are counted ([`StickerCube::cost`]): in a
+//! scramble's depth, a game's budget and a solution's length.
 //!
 //! ### Tidiness
 //! How much of a cube looks in order, without knowing how cubes are solved: two bricks side by
@@ -46,7 +49,7 @@ use std::sync::OnceLock;
 
 use rand::prelude::{Rng, RngExt, SmallRng};
 
-use super::cube_sequences::{Sequence, chosen_sequences, one_group_commutators};
+use super::cube_sequences::{Sequence, images};
 use crate::alphazero::AlphaZeroGame;
 use crate::game::{Game, GameRules, GameStatus, PlayerIndex};
 use crate::hyperparams::AlphaZeroHyperparams;
@@ -135,6 +138,8 @@ pub struct CubeTables {
     /// The moves of the layers that turn in every move set: all but those of the layers that
     /// never turn otherwise.
     pub free: Vec<u8>,
+    /// The quarter turns of every move.
+    costs: Vec<u8>,
     perms: Vec<Vec<u16>>,
     /// For every two bricks side by side, their stickers on each face both show, paired.
     neighbours: Vec<Vec<(u16, u16)>>,
@@ -142,9 +147,8 @@ pub struct CubeTables {
 
 impl CubeTables {
     fn new(n: usize, moves: usize) -> Self {
-        let turns = if move_sets(n)[2..].contains(&moves) { 6 * n } else { moves };
-        if turns < moves {
-            return Self::with_sequences(n, turns, moves);
+        if moves == SLOTTED_MOVES {
+            return Self::with_sequences(n);
         }
         // The layer of each axis that never turns: turning it is all others turning the other way.
         let fixed = |face: usize, depth: usize| if n % 2 == 1 { 2 * depth == n - 1 } else { depth == 0 && matches!(face, 1 | 2 | 5) };
@@ -176,25 +180,24 @@ impl CubeTables {
             perms.push(ccw);
         }
         let free = (0..layers.len()).filter(|&l| !fixed(layers[l].0, layers[l].1)).flat_map(|l| [2 * l as u8, 2 * l as u8 + 1]).collect();
-        Self { n, layers, sequences: Vec::new(), free, perms, neighbours: neighbours(n) }
+        let costs = vec![1; perms.len()];
+        Self { n, layers, sequences: Vec::new(), free, costs, perms, neighbours: neighbours(n) }
     }
 
-    /// The `n`-cube with `turns` turns and, after them, sequences of them as moves, `moves` in
-    /// all: its [`one_group_commutators`] or its [`chosen_sequences`], as `moves` says.
-    fn with_sequences(n: usize, turns: usize, moves: usize) -> Self {
-        let base = Self::with_moves(n, turns);
-        let commutators = moves == turns + sequence_moves(n);
-        let sequences = if commutators { one_group_commutators(base) } else { chosen_sequences(base) };
-        let seen = |sequence: &Sequence| sequence.turns.len() <= SEQUENCE_TURNS;
-        assert!(sequences.iter().all(seen), "a sequence of more turns than a network sees");
+    /// The `n`-cube with every layer turning and, after its turns, the sequences its size was
+    /// given as moves ([`set_sequences`]), each with its [`images`].
+    fn with_sequences(n: usize) -> Self {
+        let base = Self::with_moves(n, all_turns(n));
+        let sequences = sequences_of(base, sequences(n)).expect("sequences that were checked when given");
         let done = |sequence: &Sequence| {
             let start: Vec<u16> = (0..6 * n as u16 * n as u16).collect();
             let turned = |perm: Vec<u16>, &mv: &u8| base.perms[mv as usize].iter().map(|&i| perm[i as usize]).collect();
             sequence.moves.iter().fold(start, turned)
         };
         let perms: Vec<Vec<u16>> = base.perms.iter().cloned().chain(sequences.iter().map(done)).collect();
-        assert_eq!(perms.len(), moves, "the {n}-cube's sequences are not the {} of its move set", moves - turns);
-        Self { n, layers: base.layers.clone(), sequences, free: base.free.clone(), perms, neighbours: neighbours(n) }
+        let costs = base.costs.iter().copied().chain(sequences.iter().map(|sequence| sequence.moves.len() as u8)).collect();
+        let (layers, free) = (base.layers.clone(), base.free.clone());
+        Self { n, layers, sequences, free, costs, perms, neighbours: neighbours(n) }
     }
 
     /// The tables of the `n`-cube with [`move_count`]`(n)` moves, built on first use.
@@ -204,13 +207,14 @@ impl CubeTables {
 
     /// The tables of the `n`-cube with one of its [`move_sets`], built on first use.
     pub fn with_moves(n: usize, moves: usize) -> &'static Self {
-        type Sets = [OnceLock<CubeTables>; 4];
-        static TABLES: [Sets; MAX_SIZE + 1] = [const { [const { OnceLock::new() }; 4] }; MAX_SIZE + 1];
+        type Sets = [OnceLock<CubeTables>; 3];
+        static TABLES: [Sets; MAX_SIZE + 1] = [const { [const { OnceLock::new() }; 3] }; MAX_SIZE + 1];
         assert!((2..=MAX_SIZE).contains(&n), "cube size {n} not in 2..={MAX_SIZE}");
         let set = move_sets(n).iter().position(|&m| m == moves).unwrap_or_else(|| panic!("no {moves} moves on the {n}-cube"));
         TABLES[n][set].get_or_init(|| Self::new(n, moves))
     }
 
+    /// The cube's moves: its turns and the sequences it has, however much room it has for more.
     pub fn moves(&self) -> usize {
         self.perms.len()
     }
@@ -221,17 +225,17 @@ impl CubeTables {
     }
 
     /// The quarter turns of move `mv`: one, or those of its sequence.
-    pub fn cost(&self, mv: u8) -> usize {
-        if (mv as usize) < self.turns() { 1 } else { self.sequences[mv as usize - self.turns()].moves.len() }
+    pub fn cost(&self, mv: impl Into<usize>) -> usize {
+        usize::from(self.costs[mv.into()])
     }
 
     /// `moves` turn by turn: a sequence as its turns.
-    pub fn expand(&self, moves: &[u8]) -> Vec<u8> {
+    pub fn expand<M: Copy + Into<usize>>(&self, moves: &[M]) -> Vec<u8> {
         let mut turns = Vec::with_capacity(moves.len());
         for &mv in moves {
-            match (mv as usize).checked_sub(self.turns()) {
+            match mv.into().checked_sub(self.turns()) {
                 Some(sequence) => turns.extend(&self.sequences[sequence].moves),
-                None => turns.push(mv),
+                None => turns.push(mv.into() as u8),
             }
         }
         turns
@@ -255,26 +259,27 @@ impl CubeTables {
     }
 
     /// `stickers` after move `mv`.
-    pub fn turn<const S: usize>(&self, stickers: &[u8; S], mv: u8) -> [u8; S] {
-        let perm = &self.perms[mv as usize];
+    pub fn turn<const S: usize>(&self, stickers: &[u8; S], mv: impl Into<usize>) -> [u8; S] {
+        let perm = &self.perms[mv.into()];
         std::array::from_fn(|i| stickers[perm[i] as usize])
     }
 
     /// Move `mv` as a permutation of the stickers: sticker `i` of the turned cube is sticker
     /// `permutation[i]` of the cube before.
-    pub fn permutation(&self, mv: u8) -> &[u16] {
-        &self.perms[mv as usize]
+    pub fn permutation(&self, mv: impl Into<usize>) -> &[u16] {
+        &self.perms[mv.into()]
     }
 
     /// Move `mv` in notation: the layer's depth from its face (when not the face itself), the
     /// face, and `'` for counter-clockwise (`U`, `2R'`); a sequence as its turns in brackets
     /// (`(2U 2L 2U' 2L')`, read as the layers that turn).
-    pub fn move_name(&self, mv: u8) -> String {
-        if let Some(sequence) = (mv as usize).checked_sub(self.turns()) {
+    pub fn move_name(&self, mv: impl Into<usize>) -> String {
+        let mv: usize = mv.into();
+        if let Some(sequence) = mv.checked_sub(self.turns()) {
             let turns: Vec<String> = self.sequences[sequence].turns.iter().map(|&turn| self.move_name(turn)).collect();
             return format!("({})", turns.join(" "));
         }
-        let (face, depth) = self.layers[mv as usize / 2];
+        let (face, depth) = self.layers[mv / 2];
         let layer = if depth > 0 { (depth + 1).to_string() } else { String::new() };
         format!("{layer}{}{}", FACE_LETTERS[face], if mv % 2 == 1 { "'" } else { "" })
     }
@@ -349,7 +354,7 @@ pub const SEQUENCE_TURNS: usize = 10;
 pub const SEQUENCE_FEATURES: usize = SEQUENCE_TURNS * (POSITION_FEATURES + 2);
 
 impl CubeLayout {
-    /// The `n`-cube with `moves` moves, one of its [`move_sets`].
+    /// The `n`-cube with one of its [`move_sets`]: `moves` moves, or room for so many.
     pub fn new(n: usize, moves: usize) -> Self {
         let mut at = std::collections::BTreeMap::<[usize; 3], [i64; 6]>::new();
         for i in 0..6 * n * n {
@@ -408,10 +413,13 @@ impl CubeLayout {
 /// The next quarter turn of a scramble out of `moves`, after the turns `before` and then `last`:
 /// never the one that undoes `last`, nor a third turn of the same layer the same way (both lead
 /// to a cube that is nearer another way).
-pub fn scramble_turn(moves: &[u8], last: Option<u8>, before: Option<u8>, rng: &mut impl Rng) -> u8 {
+pub fn scramble_turn<M>(moves: &[M], last: Option<M>, before: Option<M>, rng: &mut impl Rng) -> M
+where
+    M: Copy + PartialEq + std::ops::BitXor<Output = M> + From<u8>,
+{
     loop {
-        let mv = moves[rng.random_range(0..moves.len() as u8) as usize];
-        if last != Some(mv ^ 1) && !(last == Some(mv) && before == Some(mv)) {
+        let mv = moves[rng.random_range(0..moves.len() as u16) as usize];
+        if last != Some(mv ^ M::from(1)) && !(last == Some(mv) && before == Some(mv)) {
             return mv;
         }
     }
@@ -422,8 +430,8 @@ pub fn scramble_turn(moves: &[u8], last: Option<u8>, before: Option<u8>, rng: &m
 struct Walk<const S: usize> {
     stickers: [u8; S],
     turns: usize,
-    last: Option<u8>,
-    before: Option<u8>,
+    last: Option<CubeMove>,
+    before: Option<CubeMove>,
 }
 
 /// Training positions from scrambles alone, without any search: cubes that walk away from
@@ -438,8 +446,8 @@ struct Walk<const S: usize> {
 /// is then the sequence that undoes it, and the walk is its turns deeper
 /// ([`StickerCube::cost`]).
 pub struct ScrambleWalks<C, const S: usize, const I: usize, const P: usize> {
-    moves: Vec<u8>,
-    sequences: Vec<u8>,
+    moves: Vec<CubeMove>,
+    sequences: Vec<CubeMove>,
     sequence_share: f64,
     depth: usize,
     distance: Distance,
@@ -450,7 +458,7 @@ pub struct ScrambleWalks<C, const S: usize, const I: usize, const P: usize> {
 impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> ScrambleWalks<C, S, I, P> {
     /// `cubes` walks of quarter turns out of `moves`, up to `depth` of them, valued by `distance`;
     /// begun at depths that `rng` spreads evenly, so that the first batches hold every depth too.
-    pub fn new(cubes: usize, moves: Vec<u8>, depth: usize, distance: Distance, rng: &mut impl Rng) -> Self {
+    pub fn new(cubes: usize, moves: Vec<CubeMove>, depth: usize, distance: Distance, rng: &mut impl Rng) -> Self {
         let depth = depth.max(1);
         let (sequences, sequence_share, cube) = (Vec::new(), 0.0, std::marker::PhantomData);
         let walks = Vec::with_capacity(cubes);
@@ -467,14 +475,14 @@ impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> Sc
 
     /// These walks with a `share` of their steps one of `sequences` (moves of the cube that are
     /// sequences of turns) in place of a turn.
-    pub fn with_sequences(mut self, sequences: Vec<u8>, share: f64) -> Self {
+    pub fn with_sequences(mut self, sequences: Vec<CubeMove>, share: f64) -> Self {
         self.sequence_share = if sequences.is_empty() { 0.0 } else { share.clamp(0.0, 1.0) };
         self.sequences = sequences;
         self
     }
 
     /// One more move of `walk`, from solved again after `depth` turns; returns the move.
-    fn turn(&self, walk: &mut Walk<S>, rng: &mut impl Rng) -> u8 {
+    fn turn(&self, walk: &mut Walk<S>, rng: &mut impl Rng) -> CubeMove {
         if walk.turns >= self.depth {
             *walk = Walk { stickers: C::solved(), turns: 0, last: None, before: None };
         }
@@ -513,7 +521,7 @@ where
 /// moves (move `m`'s inverse is `m ^ 1`), quarter turns first and after them the sequences of
 /// turns the cube has as moves, if any; and a one-hot input of `I` floats.
 pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
-    AlphaZeroGame<I, P, 1, Move = u8> + Copy + Send + Sync + 'static
+    AlphaZeroGame<I, P, 1, Move = CubeMove> + Copy + Send + Sync + 'static
 {
     /// Edge length: the cube is `SIZE`×`SIZE`×`SIZE`.
     const SIZE: usize;
@@ -522,13 +530,13 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
     fn solved() -> [u8; S];
 
     /// `stickers` after move `mv`.
-    fn turn(stickers: &[u8; S], mv: u8) -> [u8; S];
+    fn turn(stickers: &[u8; S], mv: CubeMove) -> [u8; S];
 
     /// Move `mv` in notation.
-    fn move_name(mv: u8) -> String;
+    fn move_name(mv: CubeMove) -> String;
 
     /// Moves in notation, separated by spaces.
-    fn parse_moves(text: &str) -> Result<Vec<u8>, String>;
+    fn parse_moves(text: &str) -> Result<Vec<CubeMove>, String>;
 
     /// The cube of `game`.
     fn stickers(game: &Game<Self, 1>) -> [u8; S];
@@ -560,6 +568,12 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
         std::array::from_fn(|i| (0..6).find(|&color| input[i * 6 + color] > 0.5).expect("one colour per sticker") as u8)
     }
 
+    /// How many moves the cube has: all `P`, unless it has room for more sequences than it was
+    /// given ([`SLOTTED_MOVES`]). Its moves are the first ones.
+    fn moves() -> usize {
+        P
+    }
+
     /// How many of the moves are single quarter turns: the first ones. The others are sequences
     /// of turns.
     fn turns() -> usize {
@@ -567,29 +581,29 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
     }
 
     /// The quarter turns of move `mv`: one, or those of its sequence.
-    fn cost(_mv: u8) -> usize {
+    fn cost(_mv: CubeMove) -> usize {
         1
     }
 
     /// `moves` turn by turn: a sequence as its turns.
-    fn expand(moves: &[u8]) -> Vec<u8> {
+    fn expand(moves: &[CubeMove]) -> Vec<CubeMove> {
         moves.to_vec()
     }
 
     /// The solved cube after `depth` random quarter turns, never undoing the last one nor turning
     /// one layer three times in a row (both shorter another way).
     fn scramble(depth: usize, rng: &mut impl Rng) -> [u8; S] {
-        Self::scramble_with(&(0..Self::turns() as u8).collect::<Vec<_>>(), depth, rng)
+        Self::scramble_with(&(0..Self::turns() as CubeMove).collect::<Vec<_>>(), depth, rng)
     }
 
     /// The moves of the layers that turn in every move set of the cube: all moves, unless the
     /// cube also turns the layers that otherwise never turn (see [`move_sets`]).
-    fn free_moves() -> Vec<u8> {
-        (0..P as u8).collect()
+    fn free_moves() -> Vec<CubeMove> {
+        (0..P as CubeMove).collect()
     }
 
     /// As [`Self::scramble`], with quarter turns out of `moves`.
-    fn scramble_with(moves: &[u8], depth: usize, rng: &mut impl Rng) -> [u8; S] {
+    fn scramble_with(moves: &[CubeMove], depth: usize, rng: &mut impl Rng) -> [u8; S] {
         let (mut stickers, mut last, mut before) = (Self::solved(), None, None);
         for _ in 0..depth {
             let mv = scramble_turn(moves, last, before, rng);
@@ -600,7 +614,7 @@ pub trait StickerCube<const S: usize, const I: usize, const P: usize>:
     }
 
     /// `moves` in notation, separated by spaces.
-    fn format_moves(moves: &[u8]) -> String {
+    fn format_moves(moves: &[CubeMove]) -> String {
         moves.iter().map(|&mv| Self::move_name(mv)).collect::<Vec<_>>().join(" ")
     }
 }
@@ -645,7 +659,7 @@ impl<const S: usize> CubeViews<S> {
         assert_eq!(turns.len(), Self::COUNT, "a cube turns 24 ways");
         // The two bytes of a sticker's number as colours: a sticker that stays keeps both.
         let ids = [0, 8].map(|shift| std::array::from_fn::<u8, S, _>(|i| (i >> shift) as u8));
-        let stays = |i: usize| ids.iter().all(|ids| (0..P as u8).all(|mv| C::turn(ids, mv)[i] == ids[i]));
+        let stays = |i: usize| ids.iter().all(|ids| (0..C::moves() as CubeMove).all(|mv| C::turn(ids, mv)[i] == ids[i]));
         let held = (0..S).filter(|&i| stays(i)).collect();
         Self { turns, held, solved: C::solved() }
     }
@@ -671,14 +685,14 @@ impl<const S: usize> CubeViews<S> {
         &self,
         view: usize,
         stickers: &[u8; S],
-        solution: &[u8],
-    ) -> Vec<u8> {
+        solution: &[CubeMove],
+    ) -> Vec<CubeMove> {
         let (mut cube, mut seen) = (*stickers, self.apply(view, stickers));
         let mut moves = Vec::with_capacity(solution.len());
         for &mv in solution {
             seen = C::turn(&seen, mv);
-            let shown = |own: &u8| self.apply(view, &C::turn(&cube, *own)) == seen;
-            let own = (0..P as u8).find(shown).expect("a turn of a view is a turn of the cube");
+            let shown = |own: &CubeMove| self.apply(view, &C::turn(&cube, *own)) == seen;
+            let own = (0..C::moves() as CubeMove).find(shown).expect("a turn of a view is a turn of the cube");
             cube = C::turn(&cube, own);
             moves.push(own);
         }
@@ -705,7 +719,12 @@ pub fn cube2_distances() -> std::collections::HashMap<[u8; 24], u8> {
 }
 
 /// No move played yet.
-pub const NO_MOVE: u8 = u8::MAX;
+pub const NO_MOVE: CubeMove = CubeMove::MAX;
+
+/// A cube's move: a quarter turn of a layer or a sequence of them, by its number (see
+/// [`StickerCube`]). Two bytes, so that a cube can have more sequences as moves than one byte
+/// counts.
+pub type CubeMove = u16;
 
 /// A position of the `N`-cube: its stickers, the moves left, the last move (not undone next), and
 /// whether the game is a tidy-up game ([`StickerCube::tidy_game`]).
@@ -713,39 +732,82 @@ pub const NO_MOVE: u8 = u8::MAX;
 pub struct NCubeState<const S: usize> {
     pub stickers: [u8; S],
     pub remaining_steps: u16,
-    pub last_move: u8,
+    pub last_move: CubeMove,
     pub tidy: bool,
 }
 
-/// The sequences of turns the `n`-cube can have as moves beside its `6 n` turns: the number of
-/// its [`one_group_commutators`], where a cube type with them exists.
-pub const fn sequence_moves(n: usize) -> usize {
-    match n {
-        3 => 104,
-        4 => 96,
-        _ => 0,
-    }
-}
+/// The moves a cube with sequences as moves has room for, at every size: its turns and up to
+/// `SLOTTED_MOVES - 6 n` sequences, their images counted (up to 96 a sequence). A network's
+/// weights do not depend on it, so it may grow when a cube needs more; every position's policy
+/// has so many numbers.
+pub const SLOTTED_MOVES: usize = 512;
 
-/// As [`sequence_moves`], of the `n`-cube's [`chosen_sequences`].
-pub const fn chosen_moves(n: usize) -> usize {
-    match n {
-        3 => 24 + 96,
-        4 => sequence_moves(n) + 48,
-        _ => 0,
-    }
+/// The turns of the `n`-cube whose every layer turns: `6 n`, on the 2×2×2 the six it has.
+pub const fn all_turns(n: usize) -> usize {
+    if n == 2 { 6 } else { 6 * n }
 }
 
 /// The numbers of moves the `n`-cube can have, the usual one first: `6 n` with every layer
 /// turning, `6 (n - 1)` without the layers that never turn (see the module's notes on moves),
-/// and every layer turning together with its [`sequence_moves`] or its [`chosen_moves`].
-pub const fn move_sets(n: usize) -> [usize; 4] {
+/// and every layer turning with room for sequences as moves ([`SLOTTED_MOVES`]).
+pub const fn move_sets(n: usize) -> [usize; 3] {
     let (free, all) = (6 * (n - 1), 6 * n);
     match n {
-        2 => [free, free, free, free],
-        3 => [free, all, all + sequence_moves(n), all + chosen_moves(n)],
-        _ => [all, free, all + sequence_moves(n), all + chosen_moves(n)],
+        2 => [free, free, free],
+        3 => [free, all, SLOTTED_MOVES],
+        _ => [all, free, SLOTTED_MOVES],
     }
+}
+
+/// The sequences each cube size has as moves where it has room for them, as given.
+static SEQUENCES: [OnceLock<Vec<String>>; MAX_SIZE + 1] = [const { OnceLock::new() }; MAX_SIZE + 1];
+
+/// `words` (sequences in notation, as the layers that turn) with their [`images`], as moves of
+/// the cube of `base` after its turns; an error if one is no sequence of its turns, has more
+/// turns than a network sees ([`SEQUENCE_TURNS`]) or they do not fit the cube's room.
+fn sequences_of(base: &CubeTables, words: &[String]) -> Result<Vec<Sequence>, String> {
+    let mut sequences = Vec::new();
+    for word in words {
+        let turns = base.parse(word)?.len();
+        if turns > SEQUENCE_TURNS {
+            return Err(format!("{word}: {turns} turns, a sequence that is a move has at most {SEQUENCE_TURNS}"));
+        }
+        if base.n == 2 {
+            return Err(format!("{word}: the {n}x{n}x{n} has no sequences as moves", n = base.n));
+        }
+        sequences.extend(images(base, word));
+    }
+    let room = SLOTTED_MOVES - base.moves();
+    if sequences.len() > room {
+        return Err(format!("{} sequences with their images, the {n}x{n}x{n} has room for {room}", sequences.len(), n = base.n));
+    }
+    Ok(sequences)
+}
+
+/// Gives the `n`-cube with room for sequences ([`SLOTTED_MOVES`]) its sequences: `words` in
+/// notation, as the layers that turn, each a move together with its [`images`], in this order
+/// after the turns. Once per process and before the cube's first use, since everything made
+/// for a cube counts on its moves; giving the same again changes nothing.
+pub fn set_sequences(n: usize, words: Vec<String>) -> Result<(), String> {
+    assert!((2..=MAX_SIZE).contains(&n), "cube size {n} not in 2..={MAX_SIZE}");
+    sequences_of(CubeTables::with_moves(n, all_turns(n)), &words)?;
+    let given = SEQUENCES[n].get_or_init(|| words.clone());
+    if *given == words { Ok(()) } else { Err(format!("the {n}x{n}x{n} already has other sequences: {given:?}")) }
+}
+
+/// For tests: the cubes with room for sequences have the ones chosen by hand
+/// ([`chosen_words`](super::cube_sequences::chosen_words)), in every test of the process.
+#[cfg(test)]
+pub(crate) fn with_chosen_sequences() {
+    for n in [3, 4] {
+        set_sequences(n, super::cube_sequences::chosen_words(n)).expect("sequences of the cube");
+    }
+}
+
+/// The sequences the `n`-cube with room for them has as moves: those it was given
+/// ([`set_sequences`]), none otherwise.
+pub fn sequences(n: usize) -> &'static [String] {
+    SEQUENCES[n].get_or_init(Vec::new)
 }
 
 /// The usual number of moves of the `n`-cube.
@@ -765,20 +827,18 @@ pub type Cube4 = NCube<4, 96, 576, 24>;
 /// The 4×4×4 without the turns of its `D`, `L` and `B` faces.
 pub type FreeCube4 = NCube<4, 96, 576, 18>;
 pub type Cube5 = NCube<5, 150, 900, 30>;
-/// The 3×3×3 of [`SliceCube3`] with its 104 [`one_group_commutators`] as moves too.
-pub type SequenceCube3 = NCube<3, 54, 324, 122>;
-/// The 4×4×4 with its 96 [`one_group_commutators`] as moves too.
-pub type SequenceCube4 = NCube<4, 96, 576, 120>;
-/// The 3×3×3 of [`SliceCube3`] with its 120 [`chosen_sequences`] as moves too.
-pub type ChosenCube3 = NCube<3, 54, 324, 138>;
-/// The 4×4×4 with its 144 [`chosen_sequences`] as moves too.
-pub type ChosenCube4 = NCube<4, 96, 576, 168>;
+/// The 3×3×3 of [`SliceCube3`] with room for sequences as moves ([`set_sequences`]).
+pub type SequenceCube3 = NCube<3, 54, 324, SLOTTED_MOVES>;
+/// The 4×4×4 with room for sequences as moves.
+pub type SequenceCube4 = NCube<4, 96, 576, SLOTTED_MOVES>;
+/// The 5×5×5 with room for sequences as moves.
+pub type SequenceCube5 = NCube<5, 150, 900, SLOTTED_MOVES>;
 
 impl<const N: usize, const S: usize, const I: usize, const P: usize> NCube<N, S, I, P> {
     const SIZES_MATCH: () = {
         assert!(S == 6 * N * N && I == 6 * S);
         let sets = move_sets(N);
-        assert!((P == sets[0] || P == sets[1] || P == sets[2] || P == sets[3]) && P < NO_MOVE as usize);
+        assert!((P == sets[0] || P == sets[1] || P == sets[2]) && P < NO_MOVE as usize);
     };
 
     fn tables() -> &'static CubeTables {
@@ -790,19 +850,22 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize> NCube<N, S,
 /// Legal moves: all but the inverse of the last one and those that take more turns than are
 /// left, none once solved or out of moves.
 pub struct NCubeMoves {
-    next: u8,
-    end: u8,
-    skip: u8,
+    next: CubeMove,
+    end: CubeMove,
+    skip: CubeMove,
+    /// The turns left, and what each move takes.
+    left: u16,
+    costs: &'static [u8],
 }
 
 impl Iterator for NCubeMoves {
-    type Item = u8;
+    type Item = CubeMove;
 
-    fn next(&mut self) -> Option<u8> {
+    fn next(&mut self) -> Option<CubeMove> {
         while self.next < self.end {
             let mv = self.next;
             self.next += 1;
-            if mv != self.skip {
+            if mv != self.skip && u16::from(self.costs[mv as usize]) <= self.left {
                 return Some(mv);
             }
         }
@@ -811,20 +874,19 @@ impl Iterator for NCubeMoves {
 }
 
 impl<const N: usize, const S: usize, const I: usize, const P: usize> GameRules<1> for NCube<N, S, I, P> {
-    type Move = u8;
+    type Move = CubeMove;
     type State = NCubeState<S>;
     type MoveIter<'a> = NCubeMoves;
 
     fn valid_moves(state: &Self::State, _player: PlayerIndex<1>) -> NCubeMoves {
         let over = state.remaining_steps == 0 || state.stickers == Self::solved();
         let skip = if state.last_move == NO_MOVE { NO_MOVE } else { state.last_move ^ 1 };
-        // The sequences come after the turns and take the same number of turns each.
-        let fits = |mv: usize| Self::cost(mv as u8) <= state.remaining_steps as usize;
-        let end = if over { 0 } else if fits(P - 1) { P } else { Self::turns() };
-        NCubeMoves { next: 0, end: end as u8, skip }
+        let tables = Self::tables();
+        let end = if over { 0 } else { tables.moves() };
+        NCubeMoves { next: 0, end: end as CubeMove, skip, left: state.remaining_steps, costs: &tables.costs }
     }
 
-    fn apply(state: &Self::State, _player: PlayerIndex<1>, mv: u8) -> Self::State {
+    fn apply(state: &Self::State, _player: PlayerIndex<1>, mv: CubeMove) -> Self::State {
         let turns = Self::cost(mv) as u16;
         assert!(state.remaining_steps >= turns, "not enough moves left");
         NCubeState {
@@ -851,9 +913,9 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize> GameRules<1
 }
 
 impl<const N: usize, const S: usize, const I: usize, const P: usize> AlphaZeroGame<I, P, 1> for NCube<N, S, I, P> {
-    const SENTINEL_MOVE: u8 = NO_MOVE;
+    const SENTINEL_MOVE: CubeMove = NO_MOVE;
 
-    fn move_to_policy_index(mv: u8) -> usize {
+    fn move_to_policy_index(mv: CubeMove) -> usize {
         mv as usize
     }
 
@@ -888,7 +950,7 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize> StickerCube
         std::array::from_fn(|i| (i / (N * N)) as u8)
     }
 
-    fn turn(stickers: &[u8; S], mv: u8) -> [u8; S] {
+    fn turn(stickers: &[u8; S], mv: CubeMove) -> [u8; S] {
         Self::tables().turn(stickers, mv)
     }
 
@@ -899,28 +961,32 @@ impl<const N: usize, const S: usize, const I: usize, const P: usize> StickerCube
         }
     }
 
+    fn moves() -> usize {
+        Self::tables().moves()
+    }
+
     fn turns() -> usize {
         Self::tables().turns()
     }
 
-    fn cost(mv: u8) -> usize {
+    fn cost(mv: CubeMove) -> usize {
         Self::tables().cost(mv)
     }
 
-    fn expand(moves: &[u8]) -> Vec<u8> {
-        Self::tables().expand(moves)
+    fn expand(moves: &[CubeMove]) -> Vec<CubeMove> {
+        Self::tables().expand(moves).into_iter().map(CubeMove::from).collect()
     }
 
-    fn move_name(mv: u8) -> String {
+    fn move_name(mv: CubeMove) -> String {
         Self::tables().move_name(mv)
     }
 
-    fn parse_moves(text: &str) -> Result<Vec<u8>, String> {
-        Self::tables().parse(text)
+    fn parse_moves(text: &str) -> Result<Vec<CubeMove>, String> {
+        Ok(Self::tables().parse(text)?.into_iter().map(CubeMove::from).collect())
     }
 
-    fn free_moves() -> Vec<u8> {
-        Self::tables().free.clone()
+    fn free_moves() -> Vec<CubeMove> {
+        Self::tables().free.iter().map(|&mv| CubeMove::from(mv)).collect()
     }
 
     fn stickers(game: &Game<Self, 1>) -> [u8; S] {
@@ -970,7 +1036,7 @@ mod tests {
         let tables = CubeTables::get(3);
         assert_eq!(tables.moves(), 12);
         let identity: [u8; NUM_STICKERS] = std::array::from_fn(|i| i as u8);
-        for mv in 0..12u8 {
+        for mv in 0..12 as CubeMove {
             assert_eq!(tables.turn(&identity, mv), apply_move_stickers(&identity, mv), "move {mv}");
             assert_eq!(tables.move_name(mv), MOVE_NAMES[mv as usize]);
         }
@@ -1080,7 +1146,7 @@ mod tests {
     fn views_solve_the_cube<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>() {
         let views = CubeViews::<S>::new::<C, I, P>();
         let mut rng = SmallRng::seed_from_u64(5);
-        let scramble: Vec<u8> = (0..30).map(|_| rng.random_range(0..P as u8)).collect();
+        let scramble: Vec<CubeMove> = (0..30).map(|_| rng.random_range(0..P as CubeMove)).collect();
         let cube = scramble.iter().fold(C::solved(), |cube, &mv| C::turn(&cube, mv));
         let seen: Vec<[u8; S]> = (0..CubeViews::<S>::COUNT).map(|view| views.apply(view, &cube)).collect();
         assert_eq!(seen[0], cube);
@@ -1092,7 +1158,7 @@ mod tests {
             for &mv in scramble.iter().rev() {
                 own = C::turn(&own, mv ^ 1);
                 let next = views.apply(view, &own);
-                solution.push((0..P as u8).find(|&m| C::turn(&shown, m) == next).expect("one turn of the view"));
+                solution.push((0..P as CubeMove).find(|&m| C::turn(&shown, m) == next).expect("one turn of the view"));
                 shown = next;
             }
             assert_eq!(shown, C::solved());
@@ -1159,11 +1225,11 @@ mod tests {
     fn middle_layers_of_the_three_by_three_turn_as_on_bigger_cubes() {
         let (faces, slices) = (CubeTables::get(3), CubeTables::with_moves(3, 18));
         let solved = SliceCube3::solved();
-        for mv in 0..12 {
+        for mv in 0..12u8 {
             let same = slices.parse(&faces.move_name(mv)).unwrap()[0];
             assert_eq!(slices.perms[same as usize], faces.perms[mv as usize]);
         }
-        let after = |text: &str| slices.parse(text).unwrap().iter().fold(solved, |cube, &mv| SliceCube3::turn(&cube, mv));
+        let after = |text: &str| slices.parse(text).unwrap().iter().fold(solved, |cube, &mv| SliceCube3::turn(&cube, mv.into()));
         for (slice, turns) in [("2U", "U' D"), ("2R", "R' L"), ("2F'", "F B'")] {
             assert_eq!(after(slice), after(turns), "{slice}");
         }
@@ -1238,13 +1304,13 @@ mod tests {
             for (i, (cube, policy)) in now.iter().zip(batch.policies.chunks_exact(24)).enumerate() {
                 let back: Vec<usize> = (0..24).filter(|&mv| policy[mv] > 0.0).collect();
                 assert_eq!((back.len(), policy[back[0]]), (1, 1.0), "one move is the target");
-                assert!(moves.contains(&(back[0] as u8 ^ 1)), "the last turn was one of the scramble's");
+                assert!(moves.contains(&(back[0] as CubeMove ^ 1)), "the last turn was one of the scramble's");
                 let depth = distance.moves(batch.values[i]).round() as usize;
                 assert!((1..=DEPTH).contains(&depth), "depth {depth}");
                 depths[i][depth] += 1;
                 // The target leads to the cube of the turn before: the solved one after a new start.
                 let from = if depth == 1 { Cube4::solved() } else { before[i] };
-                assert_eq!(Cube4::turn(cube, back[0] as u8), from, "cube {i} at depth {depth}");
+                assert_eq!(Cube4::turn(cube, back[0] as CubeMove), from, "cube {i} at depth {depth}");
             }
             before = now;
         }
@@ -1258,10 +1324,10 @@ mod tests {
             C: StickerCube<S, I, P>,
         {
             let mut rng = SmallRng::seed_from_u64(5);
-            let turns = C::turns();
-            assert_eq!((turns, P - turns), (6 * C::SIZE, sequences));
+            let (turns, all) = (C::turns(), C::moves());
+            assert_eq!((turns, all - turns), (6 * C::SIZE, sequences));
             let cube = C::scramble(20, &mut rng);
-            for mv in 0..P as u8 {
+            for mv in 0..all as CubeMove {
                 assert_eq!(C::turn(&C::turn(&cube, mv), mv ^ 1), cube, "move {mv} and its undoing");
                 let turned = C::expand(&[mv]).iter().fold(cube, |cube, &turn| C::turn(&cube, turn));
                 assert_eq!((turned, C::expand(&[mv]).len()), (C::turn(&cube, mv), C::cost(mv)));
@@ -1270,22 +1336,26 @@ mod tests {
             }
             // Every view of the cube has the same moves.
             let views = CubeViews::<S>::new::<C, I, P>();
-            let moves: Vec<u8> = (0..P as u8).collect();
+            let moves: Vec<CubeMove> = (0..all as CubeMove).collect();
             for view in 0..CubeViews::<S>::COUNT {
-                assert_eq!(views.solution::<C, I, P>(view, &cube, &moves).len(), P);
+                assert_eq!(views.solution::<C, I, P>(view, &cube, &moves).len(), all);
             }
         }
-        check::<SequenceCube3, 54, 324, 122>(104, &[(0, 4)]);
-        check::<SequenceCube4, 96, 576, 120>(96, &[(0, 4)]);
-        check::<ChosenCube3, 54, 324, 138>(120, &[(24, 8), (0, 10)]);
-        check::<ChosenCube4, 96, 576, 168>(144, &[(96, 10), (0, 4)]);
+        with_chosen_sequences();
+        check::<SequenceCube3, 54, 324, SLOTTED_MOVES>(120, &[(24, 8), (0, 10)]);
+        check::<SequenceCube4, 96, 576, SLOTTED_MOVES>(144, &[(96, 10), (0, 4)]);
+        // The 2x2x2 takes none, and no size takes more than a network sees or the cube has room for.
+        assert!(set_sequences(2, vec!["U R U' R'".into()]).is_err());
+        assert!(set_sequences(5, vec!["U R U' R' U R U' R' U R U' R'".into()]).is_err());
+        assert!(set_sequences(4, vec!["U".into()]).is_err(), "the 4x4x4 has its sequences");
         // Scrambled with turns only: the same cubes as without the sequences.
         let rng = || SmallRng::seed_from_u64(1);
         assert_eq!(SequenceCube3::scramble(100, &mut rng()), SliceCube3::scramble(100, &mut rng()));
         assert_eq!(SequenceCube4::scramble(100, &mut rng()), Cube4::scramble(100, &mut rng()));
         assert_eq!(SequenceCube4::move_name(24), "(2U 2L 2U' 2L')");
-        assert_eq!(ChosenCube4::move_name(24 + 96), "(U F L F' 2L' F L' F' 2L U')");
-        // A game spends a sequence's turns, and offers none it has no turns left for.
+        assert_eq!(SequenceCube4::move_name(24 + 96), "(U F L F' 2L' F L' F' 2L U')");
+        // A game spends a sequence's turns, and offers none it has no turns left for: with five
+        // left the turns and the sequences of four, not those of ten.
         let stickers = SequenceCube4::scramble(20, &mut SmallRng::seed_from_u64(5));
         let state = NCubeState { stickers, remaining_steps: 5, last_move: NO_MOVE, tidy: false };
         assert_eq!(SequenceCube4::valid_moves(&state, PlayerIndex::P0).count(), 120);
@@ -1296,10 +1366,11 @@ mod tests {
     #[test]
     fn scramble_walks_with_sequences_label_the_undoing_move_and_count_turns() {
         const DEPTH: usize = 12;
+        with_chosen_sequences();
         let (distance, mut rng) = (Distance::Discount(0.9), SmallRng::seed_from_u64(9));
-        let turns = SequenceCube4::turns() as u8;
+        let turns = SequenceCube4::turns() as CubeMove;
         let moves = (0..turns).collect();
-        let walks = ScrambleWalks::<SequenceCube4, 96, 576, 120>::new(64, moves, DEPTH, distance, &mut rng);
+        let walks = ScrambleWalks::<SequenceCube4, 96, 576, SLOTTED_MOVES>::new(64, moves, DEPTH, distance, &mut rng);
         let mut walks = walks.with_sequences((turns..120).collect(), 0.3);
         let mut batch = FlatBatch::default();
         let (mut sequences, mut positions, mut before) = (0, 0, Vec::new());
@@ -1307,17 +1378,17 @@ mod tests {
             walks.fill(&mut batch, &mut rng);
             let states = batch.states.as_chunks::<576>().0;
             let now: Vec<[u8; 96]> = states.iter().map(SequenceCube4::decode_stickers).collect();
-            for (i, (cube, policy)) in now.iter().zip(batch.policies.chunks_exact(120)).enumerate() {
-                let back: Vec<usize> = (0..120).filter(|&mv| policy[mv] > 0.0).collect();
+            for (i, (cube, policy)) in now.iter().zip(batch.policies.chunks_exact(SLOTTED_MOVES)).enumerate() {
+                let back: Vec<usize> = (0..SLOTTED_MOVES).filter(|&mv| policy[mv] > 0.0).collect();
                 assert_eq!((back.len(), policy[back[0]]), (1, 1.0), "one move is the target");
                 // The value is that of the walk's quarter turns: a sequence counts as its four.
                 let depth = distance.moves(batch.values[i]).round() as usize;
-                let cost = SequenceCube4::cost(back[0] as u8);
+                let cost = SequenceCube4::cost(back[0] as CubeMove);
                 assert!((cost..DEPTH + 4).contains(&depth), "depth {depth}");
                 // The target leads to the cube of the move before: the solved one after a new start.
                 if let Some(before) = before.get(i) {
                     let from = if depth == cost { SequenceCube4::solved() } else { *before };
-                    assert_eq!(SequenceCube4::turn(cube, back[0] as u8), from, "cube {i} at depth {depth}");
+                    assert_eq!(SequenceCube4::turn(cube, back[0] as CubeMove), from, "cube {i} at depth {depth}");
                 }
                 sequences += usize::from(cost > 1);
                 positions += 1;

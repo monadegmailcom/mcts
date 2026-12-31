@@ -32,6 +32,8 @@ ROWS = [
     ("c3", "beam:1024:policy", "3×3×3 width 1024 by policy"),
     ("c4_20", "beam:2048:policy", "4×4×4 20 turns, width 2048"),
     ("c4", "beam:4096:policy", "4×4×4 full, width 4096"),
+    ("c4", "beam:1024:policy", "4×4×4 full, width 1024"),
+    ("c4", "beam:256:policy", "4×4×4 full, width 256"),
 ]
 
 

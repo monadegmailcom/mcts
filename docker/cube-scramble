@@ -8,9 +8,11 @@
 #   Run it where the checkpoints are (on a pod: /workspace/mcts), in tmux. Options go to
 #   train_rubiks before the ones below and override them, e.g. `batch=512 minutes=2880`, or
 #   `init=scramble234.safetensors lr=0.0006 minutes=1100` for a new run from another's network,
-#   or `sequence_moves=1` for the 3x3x3 and the 4x4x4 with sequences of turns as moves too
-#   (`2`: those chosen from where searches with single turns end; with `init=` of a network of
-#   single turns, whose outputs for the sequences start at zero).
+#   or `sequence_moves=1` for the cubes from the 3x3x3 on with sequences of turns as moves too:
+#   those of the network the run starts from (`2`: a network from before they were recorded has
+#   the ones chosen by hand), and with `grow=1` those the run finds its cubes lack, at every
+#   epoch's end (see train_rubiks). A run that gave a cube a new move goes on by itself.
+#   For the 5x5x5 as well: `cube=5 mix=2:0.05,3:0.15,4:0.3` (the shares of the smaller cubes).
 #
 # An iteration is 20000 steps, a few minutes; every 60 minutes of training an epoch ends with a
 # snapshot, the evaluation by MCTS and the benchmark of every size at widths 8 and 16.
@@ -42,19 +44,25 @@ bench=""
 # The benchmark solves with the moves the network was trained with.
 for option in "$@"; do
     [[ $option == sequence_moves=* ]] && export SEQUENCE_MOVES="${option#sequence_moves=}"
+    [[ $option == cube=* ]] && export LARGEST_CUBE="${option#cube=}"
 done
 if [[ ${BENCH:-1} != 0 ]]; then
     cube-scramble-bench "$name" &
     bench=$!
 fi
-"${TRAIN_RUBIKS:-train_rubiks}" "$@" cube=4 slices=1 net=bricks free_scrambles=0 mix=2:0.05,3:0.3 \
-    games=0 beam_ratio=0 eval_every=0 scramble=20000 scramble_depth=2:14,3:30,4:50 discount=4:0.955 \
-    batch=2048 lr=0.001 lr_end=0.0001 warmup=1000 minutes=1440 epoch=60 save="$name" &
-fit=$!
-end() { kill -TERM -- "-$1" 2> /dev/null || true; }
-trap 'end "$fit"; [[ -n $bench ]] && end "$bench"; exit 143' TERM INT
-status=0
-wait "$fit" || status=$?
+fit=""
+end() { [[ -z $1 ]] || kill -TERM -- "-$1" 2> /dev/null || true; }
+trap 'end "$fit"; end "$bench"; exit 143' TERM INT
+# Exit status 75: a cube got a new move, and the same command goes on with it.
+status=75
+while [[ $status == 75 ]]; do
+    "${TRAIN_RUBIKS:-train_rubiks}" "$@" cube=4 slices=1 net=bricks free_scrambles=0 mix=2:0.05,3:0.3 \
+        games=0 beam_ratio=0 eval_every=0 scramble=20000 scramble_depth=2:14,3:30,4:50,5:60 discount=4:0.955,5:0.96 \
+        batch=2048 lr=0.001 lr_end=0.0001 warmup=1000 minutes=1440 epoch=60 save="$name" &
+    fit=$!
+    status=0
+    wait "$fit" || status=$?
+done
 # The snapshots the benchmark has not reached yet, the last one among them.
 if [[ -n $bench ]]; then
     end "$bench"

@@ -3338,3 +3338,152 @@ word, and the move count of the cube types. Kickstart from `scramble234`: the lo
 strict (`vs.load`), so the outputs for sequences have to be allowed to be missing
 (`load_partial`); they start at zero.
 
+**The run `chosen234`** (Dec 31, 00:50): on the machine of `seq234`, which was stopped after 7
+hours (420 training minutes; its files stay). The machine built the pushed branch itself
+(docs/vertex-ai.md, "New code on a running machine"), no new image. Entry: `cube-scramble
+chosen234 sequence_moves=2 init=scramble234.safetensors lr=0.0005 minutes=720
+bench_ranking=policy eval_games=8`, 147k positions per second. Settings that are choices:
+the learning rate falls from 0.0005 to 0.0001 over 12 hours (the reference ended at 0.0001);
+15% of a scramble's steps are sequences (`sequence_share`), drawn evenly over the copies, so
+the sequence with fewer copies is drawn less. To compare with: the deployed network itself
+and `seq234` at equal hours.
+
+**Watched from the Pi (Dec 31, from 01:20):** the Pi's Claude session checks in hourly, from
+the bucket alone (`experiments/vertex_report.py`, no build and no GPU). Its guide is
+`~/chosen234/GUIDE.md` on the Pi, its log `~/chosen234/checkins.md`, copied to
+`gs://rosi-487402-mcts/runner-seq234/pi-checkins.md`. It may halve the learning rate on
+rising losses, shift the sizes' shares if a small size falls, and once raise `sequence_share`
+to 0.25 if the 4×4×4 does not take up its sequences; it creates no job and proposes the rest.
+The measurements that need the Mac (losses on equal scrambles, equal solving time) are still
+to do.
+
+### `chosen234` on full 4×4×4 scrambles at narrow widths (Dec 31, hour 8)
+
+On Vertex the run solves 40 of 40 full scrambles at width 4096 from its first hour on (the
+deployed network: 5 of 40), in about 230 thousand evaluations per cube against 761 thousand.
+The row "4×4×4 of 20 turns, width 2048" stays at about 76 of 100 for another reason: those
+cubes have a limit of 50 turns, and all 24 failures are searches that used them up. The row
+says nothing about a width, so the benchmark now solves full scrambles at widths 4096, 1024
+and 256 in its place (`docker/cube-scramble-bench`, for runs from now on).
+
+Hour-8 network on the Mac, beam by policy, full scrambles, at most 200 turns:
+
+| Width | The usual 40 cubes | 100 other cubes (seed 5) | Mean turns | Thousand evaluations per cube | Seconds per cube (Mac) |
+|---|---|---|---|---|---|
+| 4096 | 40 | | 108.2 | 228 | 1.6 |
+| 2048 | 40 | 100 | 109.6 | 118 | 0.8 |
+| 1024 | 40 | | 117.1 | 63 | 0.5 |
+| 512 | 39 | 99 | 122.0 | 34 | 0.3 |
+| 256 | 39 | | 128.7 | 18 | 0.2 |
+| 128 | | 82 | 132.9 | 10 | 0.2 |
+| 32 | | 56 | 143.0 | 3 | 0.07 |
+| 8 | | 34 | 171.5 | 1 | 0.03 |
+
+So nothing fails at width 2048 (140 of 140); failures begin below 512. Every search that
+fails at width 128 ends by its 200 turns, and in all 18 the nearest kept cube has two centres
+amiss and nothing else. With the table of known endings as a measure (section 22's start),
+width 128 solves 99 of 100 and width 32 solves 89; the endings taken are one kind in 31 of 68
+and 32 of 46: **a cycle of three centres**, 10 to 12 turns (for example `F 2L D' 2L' 2D 2D 2L
+D 2L' 2D' 2D' F'`), which the move set does not have; its four-turn centre sequence moves six
+centres. The edge cycle that was added is now rare among the endings (12 of 68, 2 of 46).
+Next candidate for the 4×4×4 move set: this centre cycle.
+
+
+## 23. Sequences a run finds itself (Dec 31)
+
+Sections 20 to 22 chose the sequences by hand, after training. Here the run chooses them: the
+same analysis (which known ending would have finished a failed search) runs at every epoch's
+end, a rule decides, and a sequence that passes becomes a move of the cube for the rest of the
+run. Training and beam search are unchanged: they get more moves to choose from.
+
+### What is built
+
+- **One cube type per size with room for sequences** (`SequenceCube3/4/5`, 512 outputs each;
+  the 2×2×2 has none). Its moves are its `6n` turns and, after them, the images of a list of
+  sequences in notation. The list is set once per process (`set_sequences`) and recorded in the
+  checkpoint (`sequences` in the safetensors metadata), so a network always comes with its
+  moves. The outputs without a move get no probability.
+- **No weights per move.** A sequence's output is computed from its turns by shared weights
+  (`sequence_fc`), so a new sequence costs no new weights and a network trained with one list
+  loads with a longer one.
+- **The endings table** (`src/games/cube_growth.rs`): every cube that one commutator `A B A' B'`
+  (parts of up to 3 turns) between setups makes of the solved cube, up to 14 turns, where it
+  changes up to 3 bricks. Made forwards from the solved cube, the same code for every size,
+  kept as `checkpoints/endings<n>.bin`.
+
+  | Cube | Endings | Kinds | What they reach | Made in (Mac) |
+  |---|---|---|---|---|
+  | 3×3×3 | 2,752 | 41 | cycles of three corners, of three edges | 3 s |
+  | 4×4×4 | 7,840 | 175 | cycles of three corners, edges, centres | 18 s |
+  | 5×5×5 | 12,400 | 285 | cycles of three corners, of both kinds of edges, of both kinds of centres | 90 s |
+
+- **The probe** (`cube_growth::probe`): fresh full scrambles solved by the beam as it is; the
+  searches that fail are searched once more with the table as a measure, and the endings that
+  would have finished them are counted by kind (a sequence with all its images and its undoing
+  is one kind).
+- **The rule** (`cube_growth::Rule`): a cube gets the commonest kind as a move if more than
+  5% of the searches fail (`grow_fail`), the kind would have finished at least 10 of them
+  (`grow_hits`) and at least a quarter of those that any known ending would have finished
+  (`grow_share`), it is no move already, has at most 10 turns and fits the room. A search that
+  fails far from solved asks for nothing: there the network is too weak for the width.
+- **In the trainer** (`train_rubiks grow=1`): at each epoch's end every size with room probes
+  300 cubes at width 128 by policy (`grow_cubes`, `grow_width`, turn limits 120, 200 and 400
+  for the 3×3×3, 4×4×4 and 5×5×5). At most one sequence per size and epoch. A process's cubes
+  keep their moves, so the run saves its weights with the new list and ends with exit status
+  75; `docker/cube-scramble` starts the same command again. Recorded as `growth` in the
+  iteration records; `experiments/vertex_report.py` shows it.
+- **In the benchmark**: `bench_rubiks grow=<width>` asks the same question of any network;
+  `turn_limit=` for limits beyond 255 (the 5×5×5).
+
+### Decisions to know about
+
+- **A move's number takes two bytes** (`CubeMove = u16`) and a cube has room for 512 moves.
+  One byte capped a cube at 250 moves, and the 4×4×4's cycle of three centres alone has 96
+  images. Scrambles and searches are unchanged by this (a greedy search gives the same 300 of
+  300 results as before). The room can be raised without retraining.
+- **Images are moves, not rotations of the cube.** Each placement of a sequence is its own
+  output; the alternative (core sequences plus whole-cube rotations as moves) saves outputs
+  and costs search depth, which is what a beam fails by.
+- **A new move must be trained before it is used.** The hour-8 network of `chosen234` with the
+  centre cycle added and no training solves 0 of 100 at width 128 (76 before): the shared
+  weights give an unseen sequence arbitrary outputs. So a probe counts a full epoch after an
+  add, and the hour after an add may dip.
+- **The four-turn commutators** (`2U 2L 2U' 2L'`) move six centres and are no ending of the
+  table, so the rule never adds them. `chosen234` has them from section 20.
+- **Probe width decides who gets sequences.** The 3×3×3 gets none at width 128 and would get
+  one at width 32 (below).
+- **Noise.** The order of a cube's moves alone shifts a narrow beam: the same weights and the
+  same sequences solve 82 or 76 of 100 at width 128 (99 both at width 512). Hence 300 cubes.
+- **Not changed, and visible in the lengths:** the wide beams rank by policy alone and count
+  steps, not turns, so a ten-turn sequence is one step. Sequences are 15% of a training
+  scramble's steps (`sequence_share`), which is all that keeps them rare.
+- **Unmeasured choices for the 5×5×5:** scramble depth 60, discount 0.96, turn limit 400.
+
+### Calibration: does the rule find what was chosen by hand?
+
+300 fresh full scrambles (seed 11), beam by policy.
+
+| Network | Cube | Width | Failed | One known sequence from solved | Commonest kind | Rule |
+|---|---|---|---|---|---|---|
+| `scramble234` (single turns) | 3×3×3 | 128 | 0 | 0 | | good enough |
+| `scramble234` | 3×3×3 | 32 | 84 | 84 | cycle of three edges, 10 turns (22) | would add it |
+| `scramble234` | 4×4×4 | 128 | 300 | 21 | cycle of three edges, 10 turns (12) | adds it |
+| `scramble234` | 4×4×4 | 1024 (60 cubes) | 56 | 22 | the same (15) | adds it |
+| `chosen234` hour 8 | 3×3×3 | 128 and 32 | 0 | 0 | | good enough |
+| `chosen234` hour 8 | 4×4×4 | 128 | 63 | 61 | cycle of three centres, 10 turns (56) | adds it |
+| `chosen234` hour 8 | 4×4×4 | 512 | 0 | 0 | | good enough |
+
+The edge cycle found for the 4×4×4 (`U L F L' 2F' L F' L' 2F U'`) is the one chosen by hand in
+section 22, in another placement; the centre cycle (`2U F 2R' 2F' 2R F' 2R' 2F 2R 2U'`) is the
+candidate section 22 ends with. So from failures alone the rule gives the 4×4×4 the edge cycle
+first, then the centre cycle, and the 3×3×3 nothing at width 128.
+
+### The loop on the Mac
+
+`chosen234`'s hour-8 network, the 5×5×5 added (shares 5% / 15% / 30% / 50%), epochs of one
+minute, 40 cubes at width 32: the 4×4×4 got the centre cycle at the first epoch's end (12 of
+13 explained failures), the process ended with status 75 and the next one went on with 264
+moves for the 4×4×4; one epoch later the rule said "learning" (the kind is a move now), then
+nothing more. The 5×5×5 fails every search far from solved (0 explained), as a network new to
+it must. Failures of the 4×4×4 did not fall within these four minutes; whether an added move
+pays is for the hour after it in a real run.

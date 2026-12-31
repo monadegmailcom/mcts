@@ -127,13 +127,27 @@
 //!   these by default, or one number for every size); they take the batch size of `batch`, the
 //!   value scales of `discount` and the turns of `free_scrambles`; `scramble_threads=0` (command
 //!   line only; `0`: up to 4, a core left free)
-//! - sequences: `sequence_moves=0` (`1`: the 3x3x3, with its middle layers, and the 4x4x4 have
-//!   sequences of turns as moves too, see [`mcts::games::cube_sequences::one_group_commutators`];
-//!   `2`: those chosen from where searches with single turns end, see
-//!   [`mcts::games::cube_sequences::chosen_sequences`]; needs libtorch; `init=` may name a
-//!   network of single turns, whose outputs for the sequences then start at zero),
-//!   `sequence_share=0.15` (the share of a scramble's steps that are such a move
-//!   in place of a turn)
+//! - sequences: `sequence_moves=0` (`1`: the cubes from the 3x3x3 on, the 3x3x3 with its middle
+//!   layers, have room for sequences of turns as moves too, see [`mcts::games::ncube`]: those
+//!   recorded in the weights the run starts from, none in a new network; `2`: the same, and
+//!   weights from before they were recorded have those of
+//!   [`mcts::games::cube_sequences::chosen_words`]; needs libtorch; `init=` may name a network of
+//!   single turns, whose outputs for the sequences then start at zero),
+//!   `add_sequences=` (command line only: more of them, `<cube size>:<turns separated by dots>`,
+//!   several separated by `/`, e.g. `4:2U.2L.2U'.2L'`), `sequence_share=0.15` (the share of a
+//!   scramble's steps that are such a move in place of a turn)
+//! - sequences found by the run (see [`mcts::games::cube_growth`]): `grow=0` (`1`: at every
+//!   epoch's end each cube with room for sequences solves fresh full scrambles by beam search,
+//!   and the searches that fail tell which sequence it lacks; if one passes the rule below it
+//!   becomes a move, at most one per size and epoch, and the run ends with exit status 75: the
+//!   same command then goes on with the new moves, as `docker/cube-scramble` does by itself;
+//!   not counted as training time, recorded as `growth`), `grow_width=128` (the searches' beam
+//!   width, ranked as `bench_ranking`), `grow_cubes=300` (per size),
+//!   `grow_turns=3:120,4:200,5:400` (their turn limit by cube size, these by default); the rule:
+//!   `grow_fail=0.05` (up to this share of failed searches a cube's moves are good enough),
+//!   `grow_hits=10` (the failed searches a sequence must have finished, at least) and
+//!   `grow_share=0.25` (their share of the failed searches that any known sequence would have
+//!   finished: a search that fails far from solved asks for none)
 //! - training: `reuse=8` (an iteration takes as many SGD steps as train each new position of its
 //!   self-play this many times on average and each position of its beam search once per copy, so
 //!   runs and cube sizes that make data at different rates train on it alike), or `steps=` for a fixed number of steps per iteration (`reuse` is then `0`
@@ -186,8 +200,9 @@ use mcts::alphazero::{AlphaZeroGame, SelfPlayPool, SelfPlayResult, TrainingPosit
 use mcts::backend::{Backend, NetEvaluator, NnDevice};
 use mcts::checkpoints;
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, Solution, beam_solve_many, solution_positions};
+use mcts::games::cube_growth::{self, Growth, Probe, Rule, Verdict};
 use mcts::games::ncube::{
-    ChosenCube3, ChosenCube4, Cube2, Cube4, Cube5, CubeTables, FreeCube4, ScrambleWalks, SequenceCube3, SequenceCube4,
+    Cube2, Cube4, Cube5, CubeMove, CubeTables, FreeCube4, SLOTTED_MOVES, ScrambleWalks, SequenceCube3, SequenceCube4, SequenceCube5,
     SliceCube3, StickerCube,
 };
 use mcts::games::rubiks_cube::{RoundGame, RoundStats, RubiksCube, RubiksSettings, TidyStats, forget_failed_values};
@@ -239,10 +254,11 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 18] = [
+const FIXED: [&str; 19] = [
     "cube",
     "slices",
     "sequence_moves",
+    "add_sequences",
     "net",
     "horizon",
     "tidy",
@@ -298,6 +314,7 @@ struct Settings {
     /// The share of a scramble's steps that are a sequence in place of a turn, on a cube that has
     /// sequences as moves.
     sequence_share: f64,
+    grow: GrowSettings,
     /// The learning rate at the end of `minutes` (`0`: `hp.learning_rate` throughout).
     lr_end: f64,
     /// SGD steps after a start over which the learning rate rises to its own (see [`WarmUp`]).
@@ -407,7 +424,7 @@ impl BeamSettings {
         let evaluated_moves = match self.ranking {
             BeamRanking::Policy | BeamRanking::Parent(_) => 1,
             BeamRanking::Top(k) => k,
-            BeamRanking::Value | BeamRanking::Mix(_) => P - 1,
+            BeamRanking::Value | BeamRanking::Mix(_) => C::moves() - 1,
         };
         let group = self.batch.div_ceil(evaluated_moves * width).max(1);
         let search = BeamSearch {
@@ -969,7 +986,7 @@ impl<const S: usize> Bench<S> {
             .map(|&width| {
                 let search =
                     BeamSearch { distance: s.game.distance(), ..BeamSearch::new(width, self.ranking, s.beam.batch) };
-                let group = s.beam.batch.div_ceil((P - 1) * width).max(1);
+                let group = s.beam.batch.div_ceil((C::moves() - 1) * width).max(1);
                 let (found, _) = beam_solve_many::<C, _, S, I, P>(service.evaluator(), &self.tasks, search, group, s.beam.threads, None);
                 found.iter().filter(|(_, solution)| solution.is_some()).count()
             })
@@ -996,6 +1013,94 @@ impl BenchRecord {
             self.secs
         )
     }
+}
+
+/// How a run finds the sequences its cubes lack (see [`cube_growth`] and the module docs).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct GrowSettings {
+    on: bool,
+    /// The beam width of the searches it looks at,
+    width: usize,
+    /// how many cubes of each size they solve,
+    cubes: usize,
+    /// and their turn limit, by cube size.
+    turns: [usize; LARGEST_CUBE + 1],
+    rule: Rule,
+}
+
+/// The turn limit of the searches that tell which sequence a cube lacks, by cube size, unless
+/// `grow_turns` says another: about twice what a wide beam's solutions take, where that is known
+/// (the 3x3x3 and the 4x4x4), so that a search fails by its width and not by its limit.
+const GROW_TURNS: [usize; LARGEST_CUBE + 1] = [0, 0, 56, 120, 200, 400];
+
+impl GrowSettings {
+    fn parse(args: &Args) -> Result<Self, String> {
+        let rule = Rule::default();
+        Ok(Self {
+            on: args.get::<u8>("grow", 0)? != 0,
+            width: args.get::<usize>("grow_width", 128)?.max(1),
+            cubes: args.get::<usize>("grow_cubes", 300)?.max(1),
+            turns: parse_by_size("grow_turns", &args.get("grow_turns", String::new())?, GROW_TURNS)?,
+            rule: Rule {
+                fail: args.get("grow_fail", rule.fail)?,
+                hits: args.get("grow_hits", rule.hits)?,
+                share: args.get("grow_share", rule.share)?,
+            },
+        })
+    }
+}
+
+/// What an epoch's end told about a cube size's moves, as recorded in an iteration's `growth`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct GrowthRecord {
+    cube: usize,
+    width: usize,
+    probe: Probe,
+    verdict: Verdict,
+    secs: f64,
+}
+
+impl GrowthRecord {
+    fn line(&self) -> String {
+        let Probe { cubes, failed, explained, candidates, .. } = &self.probe;
+        let commonest = |c: &cube_growth::Candidate| format!(", most often ({}) {}: {}, {} turns", c.hits, c.word, c.what, c.turns);
+        format!(
+            "moves {0}×{0}×{0}: {failed} of {cubes} searches of width {1} failed, {explained} of them one known sequence from \
+             solved{2} · {3} · {4:.0} s",
+            self.cube,
+            self.width,
+            candidates.first().map(commonest).unwrap_or_default(),
+            self.verdict,
+            self.secs
+        )
+    }
+}
+
+/// Looks at searches on fresh cubes of `C` for a sequence the cube lacks, at the end of `epoch`
+/// (see [`cube_growth`]): full scrambles of single turns as deep as the benchmark's, other cubes
+/// every epoch and for every size. `s` are the settings of the cube's size.
+fn grow<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
+    s: &Settings,
+    bench: &Bench<S>,
+    service: &Service<I, P>,
+    epoch: usize,
+) -> Option<GrowthRecord> {
+    if !s.grow.on || P != SLOTTED_MOVES {
+        return None;
+    }
+    let t = Instant::now();
+    let growth = Growth::get(C::SIZE, Some(&checkpoints::dir()));
+    let mut rng = SmallRng::seed_from_u64(0x6772_6f77 + ((C::SIZE as u64) << 32) + epoch as u64);
+    let turns: Vec<CubeMove> = (0..C::turns() as CubeMove).collect();
+    let budget = s.grow.turns[C::SIZE];
+    let task = |_| BeamTask { stickers: C::scramble_with(&turns, bench.scramble, &mut rng), budget };
+    let tasks: Vec<BeamTask<S>> = (0..s.grow.cubes).map(task).collect();
+    let width = s.grow.width;
+    let search = BeamSearch { distance: s.game.distance(), ..BeamSearch::new(width, bench.ranking, s.beam.batch) };
+    let group = s.beam.batch.div_ceil((C::moves() - 1) * width).max(1);
+    let probe = cube_growth::probe::<C, _, S, I, P>(service.evaluator(), &tasks, search, group, s.beam.threads, growth);
+    let verdict = s.grow.rule.verdict(C::SIZE, &probe);
+    Some(GrowthRecord { cube: C::SIZE, width, probe, verdict, secs: t.elapsed().as_secs_f64() })
 }
 
 fn beam_evaluate<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
@@ -1106,6 +1211,7 @@ impl Settings {
             scramble: args.get("scramble", 0)?,
             scramble_depths: scramble_depths.map(|depth| depth.max(1)),
             sequence_share: args.get::<f64>("sequence_share", 0.15)?.clamp(0.0, 1.0),
+            grow: GrowSettings::parse(args)?,
             lr_end: args.get::<f64>("lr_end", 0.0)?.max(0.0),
             warmup: args.get("warmup", 0)?,
         })
@@ -1333,6 +1439,9 @@ trait Practice<const I: usize, const P: usize> {
     /// Solves this size's benchmark cubes with the weights of its self-play.
     fn bench(&self, s: &Settings) -> BenchRecord;
 
+    /// Looks for a sequence this size lacks (see [`grow`]), if it has room for sequences.
+    fn grow(&self, s: &Settings, epoch: usize) -> Option<GrowthRecord>;
+
     fn save_buffer(&self, path: &Path) -> std::io::Result<()>;
 
     /// Loads its buffer at the capacity `s` gives this size.
@@ -1440,6 +1549,10 @@ where
         self.bench.run::<C, I, P>(&s.practice(C::SIZE), &self.service)
     }
 
+    fn grow(&self, s: &Settings, epoch: usize) -> Option<GrowthRecord> {
+        grow::<C, S, I, P>(&s.practice(C::SIZE), &self.bench, &self.service, epoch)
+    }
+
     fn save_buffer(&self, path: &Path) -> std::io::Result<()> {
         self.buffer.save(path)
     }
@@ -1493,11 +1606,11 @@ fn scramble_walks<C, const S: usize, const I: usize, const P: usize>(
 where
     C: StickerCube<S, I, P>,
 {
-    let turns = C::turns() as u8;
+    let turns = C::turns() as CubeMove;
     let moves = if s.game.rounds.free_scrambles { C::free_moves() } else { (0..turns).collect() };
     let (batch, depth) = (s.hp.batch_size, s.scramble_depths[C::SIZE]);
     let walks = ScrambleWalks::<C, S, I, P>::new(batch, moves, depth, s.game.distance(), rng);
-    Box::new(walks.with_sequences((turns..P as u8).collect(), s.sequence_share))
+    Box::new(walks.with_sequences((turns..C::moves() as CubeMove).collect(), s.sequence_share))
 }
 
 /// The feed of the scramble steps: on each of `threads` threads walks of the run's own cube `C`
@@ -1693,6 +1806,9 @@ struct IterationRecord {
     /// The self-play tuning of this iteration, if the run tunes (see [`TuningRecord`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tuning: Option<TuningRecord>,
+    /// What the epoch that ended with this iteration told about each size's moves (see [`grow`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    growth: Vec<GrowthRecord>,
 }
 
 impl IterationRecord {
@@ -1756,34 +1872,49 @@ fn write_whole(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// The exit status of a run that gave a cube a new move: the same command goes on with it.
+const RUN_AGAIN: i32 = 75;
+
+/// How a run ended.
+enum Ended {
+    Done,
+    /// A cube got a sequence as a move: a process's cubes keep their moves, so the run goes on
+    /// in a new one.
+    NewMoves,
+}
+
 fn main() {
-    if let Err(e) = run() {
-        eprintln!("❌ {e}");
-        std::process::exit(1);
+    match run() {
+        Ok(Ended::Done) => {}
+        Ok(Ended::NewMoves) => std::process::exit(RUN_AGAIN),
+        Err(e) => {
+            eprintln!("❌ {e}");
+            std::process::exit(1);
+        }
     }
 }
 
-fn run() -> Result<(), String> {
+fn run() -> Result<Ended, String> {
     let cli = Args(std::env::args().skip(1).collect());
     let (slices, sequences): (i32, u8) = (cli.get("slices", -1)?, cli.get("sequence_moves", 0)?);
     match cli.get("cube", 3)? {
         _ if sequences > 2 => Err(format!("sequence_moves={sequences}: 0 (none), 1 or 2")),
-        3 | 4 if sequences > 0 && slices == 0 => Err("sequence_moves: not with slices=0, every layer must turn".into()),
+        2 if sequences > 0 => Err("sequence_moves: the 2x2x2 has no sequences as moves, as a run's own cube".into()),
+        _ if sequences > 0 && slices == 0 => Err("sequence_moves: not with slices=0, every layer must turn".into()),
         2 => train::<Cube2, 24, 144, 6>(cli),
-        3 if sequences == 2 => train::<ChosenCube3, 54, 324, 138>(cli),
-        3 if sequences == 1 => train::<SequenceCube3, 54, 324, 122>(cli),
+        3 if sequences > 0 => train::<SequenceCube3, 54, 324, SLOTTED_MOVES>(cli),
         3 if slices > 0 => train::<SliceCube3, 54, 324, 18>(cli),
         3 => train::<RubiksCube, 54, 324, 12>(cli),
-        4 if sequences == 2 => train::<ChosenCube4, 96, 576, 168>(cli),
-        4 if sequences == 1 => train::<SequenceCube4, 96, 576, 120>(cli),
+        4 if sequences > 0 => train::<SequenceCube4, 96, 576, SLOTTED_MOVES>(cli),
         4 if slices == 0 => train::<FreeCube4, 96, 576, 18>(cli),
         4 => train::<Cube4, 96, 576, 24>(cli),
+        5 if sequences > 0 => train::<SequenceCube5, 150, 900, SLOTTED_MOVES>(cli),
         5 => train::<Cube5, 150, 900, 30>(cli),
         n => Err(format!("cube={n}: sizes 2 to 5 are built in")),
     }
 }
 
-fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(cli: Args) -> Result<(), String> {
+fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(cli: Args) -> Result<Ended, String> {
     let size = C::SIZE;
     let default_save = if (size, P) == (3, 12) { "rubiks_rounds".to_string() } else { format!("cube{size}_rounds") };
     let save = checkpoints::sanitize_name(&cli.get("save", default_save)?).ok_or("invalid save name")?;
@@ -1797,17 +1928,30 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         .ok_or("backend not available (tch needs --features tch)")?;
     let device = if cli.get("device", "gpu".to_string())? == "cpu" { NnDevice::cpu(backend) } else { NnDevice::best(backend) };
 
+    let mut records = files.read_records()?;
+    let resume = !records.is_empty() && files.weights().exists();
+    if !resume {
+        records.clear();
+    }
+    let start_from = if resume { files.weights() } else if init.is_empty() { PathBuf::new() } else { checkpoints::path(&init) };
+    // The cubes' sequences, before anything is made for a cube: those of the weights the run
+    // starts from, and what the command line adds.
+    let sequences: u8 = cli.get("sequence_moves", 0)?;
+    let given = if P == SLOTTED_MOVES {
+        let from = (!start_from.as_os_str().is_empty()).then_some(start_from.as_path());
+        let given = cube_growth::given(from, sequences == 2, &cli.get("add_sequences", String::new())?)?;
+        cube_growth::set(&given, 3..=LARGEST_CUBE)?;
+        Some(given)
+    } else {
+        None
+    };
+
     let mut s = Settings::parse(&cli, size)?;
     if s.tidy > 0.0 && (size, P) == (3, 12) {
         return Err("tidy: on the 3x3x3 with slices=1 only".into());
     }
     let bench = Bench::parse::<C, I, P>(&cli)?;
     let mut control_text = String::new();
-    let mut records = files.read_records()?;
-    let resume = !records.is_empty() && files.weights().exists();
-    if !resume {
-        records.clear();
-    }
 
     let net_name: String = cli.get("net", "default".to_string())?;
     let presets = C::net_presets();
@@ -1816,7 +1960,9 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     })?;
     let err = |e: candle_core::Error| e.to_string();
     let mut trainer = AlphaZeroTrainer::<I, P, 1>::new(net, s.hp.learning_rate, s.hp.weight_decay, device).map_err(err)?;
-    let start_from = if resume { files.weights() } else if init.is_empty() { PathBuf::new() } else { checkpoints::path(&init) };
+    if let Some(given) = &given {
+        trainer.record_sequences(given.clone());
+    }
     // The cube the weights come from: its replay buffer has no size in its name.
     let mut file_cube = size;
     if !start_from.as_os_str().is_empty() {
@@ -1835,20 +1981,22 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let service = trainer.build_inference_service(infer_batch, &device.replicas(infer_workers)).map_err(err)?;
     let mut buffer = ReplayBuffer::<I, P, 1>::new(s.hp.buffer_capacity);
     let mut practice: Vec<Box<dyn Practice<I, P>>> = Vec::new();
-    let sequences: u8 = cli.get("sequence_moves", 0)?;
     for cube in (2..=LARGEST_CUBE).filter(|&n| s.mix[n] > 0.0) {
         let devices = device.replicas(infer_workers);
         let (t, batch) = (&mut trainer, infer_batch);
         practice.push(match cube {
             2 => PracticeCube::<Cube2, 24, 144, 6>::boxed(t, batch, &devices, &s, &cli)?,
-            3 if sequences == 2 => PracticeCube::<ChosenCube3, 54, 324, 138>::boxed(t, batch, &devices, &s, &cli)?,
-            3 if sequences == 1 => PracticeCube::<SequenceCube3, 54, 324, 122>::boxed(t, batch, &devices, &s, &cli)?,
+            3 if sequences > 0 => PracticeCube::<SequenceCube3, 54, 324, SLOTTED_MOVES>::boxed(t, batch, &devices, &s, &cli)?,
             3 => PracticeCube::<SliceCube3, 54, 324, 18>::boxed(t, batch, &devices, &s, &cli)?,
-            4 if sequences == 2 => PracticeCube::<ChosenCube4, 96, 576, 168>::boxed(t, batch, &devices, &s, &cli)?,
-            4 if sequences == 1 => PracticeCube::<SequenceCube4, 96, 576, 120>::boxed(t, batch, &devices, &s, &cli)?,
+            4 if sequences > 0 => PracticeCube::<SequenceCube4, 96, 576, SLOTTED_MOVES>::boxed(t, batch, &devices, &s, &cli)?,
             4 => PracticeCube::<Cube4, 96, 576, 24>::boxed(t, batch, &devices, &s, &cli)?,
+            _ if sequences > 0 => PracticeCube::<SequenceCube5, 150, 900, SLOTTED_MOVES>::boxed(t, batch, &devices, &s, &cli)?,
             _ => PracticeCube::<Cube5, 150, 900, 30>::boxed(t, batch, &devices, &s, &cli)?,
         });
+    }
+    for (cube, words) in given.iter().flatten().filter(|(_, words)| !words.is_empty()) {
+        let moves = CubeTables::with_moves(*cube, SLOTTED_MOVES).moves();
+        println!("🧩 {cube}×{cube}×{cube}: {moves} moves, with their images the sequences {}", words.join(" · "));
     }
     if resume {
         let last = records.last().expect("a resumed run has records");
@@ -2083,6 +2231,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             scramble,
             practice: practised,
             tuning,
+            growth: Vec::new(),
             beam,
             self_play,
             self_play_signal,
@@ -2177,11 +2326,31 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                 practised.bench = Some(kept);
             }
         }
+        // The sequences the cubes lack, by what their searches fail at: at most one more per size.
+        let mut grown = given.clone();
+        if let (Some(epoch), Some(grown)) = (epoch, &mut grown) {
+            let own = grow::<C, S, I, P>(&s, &bench, &service, epoch);
+            for found in own.into_iter().chain(practice.iter().filter_map(|p| p.grow(&s, epoch))) {
+                println!("   {}", found.line());
+                if let Verdict::Add(word) = &found.verdict {
+                    grown.entry(found.cube).or_default().push(word.clone());
+                }
+                record.growth.push(found);
+            }
+        }
         files.write_records(&records).map_err(|e| format!("writing the iteration records: {e}"))?;
         unsaved = true;
         if epoch.is_some() || (s.buffer_every > 0 && iter.is_multiple_of(s.buffer_every)) {
             save_buffers(&buffer, &practice, &files, size)?;
             unsaved = false;
+        }
+        if let Some(grown) = grown.filter(|grown| Some(grown) != given.as_ref()) {
+            // The epoch's snapshot keeps the moves its network was trained with; the run's weights
+            // get the new ones, for the process that goes on.
+            trainer.record_sequences(grown);
+            trainer.save_checkpoint(files.weights()).map_err(err)?;
+            println!("🧩 New moves: the same command goes on with them (exit status {RUN_AGAIN})");
+            return Ok(Ended::NewMoves);
         }
     }
     // A run that saves its buffers at all leaves them as they were when it stopped.
@@ -2190,7 +2359,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     }
     print_summary(&records[started_at..]);
     println!("💾 Weights: {}", files.weights().display());
-    Ok(())
+    Ok(Ended::Done)
 }
 
 /// The replay buffer of `cube` beside `checkpoint`, a network last trained as `own_cube`'s.

@@ -1183,7 +1183,7 @@ mod tests {
         use crate::games::rubiks_cube::{NO_MOVE, RubiksGame, inverse_move};
         // The budget ends the search at depth 2.
         let mut search = MctsSearch::new(two_move_cube(), NO_MOVE, Uct::new(1.4), 4096, 3).with_discount(0.5);
-        let mut zero = FnEvaluator(|_: &RubiksGame, _: &mut [Node<u8, MctsPayload>]| [0.0]);
+        let mut zero = FnEvaluator(|_: &RubiksGame, _: &mut [Node<crate::games::rubiks_cube::RubiksMove, MctsPayload>]| [0.0]);
         search.run_simulations(400, &mut zero);
 
         let tree = search.tree().active();
@@ -1225,7 +1225,7 @@ mod tests {
 
         use crate::games::rubiks_cube::{NO_MOVE, RubiksGame, inverse_move};
         let mut search = MctsSearch::new(two_move_cube(), NO_MOVE, Uct::new(1.4), 4096, 3).with_distance(Distance::Linear { horizon: 4.0 });
-        let mut zero = FnEvaluator(|_: &RubiksGame, _: &mut [Node<u8, MctsPayload>]| [0.0]);
+        let mut zero = FnEvaluator(|_: &RubiksGame, _: &mut [Node<crate::games::rubiks_cube::RubiksMove, MctsPayload>]| [0.0]);
         search.run_simulations(400, &mut zero);
         let tree = search.tree().active();
         let (first_id, _) = tree.children_with_ids(NodeId::ROOT).find(|(_, c)| c.mv == inverse_move(6)).unwrap();
@@ -1248,7 +1248,7 @@ mod tests {
         let mut search = MctsSearch::new(two_move_cube(), NO_MOVE, Uct::new(1.4), 4096, 3).with_discount(0.5).with_backup(Backup::Max);
         // Every unsolved cube looks worth 0.1, so the mean of the first move's subtree would stay
         // below the 0.5 its solution is worth.
-        let mut flat = FnEvaluator(|_: &crate::games::rubiks_cube::RubiksGame, _: &mut [Node<u8, MctsPayload>]| [0.1]);
+        let mut flat = FnEvaluator(|_: &crate::games::rubiks_cube::RubiksGame, _: &mut [Node<crate::games::rubiks_cube::RubiksMove, MctsPayload>]| [0.1]);
         search.run_simulations(400, &mut flat);
 
         let tree = search.tree().active();
@@ -1268,7 +1268,7 @@ mod tests {
     fn stop_at_solution_ends_the_search_and_plays_the_solution_out() {
         use crate::games::rubiks_cube::{NO_MOVE, inverse_move};
         let mut search = MctsSearch::new(two_move_cube(), NO_MOVE, Uct::new(1.4), 4096, 3).with_discount(0.9).with_stop_at_solution(true);
-        let mut zero = FnEvaluator(|_: &crate::games::rubiks_cube::RubiksGame, _: &mut [Node<u8, MctsPayload>]| [0.0]);
+        let mut zero = FnEvaluator(|_: &crate::games::rubiks_cube::RubiksGame, _: &mut [Node<crate::games::rubiks_cube::RubiksMove, MctsPayload>]| [0.0]);
         search.run_simulations(400, &mut zero);
         assert_eq!(search.solution().collect::<Vec<_>>(), [inverse_move(6), inverse_move(0)]);
         assert!(search.tree().root().payload.visits < 400, "the search stops at the solution");

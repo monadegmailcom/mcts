@@ -70,7 +70,7 @@ struct SearchSettings {
 #[derive(Serialize)]
 struct Solve {
     stickers: Vec<u8>,
-    solution: Option<Vec<u8>>,
+    solution: Option<Vec<u16>>,
     /// The views searched.
     tries: usize,
 }
@@ -127,7 +127,7 @@ fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     println!("{device} · {}", path.display());
 
     let identity: [u8; S] = std::array::from_fn(|i| i as u8);
-    let perms = (0..P as u8).map(|mv| C::turn(&identity, mv).to_vec()).collect();
+    let perms = (0..P as u16).map(|mv| C::turn(&identity, mv).to_vec()).collect();
     let layout = CubeLayout::new(C::SIZE, P);
 
     // The cubes as the lab's benchmarks scramble them (the same random stream).
@@ -177,7 +177,7 @@ fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
 
     let fixtures = Fixtures {
         model,
-        moves: (0..P as u8).map(C::move_name).collect(),
+        moves: (0..P as u16).map(C::move_name).collect(),
         perms,
         views,
         layout: Layout {

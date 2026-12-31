@@ -183,35 +183,6 @@ pub struct Sequence {
     pub moves: Vec<u8>,
 }
 
-/// The commutators of two layer turns of the cube of `tables` that change bricks of one piece
-/// group only: one per effect on the stickers, each followed by its undoing (`B A B' A'`).
-///
-/// On the 4×4×4 these are all effects that up to four moves have on one group alone (two cycles
-/// of three centres, 96); on the 3×3×3 with its middle layers five edges in a cycle (96) and two
-/// cycles of three centres (8), of the 116 such effects (the other 12 change eight edges and
-/// are no commutators of two turns).
-pub fn one_group_commutators(tables: &CubeTables) -> Vec<Sequence> {
-    let survey = Sequences::new(tables, Some(usize::MAX));
-    let made = |[a, b]: [u8; 2]| {
-        let turns = vec![a, b, a ^ 1, b ^ 1];
-        let moves = survey.words.moves(&turns);
-        let effect = survey.effect(&moves);
-        (Sequence { turns, moves }, effect)
-    };
-    let (mut seen, mut commutators) = (std::collections::HashSet::new(), Vec::new());
-    let turns = 0..tables.moves() as u8;
-    for (a, b) in turns.clone().flat_map(|a| turns.clone().map(move |b| (a, b))) {
-        let ((commutator, effect), (back, undoing)) = (made([a, b]), made([b, a]));
-        if changes_nothing(&effect) || seen.contains(&effect) || survey.changed(&effect).1 != 1 {
-            continue;
-        }
-        assert!(undoing == undone(&effect) && undoing != effect, "a commutator's undoing is that of its turns swapped");
-        seen.extend([effect, undoing]);
-        commutators.extend([commutator, back]);
-    }
-    commutators
-}
-
 /// The sequence `text` (in notation, as the layers that turn) with its images: the cube turned
 /// and mirrored as a whole every way, one sequence per effect on the stickers, each followed by
 /// its undoing.
@@ -238,23 +209,23 @@ pub fn images(tables: &CubeTables, text: &str) -> Vec<Sequence> {
     sequences
 }
 
-/// The sequences chosen as moves from where searches end that have single turns alone
-/// (`docs/playbooks/cube-ladder-plan.md`, section 22): a network trained on scrambles brings a
-/// cube to a few bricks from solved, most often to three edges in a cycle, and no turn leads on
-/// from there. With their [`images`]:
+/// The sequences chosen by hand as moves, before a run chose its own
+/// (`docs/playbooks/cube-ladder-plan.md`, section 22), in notation; each is a move with its
+/// [`images`]:
 ///
 /// - the 3×3×3 with its middle layers: three edges of one middle layer in a cycle, two of them
 ///   flipped (10 turns, 24 images), and the commonest cycle of three edges that leaves a middle
-///   layer (8 turns, 96 images);
-/// - the 4×4×4: the first of these on its outer edges (10 turns, 48 images), after its
-///   [`one_group_commutators`], which move the centres.
-pub fn chosen_sequences(tables: &CubeTables) -> Vec<Sequence> {
-    let of = |words: &[&str]| words.iter().flat_map(|word| images(tables, word)).collect::<Vec<_>>();
-    match tables.n {
-        3 => of(&["U L F L' 2F' L F' L' 2F U'", "L' U L 2U L' U' L 2U'"]),
-        4 => [one_group_commutators(tables), of(&["U F L F' 2L' F L' F' 2L U'"])].concat(),
-        _ => Vec::new(),
-    }
+///   layer (8 turns, 96 images): where searches ended that had single turns alone;
+/// - the 4×4×4: the two commutators of two inner layers, two cycles of three centres each (4
+///   turns, 48 images each), and the first of the 3×3×3's on its outer edges (10 turns, 48
+///   images).
+pub fn chosen_words(n: usize) -> Vec<String> {
+    let words: &[&str] = match n {
+        3 => &["U L F L' 2F' L F' L' 2F U'", "L' U L 2U L' U' L 2U'"],
+        4 => &["2U 2L 2U' 2L'", "2U 2L' 2U' 2L", "U F L F' 2L' F L' F' 2L U'"],
+        _ => &[],
+    };
+    words.iter().map(|word| word.to_string()).collect()
 }
 
 /// The sequences a search found, by effect: the shortest sequence of each, of several the first
@@ -1024,51 +995,32 @@ mod tests {
     }
 
     #[test]
-    fn the_one_group_commutators_are_what_four_moves_do_to_one_group() {
-        for (n, moves, count) in [(3, 18, 104), (4, 24, 96), (5, 30, 200)] {
+    fn the_chosen_sequences_come_with_their_images_in_pairs_that_undo() {
+        let edges = Some("edges 2 3-cycle");
+        let commutator = (48, 4, None);
+        let chosen = [(3, 18, vec![(24, 10, edges), (96, 8, edges)]), (4, 24, vec![commutator, commutator, (48, 10, edges)])];
+        for (n, moves, kinds) in chosen {
             let tables = CubeTables::with_moves(n, moves);
             let survey = Sequences::new(tables, Some(usize::MAX));
-            let commutators = one_group_commutators(tables);
-            assert_eq!(commutators.len(), count);
-            assert!(n == 5 || crate::games::ncube::sequence_moves(n) == count, "the {n}-cube's move set");
-            let effects: Vec<Effect> = commutators.iter().map(|c| survey.effect(&c.moves)).collect();
-            let shown: HashSet<Colors> = effects.iter().map(|effect| survey.colors(effect)).collect();
-            assert_eq!(shown.len(), count, "no two of them look the same");
-            for (pair, made) in commutators.chunks(2).zip(effects.chunks(2)) {
-                assert_eq!((pair[0].turns[0], pair[0].turns[1]), (pair[1].turns[1], pair[1].turns[0]));
-                assert_eq!(made[1], undone(&made[0]));
-            }
-            // Every sequence of up to four moves that changes one group only, by what it shows.
-            let (all, _) = survey.all(4);
-            let one_group = |word: &&Vec<u8>| survey.changed(&survey.effect(word)).1 == 1;
-            let colors = |word: &Vec<u8>| survey.colors(&survey.effect(word));
-            let short: HashSet<Colors> = all.values().filter(one_group).map(colors).collect();
-            assert!(shown.is_subset(&short));
-            // The 3x3x3 has twelve more, of middle layers alone: they change eight edges.
-            assert_eq!(short.len() - shown.len(), if n == 3 { 12 } else { 0 });
-        }
-    }
-
-    #[test]
-    fn the_chosen_sequences_are_cycles_of_three_edges_with_their_images() {
-        for (n, moves, kinds) in [(3, 18, vec![(0, 24, 10), (24, 96, 8)]), (4, 24, vec![(96, 48, 10)])] {
-            let tables = CubeTables::with_moves(n, moves);
-            let survey = Sequences::new(tables, Some(3));
-            let chosen = chosen_sequences(tables);
-            assert_eq!(chosen.len(), crate::games::ncube::chosen_moves(n), "the {n}-cube's move set");
             let effect = |sequence: &Sequence| survey.effect(&sequence.moves);
-            let shown: HashSet<Colors> = chosen.iter().map(|sequence| survey.colors(&effect(sequence))).collect();
-            assert_eq!(shown.len(), chosen.len(), "no two of them look the same");
-            for (first, count, turns) in kinds {
-                let kind = survey.kind(&effect(&chosen[first]));
-                for pair in chosen[first..first + count].chunks(2) {
+            let mut shown = HashSet::new();
+            for (word, (count, turns, what)) in chosen_words(n).iter().zip(kinds) {
+                let chosen = images(tables, word);
+                assert_eq!(chosen.len(), count, "{word}");
+                let kind = survey.kind(&effect(&chosen[0]));
+                for pair in chosen.chunks(2) {
                     assert_eq!((pair[0].turns.len(), pair[0].moves.len()), (turns, turns));
                     assert_eq!(pair[1].turns, undo(&pair[0].turns));
                     assert_eq!(effect(&pair[1]), undone(&effect(&pair[0])));
                     assert_eq!(survey.kind(&effect(&pair[0])), kind);
-                    assert_eq!(survey.describe(&effect(&pair[0])), (3, "edges 2 3-cycle".to_string()));
+                    if let Some(what) = what {
+                        assert_eq!(survey.describe(&effect(&pair[0])), (3, what.to_string()));
+                    }
                 }
+                shown.extend(chosen.iter().map(|sequence| survey.colors(&effect(sequence))));
             }
+            let all: usize = [24 + 96, 96 + 48][n - 3];
+            assert_eq!(shown.len(), all, "no two of the {n}-cube's look the same");
         }
     }
 

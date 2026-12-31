@@ -400,6 +400,40 @@ started so, from the network of `scramble234`:
 vertex/runner add chosen234 cube-scramble chosen234 sequence_moves=2 init=scramble234.safetensors lr=0.0005 minutes=720 bench_ranking=policy eval_games=8
 ```
 
+### A run that finds its sequences, with the 5x5x5 (`grow2345`, Dec 31)
+
+[cube-ladder-plan.md](playbooks/cube-ladder-plan.md), section 23. The job is
+`vertex/cube-scramble.yaml` with the image `8c63e68`, a runner folder of its own
+(`runner-grow2345`) and a time limit of 36 hours (24 of training, an epoch's end of several
+minutes each hour, the build and the smoke entry before). The image is older than the code, so
+the three build entries above come first, then a short entry that forces a new move, to see the
+run go on by itself and to read what an epoch's end costs:
+
+```bash
+export RUNNER_URL=gs://rosi-487402-mcts/runner-grow2345
+```
+
+```bash
+vertex/runner add smoke cube-scramble growsmoke cube=5 mix=2:0.05,3:0.15,4:0.3 sequence_moves=2 init=chosen234_epoch008.safetensors lr=0.0005 minutes=6 epoch=2 scramble=3000 warmup=300 bench_ranking=policy eval_games=2 grow=1 grow_fail=0 grow_hits=1
+```
+
+```bash
+vertex/runner add grow2345 cube-scramble grow2345 cube=5 mix=2:0.05,3:0.15,4:0.3 sequence_moves=2 init=chosen234.safetensors lr=0.0005 bench_ranking=policy eval_games=2 grow=1
+```
+
+`cube=5` with `mix=` makes the 5x5x5 the run's own cube with half of the positions;
+`sequence_moves=2` gives `chosen234`'s network, which is from before the lists were recorded,
+its sequences chosen by hand; `grow=1` lets the run add what its searches lack. In the log a
+line `🧩 New moves: the same command goes on with them (exit status 75)` is no failure:
+`cube-scramble` starts the trainer again, which lists each cube's moves in its first lines.
+
+```bash
+python3 -I experiments/vertex_report.py grow2345
+```
+
+prints the run per hour: losses by cube size, what the run looked for and added, and the
+benchmark's rows.
+
 ## Cost (unverified)
 
 List prices were not checked. As a rough guide: a T4 plus `n1-standard-8` for Vertex training is

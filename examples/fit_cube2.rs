@@ -63,7 +63,7 @@ fn run() -> Result<(), String> {
     let mut draw = |d: usize| by_distance[d][rng.random_range(0..by_distance[d].len())];
     let held_out: Vec<Stickers> = (0..HELD_OUT).map(|i| draw(7 + i % 7)).collect();
     let skip: HashSet<Stickers> = held_out.iter().copied().collect();
-    let shortens = |cube: &Stickers, mv: u8| table[&Cube2::turn(cube, mv)] < table[cube];
+    let shortens = |cube: &Stickers, mv: u16| table[&Cube2::turn(cube, mv)] < table[cube];
 
     let device = NnDevice::best(if Backend::Tch.is_available() { Backend::Tch } else { Backend::Candle });
     let err = |e: candle_core::Error| e.to_string();
@@ -88,7 +88,7 @@ fn run() -> Result<(), String> {
                 }
             };
             Cube2::encode_stickers(&cube, state);
-            let good: Vec<u8> = (0..6).filter(|&mv| shortens(&cube, mv)).collect();
+            let good: Vec<u16> = (0..6).filter(|&mv| shortens(&cube, mv)).collect();
             good.iter().for_each(|&mv| policy[usize::from(mv)] = 1.0 / good.len() as f32);
             *value = VALUE.value(d as u32);
         }
@@ -108,7 +108,7 @@ fn run() -> Result<(), String> {
                 for ((cube, p), v) in cubes.iter().zip(&p).zip(&v) {
                     error += (VALUE.moves(v[0]) - f32::from(table[cube])).abs();
                     let best =
-                        (0..6u8).max_by(|&a, &b| p[usize::from(a)].total_cmp(&p[usize::from(b)])).expect("6 moves");
+                        (0..6u16).max_by(|&a, &b| p[usize::from(a)].total_cmp(&p[usize::from(b)])).expect("6 moves");
                     good += usize::from(shortens(cube, best));
                 }
             }

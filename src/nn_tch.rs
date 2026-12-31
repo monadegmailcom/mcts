@@ -14,7 +14,7 @@ use tch::nn::{self, OptimizerConfig};
 use tch::{Device, Kind, Tensor};
 
 use crate::backend::NnDevice;
-use crate::games::ncube::{CubeLayout, POSITION_FEATURES, SEQUENCE_FEATURES, move_sets};
+use crate::games::ncube::{CubeLayout, POSITION_FEATURES, SEQUENCE_FEATURES, SLOTTED_MOVES, move_sets};
 use crate::nn::{AlphaZeroNetConfig, BlockLayout, POSITION_HIDDEN};
 
 type Result<T> = candle_core::Result<T>;
@@ -202,14 +202,18 @@ enum Trunk {
         policy_fc1: nn::Linear,
         layer_fc1: nn::Linear,
         layer_fc2: nn::Linear,
-        /// The output weights of a sequence that is a move, from the positions of its two layer
-        /// turns, as `layer_fc1` and `layer_fc2` give a turn's from its layer's: in a network
-        /// made for a cube with such moves.
+        /// The output weights of a sequence that is a move, from the positions of its layer
+        /// turns one after the other, as `layer_fc1` and `layer_fc2` give a turn's from its
+        /// layer's: in a network made for a cube with room for such moves. The same weights
+        /// serve every sequence, so a cube may be given others than it was trained with.
         sequence_fc: Option<(nn::Linear, nn::Linear)>,
         value_fc1: nn::Linear,
         value_fc2: nn::Linear,
     },
 }
+
+/// The output for which a cube has no move.
+const NO_MOVE_LOGIT: f64 = -1e4;
 
 /// A [`CubeLayout`] on the network's device.
 #[derive(Debug)]
@@ -220,19 +224,24 @@ struct BrickGeometry {
     moves: Tensor,
     /// `[sequences, SEQUENCE_FEATURES]`, if the cube has sequences as moves.
     sequence_position: Option<Tensor>,
+    /// The outputs for which the cube has no move: room for sequences it was not given.
+    spare: i64,
 }
 
 impl BrickGeometry {
     fn new(size: usize, moves: usize, device: Device) -> Self {
         let layout = CubeLayout::new(size, moves);
         let features = |x: &[f32]| Tensor::from_slice(x).view([-1, POSITION_FEATURES as i64]).to_device(device);
-        let sequences = Tensor::from_slice(&layout.sequence_position).view([-1, SEQUENCE_FEATURES as i64]);
+        let rows = (layout.sequence_position.len() / SEQUENCE_FEATURES) as i64;
+        let sequences = Tensor::from_slice(&layout.sequence_position).view([rows, SEQUENCE_FEATURES as i64]);
+        let spare = (moves - layout.moves.len()) as i64 - rows;
         Self {
             stickers: Tensor::from_slice(&layout.stickers).to_device(device),
             brick_position: features(&layout.brick_position),
             layer_position: features(&layout.layer_position),
             moves: Tensor::from_slice(&layout.moves).to_device(device),
-            sequence_position: (!layout.sequence_position.is_empty()).then(|| sequences.to_device(device)),
+            sequence_position: (rows > 0).then(|| sequences.to_device(device)),
+            spare,
         }
     }
 
@@ -341,7 +350,7 @@ impl TchNet {
             AlphaZeroNetConfig::BrickNet { size, brick_dim, filters, hidden_dim, num_res_blocks, head_hidden } => {
                 assert_eq!((36 * size * size, true), (g, move_sets(size).contains(&pol)), "BrickNet requires a cube's G and P");
                 let cube = BrickGeometry::new(size, pol, p.device());
-                let sequence_fc = cube.sequence_position.is_some().then(|| {
+                let sequence_fc = (pol == SLOTTED_MOVES).then(|| {
                     let fc1 = linear(p / "sequence_fc1", SEQUENCE_FEATURES, POSITION_HIDDEN);
                     (fc1, linear_zero(p / "sequence_fc2", POSITION_HIDDEN, head_hidden))
                 });
@@ -465,7 +474,7 @@ impl TchNet {
                 value_fc2,
             } => {
                 let cube = cubes.iter().find(|c| c.inputs() == xs.size()[1]).expect("no cube of this input's size was added");
-                let BrickGeometry { stickers, brick_position, layer_position, moves, sequence_position } = cube;
+                let BrickGeometry { stickers, brick_position, layer_position, moves, sequence_position, spare } = cube;
                 let bricks = brick_position.size()[0];
                 // A blank sticker at the end stands for the sides on which a brick has none.
                 let blank = Tensor::zeros([b, 1, 6], (xs.kind(), xs.device()));
@@ -478,13 +487,17 @@ impl TchNet {
                 }
                 let head = h.apply(policy_fc1).relu();
                 let weights = layer_position.apply(layer_fc1).relu().apply(layer_fc2).view([-1, head.size()[1]]);
-                let mut logits = head.matmul(&weights.transpose(0, 1)).index_select(1, moves);
+                let mut logits = vec![head.matmul(&weights.transpose(0, 1)).index_select(1, moves)];
                 if let Some(positions) = sequence_position {
                     let (fc1, fc2) = sequence_fc.as_ref().expect("a network made for a cube with sequences as moves");
                     let weights = positions.apply(fc1).relu().apply(fc2);
-                    logits = Tensor::cat(&[logits, head.matmul(&weights.transpose(0, 1))], 1);
+                    logits.push(head.matmul(&weights.transpose(0, 1)));
                 }
-                (logits, h.apply(value_fc1).relu().apply(value_fc2).tanh())
+                if *spare > 0 {
+                    // No move, no probability: the loss and a search leave these outputs alone.
+                    logits.push(Tensor::full([b, *spare], NO_MOVE_LOGIT, (head.kind(), head.device())));
+                }
+                (Tensor::cat(&logits, 1), h.apply(value_fc1).relu().apply(value_fc2).tanh())
             }
         }
     }

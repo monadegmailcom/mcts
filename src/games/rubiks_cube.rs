@@ -37,10 +37,10 @@ use crate::nn::AlphaZeroNetConfig;
 
 /// Quarter-turn move index `0..12`:
 /// `0: U, 1: U', 2: D, 3: D', 4: L, 5: L', 6: R, 7: R', 8: F, 9: F', 10: B, 11: B'`.
-pub type RubiksMove = u8;
+pub type RubiksMove = super::ncube::CubeMove;
 
 /// Number of legal quarter-turn actions (`6` faces x `{CW, CCW}` = `12`).
-pub const NUM_MOVES: u8 = 12;
+pub const NUM_MOVES: RubiksMove = 12;
 pub const POLICY_SIZE: usize = 12;
 pub const NUM_STICKERS: usize = 54;
 pub const NUM_FACES: usize = 6;
@@ -263,16 +263,16 @@ pub fn apply_move_stickers(stickers: &[u8; NUM_STICKERS], mv: RubiksMove) -> [u8
 /// Parses a space-separated Singmaster move sequence (including `2` half-turns such as
 /// `"R U R' U'"` or `"U R2 F B'"`) into quarter-turn [`RubiksMove`] steps.
 pub fn parse_singmaster(seq: &str) -> Result<Vec<RubiksMove>, String> {
-    let mut out = Vec::new();
+    let mut out: Vec<RubiksMove> = Vec::new();
     for token in seq.split_whitespace() {
         let mut chars = token.chars();
         let base_face = match chars.next() {
-            Some('U') => 0u8,
-            Some('D') => 2u8,
-            Some('L') => 4u8,
-            Some('R') => 6u8,
-            Some('F') => 8u8,
-            Some('B') => 10u8,
+            Some('U') => 0,
+            Some('D') => 2,
+            Some('L') => 4,
+            Some('R') => 6,
+            Some('F') => 8,
+            Some('B') => 10,
             _ => return Err(format!("unknown Rubik's face in token '{token}'")),
         };
         match chars.as_str() {
@@ -323,8 +323,8 @@ impl RubiksState {
     /// then resets `last_move = NO_MOVE` so the solver sees only the scrambled cube and budget.
     pub fn scrambled(scramble_depth: u8, step_budget: u8, rng: &mut impl Rng) -> Self {
         let mut stickers = SOLVED_STICKERS;
-        let mut prev_mv: Option<u8> = None;
-        let mut prev_prev_mv: Option<u8> = None;
+        let mut prev_mv: Option<RubiksMove> = None;
+        let mut prev_prev_mv: Option<RubiksMove> = None;
 
         for _ in 0..scramble_depth {
             let mv = loop {
@@ -397,9 +397,9 @@ pub type RubiksGame = Game<RubiksCube, 1>;
 
 /// Zero-allocation iterator over legal quarter-turns (`0..12`, skipping `last_move ^ 1` when set).
 pub struct RubiksMoveIter {
-    cursor: u8,
-    end: u8,
-    forbidden: u8,
+    cursor: RubiksMove,
+    end: RubiksMove,
+    forbidden: RubiksMove,
 }
 
 impl Iterator for RubiksMoveIter {
@@ -590,15 +590,15 @@ impl StickerCube<NUM_STICKERS, INPUT_SIZE, POLICY_SIZE> for RubiksCube {
         SOLVED_STICKERS
     }
 
-    fn turn(stickers: &[u8; NUM_STICKERS], mv: u8) -> [u8; NUM_STICKERS] {
+    fn turn(stickers: &[u8; NUM_STICKERS], mv: RubiksMove) -> [u8; NUM_STICKERS] {
         apply_move_stickers(stickers, mv)
     }
 
-    fn move_name(mv: u8) -> String {
+    fn move_name(mv: RubiksMove) -> String {
         MOVE_NAMES[mv as usize].to_string()
     }
 
-    fn parse_moves(text: &str) -> Result<Vec<u8>, String> {
+    fn parse_moves(text: &str) -> Result<Vec<RubiksMove>, String> {
         parse_singmaster(text)
     }
 
@@ -1271,7 +1271,7 @@ mod tests {
 
     #[test]
     fn rubiks_state_fits_in_single_64_byte_cache_line() {
-        assert_eq!(std::mem::size_of::<RubiksState>(), 56);
+        assert_eq!(std::mem::size_of::<RubiksState>(), 58);
     }
 
     #[test]

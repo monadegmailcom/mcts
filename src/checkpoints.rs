@@ -88,17 +88,42 @@ fn read_header(path: &Path) -> io::Result<(serde_json::Value, Vec<u8>)> {
     Ok((json, data))
 }
 
-/// Records `config` in the metadata of the safetensors file at `path` (rewrites the header; the
-/// tensor data is unchanged, since tensor offsets are relative to the end of the header).
+/// Metadata key holding the sequences that the cubes of a network have as moves.
+const SEQUENCES_KEY: &str = "sequences";
+
+/// Per cube size the sequences it has as moves, in notation
+/// ([`set_sequences`](crate::games::ncube::set_sequences)).
+pub type CubeSequences = std::collections::BTreeMap<usize, Vec<String>>;
+
+/// Records `config` in the metadata of the safetensors file at `path`.
 pub fn write_net_config(path: &Path, config: &AlphaZeroNetConfig) -> io::Result<()> {
+    write_metadata(path, NET_CONFIG_KEY, serde_json::to_string(config).map_err(io::Error::other)?)
+}
+
+/// Records in the checkpoint at `path` the sequences its network's cubes have as moves: a
+/// network reads a sequence turn by turn, so its weights do not say which ones it was trained
+/// with, and whoever solves with it needs to give its cubes the same.
+pub fn write_sequences(path: &Path, sequences: &CubeSequences) -> io::Result<()> {
+    write_metadata(path, SEQUENCES_KEY, serde_json::to_string(sequences).map_err(io::Error::other)?)
+}
+
+/// The sequences recorded in the checkpoint's metadata (`None` for files without them).
+pub fn read_sequences(path: &Path) -> Option<CubeSequences> {
+    let header = read_json_header(&mut File::open(path).ok()?, path).ok()?;
+    serde_json::from_str(header["__metadata__"][SEQUENCES_KEY].as_str()?).ok()
+}
+
+/// Sets `key` to `value` in the metadata of the safetensors file at `path` (rewrites the
+/// header; the tensor data is unchanged, since tensor offsets are relative to the end of the
+/// header).
+fn write_metadata(path: &Path, key: &str, value: String) -> io::Result<()> {
     let (mut header, data) = read_header(path)?;
-    let config_json = serde_json::to_string(config).map_err(io::Error::other)?;
     let meta = header
         .as_object_mut()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "safetensors header is not an object"))?
         .entry("__metadata__")
         .or_insert_with(|| serde_json::json!({}));
-    meta[NET_CONFIG_KEY] = serde_json::Value::String(config_json);
+    meta[key] = serde_json::Value::String(value);
     let mut header_bytes = serde_json::to_vec(&header).map_err(io::Error::other)?;
     // Keep the tensor data 8-byte aligned, as safetensors writers do (padding with spaces).
     header_bytes.resize(header_bytes.len().div_ceil(8) * 8, b' ');

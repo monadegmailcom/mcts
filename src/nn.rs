@@ -58,7 +58,7 @@ fn layer_norm(size: usize, eps: f64, vb: VarBuilder) -> Result<LayerNorm> {
     })
 }
 
-use crate::games::ncube::{CubeLayout, POSITION_FEATURES, move_sets};
+use crate::games::ncube::{CubeLayout, POSITION_FEATURES, SLOTTED_MOVES, move_sets};
 use crate::inference::BatchEvaluator;
 
 /// Process-wide cache of discovered hardware accelerator devices so that [`default_device`] and
@@ -588,11 +588,10 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroNet<G, P, N> {
             }
             AlphaZeroNetConfig::BrickNet { size, brick_dim, filters, hidden_dim, num_res_blocks, head_hidden } => {
                 assert_eq!((36 * size * size, true), (G, move_sets(size).contains(&P)), "BrickNet requires a cube's G and P");
-                let CubeLayout { bricks, stickers, brick_position, layer_position, moves, sequence_position } =
-                    CubeLayout::new(size, P);
-                if !sequence_position.is_empty() {
-                    candle_core::bail!("a cube with sequences as moves needs libtorch: no outputs for them here");
+                if P == SLOTTED_MOVES {
+                    candle_core::bail!("a cube with room for sequences as moves needs libtorch: no outputs for them here");
                 }
+                let CubeLayout { bricks, stickers, brick_position, layer_position, moves, .. } = CubeLayout::new(size, P);
                 let mut blocks = Vec::with_capacity(num_res_blocks);
                 for idx in 0..num_res_blocks {
                     blocks.push(MlpResidualBlock::new(hidden_dim, vb.pp(format!("res_{idx}")))?);

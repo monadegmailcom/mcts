@@ -61,17 +61,25 @@
 //!   bands, see [`mcts::mcts::Distance::Bands`]), `values=` (instead of a plan: the network's
 //!   value of the cubes these moves lead to from solved, e.g. `"values=R,R U,R U R' U'"`),
 //!   `budget_max=100` (the most quarter turns a solution may take, up to 255; a cube scrambled
-//!   with `n` turns gets `2n + 10` of them), `walks=` (instead of a plan: what the network says
+//!   with `n` turns gets `2n + 10` of them), `turn_limit=0` (`> 0`: every cube's limit in a beam
+//!   step, also beyond 255), `walks=` (instead of a plan: what the network says
 //!   of this many scrambles of single turns, at every depth up to `walk_depth=30` with the value
 //!   scale `discount=0.9`: its value's error, how often it would undo the last turn, and the
 //!   cross-entropy of that turn among the turns, so that networks with other moves compare;
 //!   `walk_sequences=0`: this share of the steps is one of the cube's sequences in place of a
 //!   turn, and the report also says how often the network would undo it, as its first choice
 //!   among the sequences and among all moves)
-//! - `sequence_moves=0` (`1`: the 3x3x3 and the 4x4x4 with sequences of turns as moves too, see
-//!   [`mcts::games::cube_sequences::one_group_commutators`]; `2`: with those of
-//!   [`mcts::games::cube_sequences::chosen_sequences`]: the cubes are scrambled with single
-//!   turns all the same, and a solution's length and a cube's budget count a sequence's turns)
+//! - `sequence_moves=0` (`1`: the cubes from the 3x3x3 on with sequences of turns as moves too:
+//!   those recorded in the model's file, see [`mcts::games::ncube`]; `2`: the same, and a model
+//!   from before they were recorded has those of [`mcts::games::cube_sequences::chosen_words`];
+//!   `add_sequences=`: more of them, without training, `<cube size>:<turns separated by dots>`,
+//!   several separated by `/`; the cubes are scrambled with single turns all the same, and a
+//!   solution's length and a cube's budget count a sequence's turns)
+//! - `grow=<width>` in place of a plan: which sequence the cube lacks, as a run with `grow=1`
+//!   asks at an epoch's end (see [`mcts::games::cube_growth`]): the cubes are solved by a beam
+//!   of this width, ranked as `grow_ranking=policy`, and the searches that fail are searched
+//!   again to see which known sequence would have finished them; with the rule's verdict
+//!   (`grow_fail=0.05`, `grow_hits=10`, `grow_share=0.25`, as in `train_rubiks`)
 //! - instead of a plan, without a network:
 //!   - `analyze=<results>`: what the solutions recorded in `<results>.jsonl` do on their way (see
 //!     [`mcts::games::cube_paths`]): whether the piece groups come into order one after another,
@@ -117,9 +125,10 @@ use mcts::game::Game;
 use mcts::games::cube_groups::{PieceGroup, PieceGroups};
 use mcts::games::cube_sequences::{Colors, Kind, SEARCHES, Sequences, shortened};
 use mcts::games::cube_paths::PathAnalysis;
+use mcts::games::cube_growth::{self, Growth, Rule};
 use mcts::games::ncube::{
-    ChosenCube3, ChosenCube4, Cube2, Cube4, Cube5, CubeTables, CubeViews, FreeCube4, MAX_SIZE, SequenceCube3,
-    SequenceCube4, SliceCube3, StickerCube, scramble_turn,
+    Cube2, Cube4, Cube5, CubeMove, CubeTables, CubeViews, FreeCube4, MAX_SIZE, SLOTTED_MOVES, SequenceCube3, SequenceCube4,
+    SequenceCube5, SliceCube3, StickerCube, scramble_turn,
 };
 use mcts::games::rubiks_beam::{
     BeamEnd, BeamMoves, BeamRanking, BeamSearch, BeamStop, BeamTask, Endings, Nearest, beam_search_many,
@@ -352,7 +361,7 @@ struct StepRecord {
     solutions: Vec<Vec<Option<usize>>>,
     /// Beam steps: each cube's shortest solution, in the cube's own moves by number.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    paths: Vec<Option<Vec<u8>>>,
+    paths: Vec<Option<Vec<CubeMove>>>,
 }
 
 fn main() {
@@ -369,17 +378,23 @@ fn run() -> Result<(), String> {
         return print_groups(&groups);
     }
     let sequence_moves: u8 = args.get("sequence_moves", 0)?;
-    match args.get("cube", 3)? {
+    let cube: usize = args.get("cube", 3)?;
+    if sequence_moves > 0 && (3..=5).contains(&cube) {
+        // The cube's sequences, before anything is made for it: those of the model.
+        let model = checkpoints::sanitize_name(&args.get("model", String::new())?).map(|model| checkpoints::path(&model));
+        let given = cube_growth::given(model.as_deref(), sequence_moves == 2, &args.get("add_sequences", String::new())?)?;
+        cube_growth::set(&given, [cube])?;
+    }
+    match cube {
         _ if sequence_moves > 2 => Err(format!("sequence_moves={sequence_moves}: 0 (none), 1 or 2")),
         2 => bench::<Cube2, 24, 144, 6>(args),
-        3 if sequence_moves == 2 => bench::<ChosenCube3, 54, 324, 138>(args),
-        3 if sequence_moves == 1 => bench::<SequenceCube3, 54, 324, 122>(args),
+        3 if sequence_moves > 0 => bench::<SequenceCube3, 54, 324, SLOTTED_MOVES>(args),
         3 if args.get("slices", 0)? != 0 => bench::<SliceCube3, 54, 324, 18>(args),
         3 => bench::<RubiksCube, 54, 324, 12>(args),
-        4 if sequence_moves == 2 => bench::<ChosenCube4, 96, 576, 168>(args),
-        4 if sequence_moves == 1 => bench::<SequenceCube4, 96, 576, 120>(args),
+        4 if sequence_moves > 0 => bench::<SequenceCube4, 96, 576, SLOTTED_MOVES>(args),
         4 if args.get("slices", 1)? == 0 => bench::<FreeCube4, 96, 576, 18>(args),
         4 => bench::<Cube4, 96, 576, 24>(args),
+        5 if sequence_moves > 0 => bench::<SequenceCube5, 150, 900, SLOTTED_MOVES>(args),
         5 => bench::<Cube5, 150, 900, 30>(args),
         n if (6..=MAX_SIZE).contains(&n) && args.get("sequences", 0)? > 0 => {
             sequences(n, CubeTables::get(n).moves(), &args)
@@ -426,6 +441,50 @@ fn no_endings() -> &'static Endings {
     NONE.get_or_init(Endings::new)
 }
 
+/// Which sequence the cube `C` lacks, by the searches of beam width `width` on `tasks` that fail
+/// (see [`cube_growth`]), and what the rule of the options makes of it.
+fn grow_report<C, E, const S: usize, const I: usize, const P: usize>(
+    net: &E,
+    tasks: &[BeamTask<S>],
+    width: usize,
+    (batch, children, threads): (usize, usize, usize),
+    args: &Args,
+) -> Result<(), String>
+where
+    C: StickerCube<S, I, P>,
+    E: BatchEvaluator<I, P, 1>,
+{
+    let rule = Rule::default();
+    let rule = Rule {
+        fail: args.get("grow_fail", rule.fail)?,
+        hits: args.get("grow_hits", rule.hits)?,
+        share: args.get("grow_share", rule.share)?,
+    };
+    let search = BeamSearch::new(width, args.get("grow_ranking", BeamRanking::Policy)?, batch);
+    let search = BeamSearch { distance: RubiksSettings::default().distance(), ..search };
+    let clock = Instant::now();
+    let growth = Growth::get(C::SIZE, Some(&checkpoints::dir()));
+    println!("endings: {} cubes ({:.0} s)", growth.endings.len(), clock.elapsed().as_secs_f64());
+    let group = (children / ((C::moves() - 1) * width * threads)).max(1);
+    let clock = Instant::now();
+    let probe = cube_growth::probe::<C, E, S, I, P>(net, tasks, search, group, threads, growth);
+    println!(
+        "width {width}: {} of {} searches failed, {} of them one known sequence from solved · {:.0}k evaluations per cube · \
+         {:.0} s",
+        probe.failed,
+        probe.cubes,
+        probe.explained,
+        probe.evaluations as f64 / 1e3 / probe.cubes as f64,
+        clock.elapsed().as_secs_f64()
+    );
+    for c in &probe.candidates {
+        let is_move = if c.is_move { " · a move already" } else { "" };
+        println!("  {:>3} × {} · {} · {} turns{is_move}", c.hits, c.word, c.what, c.turns);
+    }
+    println!("rule (fail {}, hits {}, share {}): {}", rule.fail, rule.hits, rule.share, rule.verdict(C::SIZE, &probe));
+    Ok(())
+}
+
 /// The cubes of `C` that one sequence on up to three bricks solves, each with that sequence
 /// ([`Sequences::endings`]): made once for all steps.
 fn endings<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
@@ -447,7 +506,7 @@ fn endings<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usi
 /// ([`Sequences::describe`]), with their moves.
 fn endings_report<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
     table: &Endings,
-    rests: &[&[u8]],
+    rests: &[Vec<u8>],
 ) -> String {
     let survey = Sequences::new(CubeTables::with_moves(C::SIZE, C::turns()), Some(3));
     let kind = |rest: &[u8]| survey.kind(&survey.effect(rest));
@@ -576,10 +635,10 @@ where
     }
     let mut kinds = [Moves::default(); 3];
     for path in paths {
-        let start = path.iter().rev().fold(C::solved(), |cube, &mv| C::turn(&cube, mv ^ 1));
+        let start = path.iter().rev().fold(C::solved(), |cube, &mv| C::turn(&cube, CubeMove::from(mv ^ 1)));
         let cubes: Vec<[u8; S]> = path
             .iter()
-            .scan(start, |cube, &mv| Some(std::mem::replace(cube, C::turn(cube, mv))))
+            .scan(start, |cube, &mv| Some(std::mem::replace(cube, C::turn(cube, CubeMove::from(mv)))))
             .chain([C::solved()])
             .collect();
         let mut states = vec![[0.0; I]; cubes.len()];
@@ -641,6 +700,9 @@ where
     let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let (stretch, walks, seed) = (args.get("stretch", 16)?, args.get("walks", 8)?, args.get("seed", 1)?);
     let kinds: usize = args.get("kinds", 12)?;
+    if P == SLOTTED_MOVES {
+        return Err("analyze: for solutions of single turns, without sequence_moves".into());
+    }
     let analysis = PathAnalysis::new(CubeTables::with_moves(C::SIZE, P));
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let record: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -649,8 +711,9 @@ where
             None => continue,
         };
         let paths: Vec<Vec<u8>> = paths.into_iter().flatten().collect();
-        if let Some(mv) = paths.iter().flatten().find(|&&mv| mv as usize >= P) {
-            return Err(format!("{}: move {mv} is none of this cube's {P}: other `cube` or `slices`?", path.display()));
+        if let Some(mv) = paths.iter().flatten().find(|&&mv| mv as usize >= C::moves()) {
+            let moves = C::moves();
+            return Err(format!("{}: move {mv} is none of this cube's {moves}: other `cube` or `slices`?", path.display()));
         }
         println!("=== {} · {}", record["step"].as_str().unwrap_or("?"), record["model"].as_str().unwrap_or("?"));
         println!("{}", analysis.report(&paths, stretch, walks, kinds, seed));
@@ -664,7 +727,7 @@ where
 
 fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(args: Args) -> Result<(), String> {
     if args.get("sequences", 0)? > 0 {
-        return sequences(C::SIZE, P, &args);
+        return sequences(C::SIZE, C::turns(), &args);
     }
     let results: String = args.get("analyze", String::new())?;
     let model: String = args.get("model", String::new())?;
@@ -703,13 +766,13 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     if !results.is_empty() {
         return analyze::<C, _, S, I, P>(&results, &args, Some(service.evaluator()));
     }
-    let turns: Vec<Vec<u8>> = match args.get("turns", String::new())?.as_str() {
+    let turns: Vec<Vec<CubeMove>> = match args.get("turns", String::new())?.as_str() {
         "" => Vec::new(),
         list => list.split(',').map(C::parse_moves).collect::<Result<_, _>>()?,
     };
     let values: String = args.get("values", String::new())?;
     if !values.is_empty() {
-        let turned = |moves: Vec<u8>| moves.iter().fold(C::solved(), |cube, &mv| C::turn(&cube, mv));
+        let turned = |moves: Vec<CubeMove>| moves.iter().fold(C::solved(), |cube, &mv| C::turn(&cube, mv));
         let cubes: Vec<[u8; S]> = values.split(',').map(|moves| C::parse_moves(moves).map(turned)).collect::<Result<_, _>>()?;
         let mut states = vec![[0.0; I]; cubes.len()];
         cubes.iter().zip(&mut states).for_each(|(cube, state)| C::encode_stickers(cube, state));
@@ -730,6 +793,7 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     println!("📦 {} · {cubes} cubes {which} · plan {}", path.display(), plan.iter().map(|s| s.name()).collect::<Vec<_>>().join(", "));
 
     let budget_max: u8 = args.get("budget_max", RoundGame::default().max_moves)?;
+    let turn_limit: usize = args.get("turn_limit", 0)?;
     let tidy = args.get::<u8>("tidy", 0)? != 0;
     let rounds = RoundGame { max_rounds: depths, max_moves: budget_max, tidy, ..RoundGame::default() };
     let settings = RubiksSettings { rounds, ..RubiksSettings::default() }.sanitized();
@@ -749,7 +813,13 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         .iter()
         .enumerate()
         .map(|(i, g)| BeamTask { stickers: C::stickers(g), budget: rounds.move_budget(scrambled(i)) as usize })
+        .map(|task| if turn_limit > 0 { BeamTask { budget: turn_limit, ..task } } else { task })
         .collect();
+
+    let width: usize = args.get("grow", 0)?;
+    if width > 0 {
+        return grow_report::<C, _, S, I, P>(service.evaluator(), &tasks, width, (beam_batch, beam_children, threads), &args);
+    }
 
     let records_path = checkpoints::path(&format!("{out}.jsonl"));
     let mut records: Vec<StepRecord> = Vec::new();
@@ -780,7 +850,7 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             }
             Step::Beam(search, views) => {
                 // About `beam_children` new cubes per step over all threads, so memory stays bounded.
-                let group = (beam_children / ((P - 1) * search.width * threads)).max(1);
+                let group = (beam_children / ((C::moves() - 1) * search.width * threads)).max(1);
                 // A search that notes its nearest cubes tells its paths apart by the parities they change.
                 let groups = search.nearest.map(|_| PieceGroups::new(CubeTables::with_moves(C::SIZE, P)));
                 let nearest = groups.as_ref().map(|groups| &*groups.seen_odd().leak());
@@ -792,8 +862,8 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                 let search = BeamSearch { max_batch, distance, nearest, endings, ..search };
                 // Per view each cube's solution; a cube counts as solved by its shortest solution of any view.
                 let mut by_view: Vec<Vec<Option<usize>>> = Vec::new();
-                let mut paths: Vec<Option<Vec<u8>>> = vec![None; tasks.len()];
-                let mut shorter = |cube: usize, solution: Vec<u8>| {
+                let mut paths: Vec<Option<Vec<CubeMove>>> = vec![None; tasks.len()];
+                let mut shorter = |cube: usize, solution: Vec<CubeMove>| {
                     if paths[cube].as_ref().is_none_or(|path| solution.len() < path.len()) {
                         paths[cube] = Some(solution);
                     }
@@ -809,10 +879,11 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                             let found = beam_search_many::<C, _, _, _, _>(net, &seen, search, group, threads, None);
                             let (found, n) = found;
                             evaluations += n;
-                            let mut known: Vec<&[u8]> = Vec::new();
+                            // The rests of the way that endings gave: single turns.
+                            let mut known: Vec<Vec<u8>> = Vec::new();
                             for (_, end) in &found {
                                 if let (BeamStop::Ending(moves), Some(solution)) = (end.stop, &end.solution) {
-                                    known.push(&solution[solution.len() - moves..]);
+                                    known.push(solution[solution.len() - moves..].iter().map(|&turn| turn as u8).collect());
                                 }
                             }
                             if !known.is_empty() {
@@ -843,7 +914,7 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
                         let net = service.evaluator();
                         let (found, n) = beam_solve_views::<C, _, _, _, _>(net, &tasks, search, views, group, threads);
                         evaluations = n;
-                        let solves = |cube: usize, s: &Vec<u8>| {
+                        let solves = |cube: usize, s: &Vec<CubeMove>| {
                             s.iter().fold(tasks[cube].stickers, |c, &mv| C::turn(&c, mv)) == C::solved()
                         };
                         for (cube, (solution, tries)) in found.iter().enumerate() {
@@ -863,10 +934,10 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         let secs = t.elapsed().as_secs_f64();
         let result = if scramble > 0 {
             let turns = stats.solve_moves[0] as f64 / stats.solved[0].max(1) as f64;
-            let moves: Vec<u8> = paths.iter().flatten().flatten().copied().collect();
+            let moves: Vec<CubeMove> = paths.iter().flatten().flatten().copied().collect();
             let sequences = moves.iter().filter(|&&mv| C::cost(mv) > 1).count() as f64 / moves.len().max(1) as f64;
             let sequences = format!(", {:.0}% of the moves sequences", 100.0 * sequences);
-            let sequences = if C::turns() < P { sequences } else { String::new() };
+            let sequences = if C::turns() < C::moves() { sequences } else { String::new() };
             format!("solved {}/{cubes} · {turns:.1} turns each{sequences}", stats.solved[0])
         } else {
             format!("score {:.2} ± {:.2} · best round {}", stats.score, stats.score_stderr, stats.best_round)
@@ -992,8 +1063,9 @@ where
 }
 
 /// The quarter turns of `solution`: its sequences turn by turn, without a turn beside its undoing.
-fn turn_count<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(solution: &[u8]) -> usize {
-    shortened(&C::expand(solution)).len()
+fn turn_count<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(solution: &[CubeMove]) -> usize {
+    let turns: Vec<u8> = C::expand(solution).iter().map(|&turn| turn as u8).collect();
+    shortened(&turns).len()
 }
 
 /// What the network says of `walks` scrambles, each cube on the way to `depth` quarter turns: by
@@ -1014,7 +1086,8 @@ where
     E: BatchEvaluator<I, P, 1>,
 {
     let (turns, mut rng) = (C::turns(), SmallRng::seed_from_u64(seed));
-    let (moves, sequences): (Vec<u8>, Vec<u8>) = ((0..turns as u8).collect(), (turns as u8..P as u8).collect());
+    let (first, all) = (turns as CubeMove, C::moves() as CubeMove);
+    let (moves, sequences): (Vec<CubeMove>, Vec<CubeMove>) = ((0..first).collect(), (first..all).collect());
     let share = if sequences.is_empty() { 0.0 } else { share };
     // Per position: its cube, the move that undoes the last one, and the walk's quarter turns.
     let (mut states, mut labels) = (Vec::new(), Vec::new());
@@ -1081,7 +1154,7 @@ where
 /// A cube scrambled with `depth` of `turns` (each a sequence of moves) or their inverses, never
 /// undoing the last one.
 fn scramble_with<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
-    turns: &[Vec<u8>],
+    turns: &[Vec<CubeMove>],
     depth: usize,
     rng: &mut SmallRng,
 ) -> [u8; S] {
@@ -1094,7 +1167,7 @@ fn scramble_with<C: StickerCube<S, I, P>, const S: usize, const I: usize, const 
                     break next;
                 }
             };
-            let turned = |cube, &mv: &u8| C::turn(&cube, if inverse { mv ^ 1 } else { mv });
+            let turned = |cube, &mv: &CubeMove| C::turn(&cube, if inverse { mv ^ 1 } else { mv });
             stickers = if inverse { turns[turn].iter().rev().fold(stickers, turned) } else { turns[turn].iter().fold(stickers, turned) };
             last = Some((turn, inverse));
         }
@@ -1157,7 +1230,7 @@ struct SolveSlot<'a, C: AlphaZeroGame<I, P, 1>, E: BatchEvaluator<I, P, 1> + 'st
     start: u64,
 }
 
-impl<C: AlphaZeroGame<I, P, 1, Move = u8>, E: BatchEvaluator<I, P, 1> + 'static, const I: usize, const P: usize> SolveSlot<'_, C, E, I, P> {
+impl<C: AlphaZeroGame<I, P, 1, Move = CubeMove>, E: BatchEvaluator<I, P, 1> + 'static, const I: usize, const P: usize> SolveSlot<'_, C, E, I, P> {
     /// Simulations run between checks of the budget.
     const CHUNK: usize = 64;
 
@@ -1167,7 +1240,7 @@ impl<C: AlphaZeroGame<I, P, 1, Move = u8>, E: BatchEvaluator<I, P, 1> + 'static,
     }
 }
 
-impl<C: AlphaZeroGame<I, P, 1, Move = u8>, E: BatchEvaluator<I, P, 1> + 'static, const I: usize, const P: usize> PollableSlot
+impl<C: AlphaZeroGame<I, P, 1, Move = CubeMove>, E: BatchEvaluator<I, P, 1> + 'static, const I: usize, const P: usize> PollableSlot
     for SolveSlot<'_, C, E, I, P>
 {
     /// The solution's length, if the tree found one.

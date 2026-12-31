@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use super::ncube::{CubeViews, StickerCube};
+use super::ncube::{CubeMove, CubeViews, StickerCube};
 use crate::alphazero::TrainingPosition;
 use crate::inference::BatchEvaluator;
 use crate::mcts::Distance;
@@ -32,7 +32,7 @@ pub struct BeamTask<const S: usize> {
 }
 
 /// A solution: the moves from the task's cube to the solved cube.
-pub type Solution = Vec<u8>;
+pub type Solution = Vec<CubeMove>;
 
 /// The moves a beam may take.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +86,7 @@ pub struct BeamEnd<const S: usize> {
 pub type Endings = HashMap<Vec<u8>, Vec<u8>>;
 
 /// No move: the start of a search.
-const NO_MOVE: u8 = u8::MAX;
+const NO_MOVE: CubeMove = CubeMove::MAX;
 
 /// A fast hash for sticker arrays (the default SipHash dominated the search's CPU time). Every
 /// sticker reaches every bit of the hash, since [`SeenCubes`] keeps the hash in place of the cube:
@@ -299,7 +299,7 @@ impl fmt::Display for BeamRanking {
 /// turns suffice for the rest, of several in a step the one with the fewest turns in all. The
 /// rest costs no evaluation and no ranking, as a sequence that solves the cube costs none as a
 /// move of its own: so the endings taken tell which sequences the cube's moves lack
-/// ([`super::cube_sequences::chosen_sequences`] were chosen so).
+/// ([`super::cube_growth`] chooses a cube's sequences so).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BeamSearch {
     pub width: usize,
@@ -368,7 +368,7 @@ impl BeamSearch {
 #[derive(Clone, Copy)]
 struct Node<const S: usize, const P: usize> {
     stickers: [u8; S],
-    last: u8,
+    last: CubeMove,
     turns: u16,
     class: u64,
     log_p: f32,
@@ -382,7 +382,7 @@ struct Beam<const S: usize, const P: usize> {
     /// The current step's cubes; `frontier[i]` is node `i` of the last level of `levels`.
     frontier: Vec<Node<S, P>>,
     /// Per step, per kept cube: its parent's index in the step before, and the move from there.
-    levels: Vec<Vec<(u32, u8)>>,
+    levels: Vec<Vec<(u32, CubeMove)>>,
     seen: SeenCubes,
     budget: usize,
     /// Cubes of this search the network has evaluated.
@@ -399,7 +399,7 @@ struct Beam<const S: usize, const P: usize> {
 
 impl<const S: usize, const P: usize> Beam<S, P> {
     /// The moves from the start to node `index` of the last level, then `last`.
-    fn path(&self, mut index: usize, last: u8) -> Solution {
+    fn path(&self, mut index: usize, last: CubeMove) -> Solution {
         let mut moves = vec![last];
         for level in self.levels.iter().skip(1).rev() {
             let (parent, mv) = level[index];
@@ -416,7 +416,7 @@ impl<const S: usize, const P: usize> Beam<S, P> {
 struct Child<const S: usize> {
     beam: usize,
     stickers: [u8; S],
-    mv: u8,
+    mv: CubeMove,
     turns: u16,
     class: u64,
     parent: u32,
@@ -510,7 +510,7 @@ where
     let solved_stickers = C::solved();
     let BeamSearch { width, ranking, max_batch, mass, margin, max_evaluations, memory, .. } = search;
     let width = width.max(1);
-    let allowed = if search.moves == BeamMoves::All { P } else { C::turns() };
+    let allowed = if search.moves == BeamMoves::All { C::moves() } else { C::turns() };
     let unlike = |stickers: &[u8; S]| stickers.iter().zip(&solved_stickers).filter(|(a, b)| a != b).count();
     let classes: [u64; P] = std::array::from_fn(|mv| search.nearest.and_then(|c| c.get(mv)).copied().unwrap_or(0));
     // Notes `stickers` if no cube of its class noted so far is as near to solved.
@@ -527,7 +527,7 @@ where
         evaluator,
         worker,
         max_batch: max_batch.max(1),
-        among: if search.moves == BeamMoves::Turns { allowed } else { P },
+        among: if search.moves == BeamMoves::Turns { allowed } else { C::moves() },
         evaluations: 0,
         inputs: Vec::new(),
         policies: Vec::new(),
@@ -568,8 +568,8 @@ where
 
     let mut children: Vec<Child<S>> = Vec::new();
     let mut scores: Vec<f32> = Vec::new();
-    let mut moves: Vec<u8> = Vec::with_capacity(P);
-    let costs: [u16; P] = std::array::from_fn(|mv| C::cost(mv as u8) as u16);
+    let mut moves: Vec<CubeMove> = Vec::with_capacity(P);
+    let costs: [u16; P] = std::array::from_fn(|mv| if mv < C::moves() { C::cost(mv as CubeMove) as u16 } else { 0 });
     let mut steps = vec![0; beams.len()];
     for step in 1.. {
         // Expand every live beam; children are grouped by beam, in beam order.
@@ -589,7 +589,9 @@ where
                 let ended = beam.frontier.iter().enumerate().filter_map(known).filter(within).min();
                 if let Some((_, index, rest)) = ended {
                     let (first, then) = rest.split_first().expect("a cube with a rest of the way is not solved");
-                    beam.solved = Some([beam.path(index, *first).as_slice(), then].concat());
+                    let mut solution = beam.path(index, CubeMove::from(*first));
+                    solution.extend(then.iter().map(|&turn| CubeMove::from(turn)));
+                    beam.solved = Some(solution);
                     (beam.alive, beam.stop) = (false, BeamStop::Ending(rest.len()));
                     continue;
                 }
@@ -600,9 +602,9 @@ where
             'expand: for (parent, node) in beam.frontier.iter().enumerate() {
                 moves.clear();
                 // A task's budget is in quarter turns: a sequence takes several of them.
-                let fits = |mv: u8| usize::from(node.turns + costs[mv as usize]) <= beam.budget;
-                let onward = |mv: &u8| node.last == NO_MOVE || *mv != node.last ^ 1;
-                moves.extend((0..allowed as u8).filter(onward));
+                let fits = |mv: CubeMove| usize::from(node.turns + costs[mv as usize]) <= beam.budget;
+                let onward = |mv: &CubeMove| node.last == NO_MOVE || *mv != node.last ^ 1;
+                moves.extend((0..allowed as CubeMove).filter(onward));
                 let all = moves.len();
                 moves.retain(|&mv| fits(mv));
                 beam.cut |= moves.len() < all;
@@ -612,7 +614,7 @@ where
                 }
                 if mass < 1.0 {
                     moves.sort_unstable_by(|&x, &y| node.priors[y as usize].total_cmp(&node.priors[x as usize]));
-                    let p = |mv: u8| node.priors[mv as usize].exp();
+                    let p = |mv: CubeMove| node.priors[mv as usize].exp();
                     let total: f32 = moves.iter().map(|&mv| p(mv)).sum();
                     let mut sum = 0.0;
                     let n = moves.iter().position(|&mv| {
@@ -830,7 +832,7 @@ where
 /// solved in the same moves).
 pub fn solution_positions<C, const S: usize, const I: usize, const P: usize>(
     stickers: [u8; S],
-    solution: &[u8],
+    solution: &[CubeMove],
     distance: Distance,
 ) -> Vec<TrainingPosition<I, P, 1>>
 where
@@ -949,7 +951,7 @@ mod tests {
         // Five turns from solved, and the cubes two turns from solved known with their rest.
         let scramble = [0, 2, 4, 6, 8];
         let stickers = replay(SOLVED_STICKERS, &scramble);
-        let rest: Vec<u8> = scramble[..2].iter().rev().map(|mv| mv ^ 1).collect();
+        let rest: Vec<u8> = scramble[..2].iter().rev().map(|mv| (mv ^ 1) as u8).collect();
         let known = replay(SOLVED_STICKERS, &scramble[..2]).to_vec();
         let endings: &Endings = Box::leak(Box::new(HashMap::from([(known, rest)])));
         let tasks = [BeamTask { stickers, budget: 5 }, BeamTask { stickers, budget: 4 }];
@@ -968,17 +970,19 @@ mod tests {
 
     #[test]
     fn a_beam_of_single_turns_takes_no_sequence() {
-        use crate::games::ncube::SequenceCube3 as Cube;
-        let flat = FnBatchEvaluator(|_: &[[f32; 324]], p: &mut [[f32; 122]], v: &mut [[f32; 1]]| {
+        use crate::games::ncube::{SLOTTED_MOVES, SequenceCube4 as Cube, with_chosen_sequences};
+        with_chosen_sequences();
+        let flat = FnBatchEvaluator(|_: &[[f32; 576]], p: &mut [[f32; SLOTTED_MOVES]], v: &mut [[f32; 1]]| {
             p.iter_mut().for_each(|p| p.fill(0.0));
             v.iter_mut().for_each(|v| v[0] = 0.5);
         });
-        let turns = <Cube as StickerCube<54, 324, 122>>::turns();
-        let sequence = turns as u8;
+        // The cube's first sequence: a commutator of two turns.
+        let turns = <Cube as StickerCube<96, 576, SLOTTED_MOVES>>::turns();
+        let sequence = turns as CubeMove;
         let task = [BeamTask { stickers: Cube::turn(&Cube::solved(), sequence), budget: 4 }];
         let solve = |moves| {
-            let search = BeamSearch { moves, ..by_value(8192, 8192) };
-            beam_solve::<Cube, _, 54, 324, 122>(&flat, 0, &task, search).0[0].clone().expect("four turns undo it")
+            let search = BeamSearch { moves, ..by_value(16384, 8192) };
+            beam_solve::<Cube, _, 96, 576, SLOTTED_MOVES>(&flat, 0, &task, search).0[0].clone().expect("four turns undo it")
         };
         assert_eq!(solve(BeamMoves::All), vec![sequence ^ 1]);
         for moves in [BeamMoves::Turns, BeamMoves::TurnsAsGiven] {

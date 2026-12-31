@@ -477,6 +477,9 @@ pub struct AlphaZeroTrainer<const G: usize, const P: usize, const N: usize> {
     imp: TrainerImpl<G, P, N>,
     device: NnDevice,
     net_config: AlphaZeroNetConfig,
+    /// The sequences the network's cubes have as moves, if they have room for any: saved with
+    /// the weights (see [`Self::record_sequences`]).
+    sequences: Option<crate::checkpoints::CubeSequences>,
     /// Factor of the EWA weights per step, `1 - 1 / window` (see [`Self::set_ewa_window`]).
     ewa_decay: f64,
     states_scratch: Vec<f32>,
@@ -499,6 +502,7 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
             imp,
             device,
             net_config,
+            sequences: None,
             ewa_decay: ewa_decay(AlphaZeroHyperparams::GENERIC.ewa_window),
             states_scratch: Vec::new(),
             policies_scratch: Vec::new(),
@@ -763,7 +767,16 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
             TrainerImpl::Tch(t) => t.save(&part)?,
         }
         crate::checkpoints::write_net_config(&part, &self.net_config).map_err(candle_core::Error::wrap)?;
+        if let Some(sequences) = &self.sequences {
+            crate::checkpoints::write_sequences(&part, sequences).map_err(candle_core::Error::wrap)?;
+        }
         std::fs::rename(&part, path).map_err(candle_core::Error::wrap)
+    }
+
+    /// Has every checkpoint saved from now on record `sequences`: the sequences of turns the
+    /// network's cubes have as moves, by cube size. The weights do not tell them.
+    pub fn record_sequences(&mut self, sequences: crate::checkpoints::CubeSequences) {
+        self.sequences = Some(sequences);
     }
 
     /// Loads model weights from a `.safetensors` checkpoint at `path` (written by either backend);
