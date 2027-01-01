@@ -10,8 +10,12 @@ final class CubeCoreTests: XCTestCase {
         struct NetCase: Decodable { let stickers: [UInt8], logits: [Float], value: Float }
         struct Search: Decodable { let width: Int, ranking: String, mass: Float, budget: Int, tries: Int }
         struct Solve: Decodable { let stickers: [UInt8], solution: [UInt8]?, tries: Int }
+        struct Ending: Decodable { let stickers: [UInt8], rest: [UInt8] }
         let moves: [String]
         let perms: [[UInt16]]
+        /// The first moves, quarter turns; the others are sequences of them.
+        let turns: Int
+        let endings: [Ending]
         let views: [[UInt8]]
         let net: [NetCase]
         let search: Search
@@ -31,6 +35,15 @@ final class CubeCoreTests: XCTestCase {
 
     static func modelPackage(_ size: Int) -> URL {
         ios.appending(path: "CubeSolver/CubeSolver/CubeNet\(size).mlpackage")
+    }
+
+    /// The moves of the network for `size`, as the app loads them: from the 3×3×3 on with the
+    /// sequences and endings of `CubeMoves<size>.json`.
+    func moves(_ size: Int) throws -> MoveSet {
+        let url = Self.ios.appending(path: "CubeSolver/CubeSolver/CubeMoves\(size).json")
+        guard size > 2 else { return MoveSet(cube: .of(size)) }
+        try XCTSkipUnless(FileManager.default.fileExists(atPath: url.path), "run ios/tools/make_model.sh \(size) first")
+        return try MoveSet(size: size, file: url)
     }
 
     func fixtures(_ size: Int) throws -> Fixtures {
@@ -59,9 +72,32 @@ final class CubeCoreTests: XCTestCase {
 
     func testMovesMatchRust() throws {
         for size in Self.sizes {
-            let (net, fixtures) = (NetCube.of(size), try fixtures(size))
-            XCTAssertEqual(net.perms, fixtures.perms, "size \(size)")
-            XCTAssertEqual((0..<net.moveCount).map { net.moveName(UInt8($0)) }, fixtures.moves, "size \(size)")
+            let (net, moves, fixtures) = (NetCube.of(size), try moves(size), try fixtures(size))
+            XCTAssertEqual(net.moveCount, fixtures.turns, "size \(size)")
+            XCTAssertEqual(moves.perms, fixtures.perms, "size \(size)")
+            XCTAssertEqual((0..<net.moveCount).map { net.moveName(UInt8($0)) }, Array(fixtures.moves[..<fixtures.turns]), "size \(size)")
+            // Every move's neighbour undoes it, and a sequence does what its turns do.
+            var rng = SystemRandomNumberGenerator()
+            let cube = (0..<30).reduce(net.solved) { cube, _ in net.applying(UInt8.random(in: 0..<UInt8(net.moveCount), using: &rng), to: cube) }
+            for move in 0..<UInt8(moves.count) {
+                XCTAssertEqual(moves.applying(move ^ 1, to: moves.applying(move, to: cube)), cube, "size \(size), move \(move)")
+                XCTAssertEqual(moves.turns[Int(move)].reduce(cube) { net.applying($1, to: $0) }, moves.applying(move, to: cube))
+            }
+        }
+    }
+
+    /// The cubes with a known rest of the way are the Rust solver's, and each rest solves its cube.
+    func testEndingsMatchRust() throws {
+        for size in Self.sizes where size > 2 {
+            let (net, moves, fixtures) = (NetCube.of(size), try moves(size), try fixtures(size))
+            XCTAssertFalse(fixtures.endings.isEmpty)
+            XCTAssertGreaterThan(moves.endingCount, 1000, "size \(size)")
+            for ending in fixtures.endings {
+                XCTAssertEqual(moves.ending(ending.stickers), ending.rest, "size \(size)")
+                XCTAssertEqual(ending.rest.reduce(ending.stickers) { net.applying($1, to: $0) }, net.solved)
+            }
+            XCTAssertNil(moves.ending(net.solved))
+            XCTAssertNil(moves.ending(net.applying(0, to: net.solved)))
         }
     }
 
@@ -158,7 +194,7 @@ final class CubeCoreTests: XCTestCase {
     func testNetworkMatchesRust() async throws {
         for size in Self.sizes {
             let cases = try fixtures(size).net
-            let moves = NetCube.of(size).moveCount
+            let moves = try moves(size).count
             for units in [MLComputeUnits.cpuOnly, try XCTUnwrap(Self.units.units)] {
                 let net = try await evaluator(size, units)
                 for batch in CoreMLEvaluator.batchSizes {
@@ -194,7 +230,7 @@ final class CubeCoreTests: XCTestCase {
             for scramble in scrambles[size]! {
                 let scrambled = try Notation.parse(scramble, size: size)
                 let cube = Cube.solved(size).applying(scrambled)
-                let result = try solve(cube, settings: .recommended(size: size), evaluator: net)
+                let result = try solve(cube, settings: .recommended(size: size), moves: try moves(size), evaluator: net)
                 let solution = try XCTUnwrap(result.solution, scramble)
                 for middleTurns in [true, false] {
                     let turns = solution.turns(middleTurns: middleTurns)
@@ -208,10 +244,11 @@ final class CubeCoreTests: XCTestCase {
 
     /// Solves `cubes` one after the other, as the app does, and checks each solution in both
     /// ways of writing it. Returns the cubes solved, and tries, evaluations, turns and seconds in all.
-    func solveAll(_ cubes: [Cube], settings: BeamSettings, evaluator: CoreMLEvaluator) throws -> (solved: Int, tries: Int, evaluations: Int, turns: Int, seconds: Double) {
+    func solveAll(_ cubes: [Cube], settings: BeamSettings, moves: MoveSet, evaluator: CoreMLEvaluator) throws -> (solved: Int, tries: Int, evaluations: Int, turns: Int, seconds: Double) {
         var sum = (solved: 0, tries: 0, evaluations: 0, turns: 0, seconds: 0.0)
         for cube in cubes {
-            let result = try solve(cube, settings: settings, evaluator: evaluator)
+            let result = try solve(cube, settings: settings, moves: moves, evaluator: evaluator)
+            XCTAssertLessThanOrEqual(result.solution?.turns().count ?? 0, settings.maxMoves)
             sum.tries += result.tries
             sum.evaluations += result.evaluations
             sum.seconds += result.seconds
@@ -231,7 +268,7 @@ final class CubeCoreTests: XCTestCase {
             let fixtures = try fixtures(size)
             let net = try await evaluator(size)
             let cubes = fixtures.solves.count
-            let swift = try solveAll(fixtures.solves.map { Cube(size: size, colors: $0.stickers) }, settings: fixtures.settings, evaluator: net)
+            let swift = try solveAll(fixtures.solves.map { Cube(size: size, colors: $0.stickers) }, settings: fixtures.settings, moves: try moves(size), evaluator: net)
             let rust = (
                 solved: fixtures.solves.filter { $0.solution != nil }.count,
                 tries: fixtures.solves.map(\.tries).reduce(0, +),
@@ -263,7 +300,7 @@ final class CubeCoreTests: XCTestCase {
             for width in parts[1].split(separator: ",").compactMap({ Int($0) }) {
                 var settings = fixtures.settings
                 settings.width = width
-                let sum = try solveAll(cubes, settings: settings, evaluator: net)
+                let sum = try solveAll(cubes, settings: settings, moves: try moves(size), evaluator: net)
                 let perCube = { (n: Double, digits: Int) in String(format: "%.\(digits)f", n / Double(cubes.count)) }
                 print(
                     "\(size)×\(size)×\(size) (\(Self.units.name)) width \(width): solved \(sum.solved)/\(cubes.count) ·",

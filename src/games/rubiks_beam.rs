@@ -51,7 +51,8 @@ pub enum BeamMoves {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BeamStop {
     Solved,
-    /// A kept cube had a known rest of the way ([`BeamSearch::endings`]), of this many moves.
+    /// A kept cube, or with [`BeamSearch::ahead`] a new one, had a known rest of the way
+    /// ([`BeamSearch::endings`]), of this many moves.
     Ending(usize),
     /// The task's quarter turns were used up.
     Budget,
@@ -77,6 +78,9 @@ pub struct Nearest<const S: usize> {
 #[derive(Clone, Debug)]
 pub struct BeamEnd<const S: usize> {
     pub solution: Option<Solution>,
+    /// Without a solution: the moves to the cube the search kept last whose path the policy finds
+    /// likeliest (of several the first), what the search would have gone on with.
+    pub way: Option<Solution>,
     pub stop: BeamStop,
     pub steps: usize,
     pub nearest: Vec<(u64, Nearest<S>)>,
@@ -299,7 +303,9 @@ impl fmt::Display for BeamRanking {
 /// turns suffice for the rest, of several in a step the one with the fewest turns in all. The
 /// rest costs no evaluation and no ranking, as a sequence that solves the cube costs none as a
 /// move of its own: so the endings taken tell which sequences the cube's moves lack
-/// ([`super::cube_growth`] chooses a cube's sequences so).
+/// ([`super::cube_growth`] chooses a cube's sequences so). With `ahead`, a step's new cubes are
+/// looked up as well, before the ranking drops most of them: a table lookup per new cube, as a
+/// way to solve with the table in place of sequences as moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BeamSearch {
     pub width: usize,
@@ -313,6 +319,7 @@ pub struct BeamSearch {
     pub moves: BeamMoves,
     pub nearest: Option<&'static [u64]>,
     pub endings: Option<&'static Endings>,
+    pub ahead: bool,
 }
 
 impl BeamSearch {
@@ -332,6 +339,7 @@ impl BeamSearch {
             moves: BeamMoves::All,
             nearest: None,
             endings: None,
+            ahead: false,
         }
     }
 
@@ -398,9 +406,9 @@ struct Beam<const S: usize, const P: usize> {
 }
 
 impl<const S: usize, const P: usize> Beam<S, P> {
-    /// The moves from the start to node `index` of the last level, then `last`.
-    fn path(&self, mut index: usize, last: CubeMove) -> Solution {
-        let mut moves = vec![last];
+    /// The moves from the start to node `index` of the last level.
+    fn to(&self, mut index: usize) -> Solution {
+        let mut moves = Vec::with_capacity(self.levels.len());
         for level in self.levels.iter().skip(1).rev() {
             let (parent, mv) = level[index];
             moves.push(mv);
@@ -408,6 +416,19 @@ impl<const S: usize, const P: usize> Beam<S, P> {
         }
         moves.reverse();
         moves
+    }
+
+    /// The moves from the start to node `index` of the last level, then `last`.
+    fn path(&self, index: usize, last: CubeMove) -> Solution {
+        let mut moves = self.to(index);
+        moves.push(last);
+        moves
+    }
+
+    /// The moves to the kept cube whose path the policy finds likeliest, of several the first.
+    fn likeliest(&self) -> Solution {
+        let better = |best: usize, (i, node): (usize, &Node<S, P>)| if node.log_p > self.frontier[best].log_p { i } else { best };
+        self.to(self.frontier.iter().enumerate().fold(0, better))
     }
 }
 
@@ -599,6 +620,9 @@ where
             steps[b] = step;
             beam.seen.start_step(memory);
             beam.cut = false;
+            // With `ahead`: the new cube with a known rest that takes the fewest turns in all.
+            let known = search.endings.filter(|_| search.ahead);
+            let mut ahead: Option<(usize, usize, CubeMove, &Vec<u8>)> = None;
             'expand: for (parent, node) in beam.frontier.iter().enumerate() {
                 moves.clear();
                 // A task's budget is in quarter turns: a sequence takes several of them.
@@ -633,10 +657,22 @@ where
                     if beam.seen.propose(&stickers) {
                         let log_p = node.log_p + node.priors[mv as usize];
                         let turns = node.turns + costs[mv as usize];
+                        if let Some(rest) = known.and_then(|known| known.get(stickers.as_slice())) {
+                            let all = usize::from(turns) + rest.len();
+                            if all <= beam.budget && ahead.is_none_or(|(least, ..)| all < least) {
+                                ahead = Some((all, parent, mv, rest));
+                            }
+                        }
                         let class = node.class ^ classes[mv as usize];
                         children.push(Child { beam: b, stickers, mv, turns, class, parent: parent as u32, log_p });
                     }
                 }
+            }
+            if let (true, Some((_, parent, mv, rest))) = (beam.alive, ahead) {
+                let mut solution = beam.path(parent, mv);
+                solution.extend(rest.iter().map(|&turn| CubeMove::from(turn)));
+                beam.solved = Some(solution);
+                (beam.alive, beam.stop) = (false, BeamStop::Ending(rest.len()));
             }
         }
         children.retain(|c| beams[c.beam].alive);
@@ -692,7 +728,8 @@ where
         } else {
             (vec![1.0; kept.len()], vec![[0.0; P]; kept.len()])
         };
-        for beam in beams.iter_mut().filter(|b| b.alive) {
+        // A search without new cubes ends below: it keeps the cubes it had.
+        for (beam, _) in beams.iter_mut().zip(&got_children).filter(|(beam, got)| beam.alive && **got) {
             beam.frontier.clear();
             beam.levels.push(Vec::new());
         }
@@ -717,7 +754,10 @@ where
             break;
         }
     }
-    let end = |(b, steps): (Beam<S, P>, usize)| BeamEnd { solution: b.solved, stop: b.stop, steps, nearest: b.nearest };
+    let end = |(b, steps): (Beam<S, P>, usize)| {
+        let way = b.solved.is_none().then(|| b.likeliest());
+        BeamEnd { solution: b.solved, way, stop: b.stop, steps, nearest: b.nearest }
+    };
     (beams.into_iter().zip(steps).map(end).collect(), net.evaluations)
 }
 
@@ -933,6 +973,8 @@ mod tests {
         assert_eq!((solved.stop, solved.steps, solved.solution.as_ref().map(Vec::len)), (BeamStop::Solved, 3, Some(3)));
         // Two turns do not undo three: the search ends at its budget, a turn from solved at best.
         assert_eq!((ends[1].stop, ends[1].steps, &ends[1].solution), (BeamStop::Budget, 2, &None));
+        // In place of a solution it has the way to a cube it kept last; a solved search has none.
+        assert_eq!((solved.way.as_ref(), ends[1].way.as_ref().map(Vec::len)), (None, Some(2)));
         let [(0, nearest)] = ends[1].nearest[..] else { panic!("one class, one cube: {:?}", ends[1].nearest) };
         assert_eq!((nearest.step, nearest.turns, nearest.unlike), (2, 2, unlike(&nearest.stickers)));
         assert!(nearest.unlike < unlike(&stickers));

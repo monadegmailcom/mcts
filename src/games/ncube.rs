@@ -447,8 +447,9 @@ struct Walk<const S: usize> {
 /// ([`StickerCube::cost`]).
 pub struct ScrambleWalks<C, const S: usize, const I: usize, const P: usize> {
     moves: Vec<CubeMove>,
-    sequences: Vec<CubeMove>,
-    sequence_share: f64,
+    /// Per sequence the cube has: the moves that are it or one of its images, and the share of
+    /// the steps that are one of them.
+    sequences: Vec<(Vec<CubeMove>, f64)>,
     depth: usize,
     distance: Distance,
     walks: Vec<Walk<S>>,
@@ -460,9 +461,8 @@ impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> Sc
     /// begun at depths that `rng` spreads evenly, so that the first batches hold every depth too.
     pub fn new(cubes: usize, moves: Vec<CubeMove>, depth: usize, distance: Distance, rng: &mut impl Rng) -> Self {
         let depth = depth.max(1);
-        let (sequences, sequence_share, cube) = (Vec::new(), 0.0, std::marker::PhantomData);
         let walks = Vec::with_capacity(cubes);
-        let mut walks = Self { moves, sequences, sequence_share, depth, distance, walks, cube };
+        let mut walks = Self { moves, sequences: Vec::new(), depth, distance, walks, cube: std::marker::PhantomData };
         for _ in 0..cubes {
             let mut walk = Walk { stickers: C::solved(), turns: 0, last: None, before: None };
             for _ in 0..rng.random_range(0..depth) {
@@ -473,11 +473,11 @@ impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> Sc
         walks
     }
 
-    /// These walks with a `share` of their steps one of `sequences` (moves of the cube that are
-    /// sequences of turns) in place of a turn.
-    pub fn with_sequences(mut self, sequences: Vec<CubeMove>, share: f64) -> Self {
-        self.sequence_share = if sequences.is_empty() { 0.0 } else { share.clamp(0.0, 1.0) };
-        self.sequences = sequences;
+    /// These walks with a share of their steps a sequence in place of a turn: per sequence of
+    /// `sequences` its moves (the sequence and its images, see [`sequence_moves`]) and the share of
+    /// the steps that are one of them.
+    pub fn with_sequences(mut self, sequences: Vec<(Vec<CubeMove>, f64)>) -> Self {
+        self.sequences = sequences.into_iter().filter(|(moves, share)| !moves.is_empty() && *share > 0.0).collect();
         self
     }
 
@@ -486,8 +486,13 @@ impl<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize> Sc
         if walk.turns >= self.depth {
             *walk = Walk { stickers: C::solved(), turns: 0, last: None, before: None };
         }
-        let sequence = self.sequence_share > 0.0 && rng.random_bool(self.sequence_share);
-        let mv = scramble_turn(if sequence { &self.sequences } else { &self.moves }, walk.last, walk.before, rng);
+        // A sequence by its share of the steps, a turn for the rest of them.
+        let mut left = if self.sequences.is_empty() { 0.0 } else { rng.random::<f64>() };
+        let sequence = self.sequences.iter().find(|(_, share)| {
+            left -= share;
+            left < 0.0
+        });
+        let mv = scramble_turn(sequence.map_or(&self.moves, |(moves, _)| moves), walk.last, walk.before, rng);
         walk.stickers = C::turn(&walk.stickers, mv);
         (walk.before, walk.last, walk.turns) = (walk.last, Some(mv), walk.turns + C::cost(mv));
         mv
@@ -808,6 +813,22 @@ pub(crate) fn with_chosen_sequences() {
 /// ([`set_sequences`]), none otherwise.
 pub fn sequences(n: usize) -> &'static [String] {
     SEQUENCES[n].get_or_init(Vec::new)
+}
+
+/// Per sequence of the `n`-cube with room for them ([`sequences`]), in their order: the moves
+/// that are the sequence or one of its [`images`].
+pub fn sequence_moves(n: usize) -> &'static [std::ops::Range<usize>] {
+    static MOVES: [OnceLock<Vec<std::ops::Range<usize>>>; MAX_SIZE + 1] = [const { OnceLock::new() }; MAX_SIZE + 1];
+    MOVES[n].get_or_init(|| {
+        let base = CubeTables::with_moves(n, all_turns(n));
+        let mut next = base.moves();
+        let moves = |word: &String| {
+            let first = next;
+            next += images(base, word).len();
+            first..next
+        };
+        sequences(n).iter().map(moves).collect()
+    })
 }
 
 /// The usual number of moves of the `n`-cube.
@@ -1371,9 +1392,11 @@ mod tests {
         let turns = SequenceCube4::turns() as CubeMove;
         let moves = (0..turns).collect();
         let walks = ScrambleWalks::<SequenceCube4, 96, 576, SLOTTED_MOVES>::new(64, moves, DEPTH, distance, &mut rng);
-        let mut walks = walks.with_sequences((turns..120).collect(), 0.3);
+        // The first two of the cube's three sequences, one twice as often as the other.
+        let moves = |word: usize| sequence_moves(4)[word].clone().map(|mv| mv as CubeMove).collect::<Vec<_>>();
+        let mut walks = walks.with_sequences(vec![(moves(0), 0.2), (moves(1), 0.1)]);
         let mut batch = FlatBatch::default();
-        let (mut sequences, mut positions, mut before) = (0, 0, Vec::new());
+        let (mut sequences, mut first, mut positions, mut before) = (0, 0, 0, Vec::new());
         for _ in 0..200 {
             walks.fill(&mut batch, &mut rng);
             let states = batch.states.as_chunks::<576>().0;
@@ -1391,12 +1414,14 @@ mod tests {
                     assert_eq!(SequenceCube4::turn(cube, back[0] as CubeMove), from, "cube {i} at depth {depth}");
                 }
                 sequences += usize::from(cost > 1);
+                first += usize::from(sequence_moves(4)[0].contains(&back[0]));
+                assert!(back[0] < sequence_moves(4)[1].end, "the third sequence has no share");
                 positions += 1;
             }
             before = now;
         }
-        let share = sequences as f64 / positions as f64;
-        assert!((0.27..0.33).contains(&share), "sequences are {share} of the steps");
+        let (share, first) = (sequences as f64 / positions as f64, first as f64 / positions as f64);
+        assert!((0.27..0.33).contains(&share) && (0.18..0.22).contains(&first), "sequences {share}, the first {first}");
     }
 
 }

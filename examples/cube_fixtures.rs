@@ -4,11 +4,18 @@
 //!
 //! ```text
 //! cargo run --release --features metal,tch --example cube_fixtures -- [cube=3] \
-//!     [model=scramble234.safetensors] [out=ios/generated/fixtures3.json] [cubes=100] [scramble=100] [seed=2] \
-//!     [width=…] [ranking=…] [mass=…] [budget=…] [tries=24]
+//!     [model=chosen234_epoch012.safetensors] [out=ios/generated/fixtures3.json] \
+//!     [moves_out=ios/CubeSolver/CubeSolver/CubeMoves3.json] [cubes=100] [scramble=100] [seed=2] \
+//!     [width=…] [ranking=…] [mass=…] [budget=…] [tries=24] [chosen=1]
 //! ```
 //!
-//! `cube` is 2, 3 (with its middle layers' turns) or 4: the sizes of the one network `scramble234`.
+//! `cube` is 2, 3 (with its middle layers' turns) or 4: the sizes of the one network `chosen234`
+//! (`docs/playbooks/cube-ladder-plan.md`, section 22). From the 3x3x3 on its cubes have sequences
+//! of turns as moves: those the checkpoint records, or the ones chosen by hand for a checkpoint
+//! from before they were recorded (`chosen=0` for a network of single turns, which has neither
+//! and gets no `moves_out`). A search there also ends where it keeps a cube that one known
+//! commutator solves ([`mcts::games::cube_growth`]). What the app needs of this beside the
+//! network goes to `moves_out`: each sequence as the cube's turns, and those endings.
 //! The default search of each size is the app's (`BeamSettings.recommended` in `ios/CubeCore`).
 
 use std::time::Instant;
@@ -18,7 +25,10 @@ use serde::Serialize;
 
 use mcts::backend::{Backend, NnDevice};
 use mcts::checkpoints;
-use mcts::games::ncube::{Cube2, Cube4, CubeLayout, CubeViews, SliceCube3, StickerCube};
+use mcts::games::cube_growth::{self, Growth};
+use mcts::games::ncube::{
+    Cube2, CubeLayout, CubeMove, CubeViews, SLOTTED_MOVES, SequenceCube3, SequenceCube4, StickerCube, sequences,
+};
 use mcts::games::rubiks_beam::{BeamRanking, BeamSearch, BeamTask, beam_solve_views};
 use mcts::inference::BatchEvaluator;
 use mcts::training::AlphaZeroTrainer;
@@ -26,9 +36,11 @@ use mcts::training::AlphaZeroTrainer;
 #[derive(Serialize)]
 struct Fixtures {
     model: String,
-    /// Per move, in notation and as a permutation: `next[i] = current[perm[i]]`.
+    /// Per move, in notation and as a permutation: `next[i] = current[perm[i]]`. The first
+    /// `turns` are single quarter turns, the others sequences of them.
     moves: Vec<String>,
     perms: Vec<Vec<u8>>,
+    turns: usize,
     /// The 24 views of the first cube ([`CubeViews`]).
     views: Vec<Vec<u8>>,
     layout: Layout,
@@ -39,6 +51,25 @@ struct Fixtures {
     solves: Vec<Solve>,
     /// Network evaluations of all solves.
     evaluations: u64,
+    /// Some cubes with a known rest of the way, each with that rest.
+    endings: Vec<Ending>,
+}
+
+/// What the app's solver needs of a cube beside its network.
+#[derive(Serialize)]
+struct Moves {
+    /// The words of the sequences the cube has as moves, in notation.
+    words: Vec<String>,
+    /// Per move that is a sequence, in the network's order: its quarter turns as moves.
+    sequences: Vec<Vec<CubeMove>>,
+    /// The known rests of the way: each solves the cube that undoing it makes of the solved one.
+    endings: Vec<Vec<u8>>,
+}
+
+#[derive(Serialize)]
+struct Ending {
+    stickers: Vec<u8>,
+    rest: Vec<u8>,
 }
 
 /// The brick network's geometry of the cube ([`CubeLayout`]).
@@ -49,6 +80,7 @@ struct Layout {
     brick_position: Vec<f32>,
     layer_position: Vec<f32>,
     moves: Vec<i64>,
+    sequence_position: Vec<f32>,
 }
 
 #[derive(Serialize)]
@@ -70,7 +102,8 @@ struct SearchSettings {
 #[derive(Serialize)]
 struct Solve {
     stickers: Vec<u8>,
-    solution: Option<Vec<u16>>,
+    /// Quarter turns: a sequence as its turns.
+    solution: Option<Vec<CubeMove>>,
     /// The views searched.
     tries: usize,
 }
@@ -89,29 +122,39 @@ impl Args {
 
 fn main() -> Result<(), String> {
     let args = Args(std::env::args().skip(1).collect());
-    match args.get("cube", 3)? {
-        2 => write::<Cube2, 24, 144, 6>(&args, (100, 16, "policy", 1.0, 30)),
-        3 => write::<SliceCube3, 54, 324, 18>(&args, (100, 64, "policy", 0.35, 100)),
-        4 => write::<Cube4, 96, 576, 24>(&args, (10, 4096, "parent0.0307", 0.35, 200)),
+    let cube = args.get("cube", 3)?;
+    if cube > 2 {
+        // Before any cube of the process is made: its moves.
+        let model = checkpoints::path(&args.get("model", MODEL.to_string())?);
+        let chosen = args.get("chosen", 1)? != 0;
+        cube_growth::set(&cube_growth::given(Some(&model), chosen, "")?, [cube])?;
+    }
+    match cube {
+        2 => write::<Cube2, 24, 144, 6>(&args, (100, 16, 30)),
+        3 => write::<SequenceCube3, 54, 324, SLOTTED_MOVES>(&args, (100, 64, 40)),
+        4 => write::<SequenceCube4, 96, 576, SLOTTED_MOVES>(&args, (100, 128, 200)),
         n => Err(format!("cube={n}: the network solves 2, 3 and 4")),
     }
 }
 
-/// The defaults of a cube size: cubes, beam width, ranking, mass and move budget.
-type Defaults = (usize, usize, &'static str, f32, usize);
+const MODEL: &str = "chosen234_epoch012.safetensors";
+
+/// The defaults of a cube size: cubes, beam width and budget in quarter turns.
+type Defaults = (usize, usize, usize);
 
 fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
     args: &Args,
-    (cubes, width, ranking, mass, budget): Defaults,
+    (cubes, width, budget): Defaults,
 ) -> Result<(), String> {
-    let model: String = args.get("model", "scramble234.safetensors".into())?;
+    let model: String = args.get("model", MODEL.into())?;
     let out: String = args.get("out", format!("ios/generated/fixtures{}.json", C::SIZE))?;
+    let moves_out: String = args.get("moves_out", format!("ios/CubeSolver/CubeSolver/CubeMoves{}.json", C::SIZE))?;
     let cubes: usize = args.get("cubes", cubes)?;
     let scramble: usize = args.get("scramble", 100)?;
     let seed: u64 = args.get("seed", 2)?;
     let width: usize = args.get("width", width)?;
-    let ranking: BeamRanking = args.get::<String>("ranking", ranking.into())?.parse()?;
-    let mass: f32 = args.get("mass", mass)?;
+    let ranking: BeamRanking = args.get::<String>("ranking", "policy".into())?.parse()?;
+    let mass: f32 = args.get("mass", 1.0)?;
     let budget: usize = args.get("budget", budget)?;
     let tries: usize = args.get("tries", CubeViews::<S>::COUNT)?;
 
@@ -127,7 +170,8 @@ fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     println!("{device} · {}", path.display());
 
     let identity: [u8; S] = std::array::from_fn(|i| i as u8);
-    let perms = (0..P as u16).map(|mv| C::turn(&identity, mv).to_vec()).collect();
+    let all_moves = || 0..C::moves() as CubeMove;
+    let perms = all_moves().map(|mv| C::turn(&identity, mv).to_vec()).collect();
     let layout = CubeLayout::new(C::SIZE, P);
 
     // The cubes as the lab's benchmarks scramble them (the same random stream).
@@ -150,23 +194,25 @@ fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     let net = probes
         .iter()
         .zip(logits.iter().zip(&values))
-        .map(|(t, (l, v))| NetCase { stickers: t.stickers.to_vec(), logits: l.to_vec(), value: v[0] })
+        .map(|(t, (l, v))| NetCase { stickers: t.stickers.to_vec(), logits: l[..C::moves()].to_vec(), value: v[0] })
         .collect();
 
     let all = CubeViews::<S>::new::<C, I, P>();
     let views = (0..CubeViews::<S>::COUNT).map(|view| all.apply(view, &tasks[0].stickers).to_vec()).collect();
 
-    let search = BeamSearch { mass, ..BeamSearch::new(width, ranking, 8192) };
+    // A cube with sequences as moves has its table of known rests of the way.
+    let known = (C::moves() > C::turns()).then(|| &Growth::get(C::SIZE, Some(&checkpoints::dir())).endings);
+    let search = BeamSearch { mass, endings: known, ..BeamSearch::new(width, ranking, 8192) };
     let t = Instant::now();
     let (found, evaluations) = beam_solve_views::<C, _, S, I, P>(evaluator, &tasks, search, tries, 1, 4);
-    let solves: Vec<Solve> = tasks
-        .iter()
-        .zip(found)
-        .map(|(task, (solution, tries))| Solve { stickers: task.stickers.to_vec(), solution, tries })
-        .collect();
+    let solve = |(task, (solution, tries)): (&BeamTask<S>, (Option<Vec<CubeMove>>, usize))| {
+        let solution = solution.map(|moves| C::expand(&moves));
+        Solve { stickers: task.stickers.to_vec(), solution, tries }
+    };
+    let solves: Vec<Solve> = tasks.iter().zip(found).map(solve).collect();
     let solved: Vec<usize> = solves.iter().filter_map(|s| s.solution.as_ref().map(Vec::len)).collect();
     println!(
-        "solved {}/{} · {:.1}k evaluations per cube · {:.1} moves · {:.2} tries · {:.1} s",
+        "solved {}/{} · {:.1}k evaluations per cube · {:.1} quarter turns · {:.2} tries · {:.1} s",
         solved.len(),
         solves.len(),
         evaluations as f64 / solves.len() as f64 / 1000.0,
@@ -175,10 +221,15 @@ fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         t.elapsed().as_secs_f64()
     );
 
+    // In one order every time: by the rest, then the cube.
+    let mut rests: Vec<(&Vec<u8>, &Vec<u8>)> = known.iter().flat_map(|known| known.iter()).collect();
+    rests.sort_unstable_by_key(|&(cube, rest)| (rest, cube));
+    let ending = |&(cube, rest): &(&Vec<u8>, &Vec<u8>)| Ending { stickers: cube.clone(), rest: rest.clone() };
     let fixtures = Fixtures {
         model,
-        moves: (0..P as u16).map(C::move_name).collect(),
+        moves: all_moves().map(C::move_name).collect(),
         perms,
+        turns: C::turns(),
         views,
         layout: Layout {
             bricks: layout.bricks,
@@ -186,16 +237,30 @@ fn write<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             brick_position: layout.brick_position,
             layer_position: layout.layer_position,
             moves: layout.moves,
+            sequence_position: layout.sequence_position,
         },
         net,
         search: SearchSettings { width, ranking: ranking.to_string(), mass, budget, tries },
         solves,
         evaluations,
+        endings: rests.iter().take(32).map(ending).collect(),
     };
-    if let Some(dir) = std::path::Path::new(&out).parent() {
-        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let write = |out: &str, json: String| -> Result<(), String> {
+        if let Some(dir) = std::path::Path::new(out).parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(out, json).map_err(|e| e.to_string())?;
+        println!("📝 {out}");
+        Ok(())
+    };
+    write(&out, serde_json::to_string(&fixtures).map_err(|e| e.to_string())?)?;
+    if known.is_some() {
+        let moves = Moves {
+            words: sequences(C::SIZE).to_vec(),
+            sequences: (C::turns() as CubeMove..C::moves() as CubeMove).map(|mv| C::expand(&[mv])).collect(),
+            endings: rests.iter().map(|&(_, rest)| rest.clone()).collect(),
+        };
+        write(&moves_out, serde_json::to_string(&moves).map_err(|e| e.to_string())?)?;
     }
-    std::fs::write(&out, serde_json::to_string(&fixtures).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    println!("📝 {out}");
     Ok(())
 }

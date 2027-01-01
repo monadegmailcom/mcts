@@ -2,7 +2,7 @@
 a Core ML model of one cube size for the iOS solver.
 
     uv venv -p 3.13 .venv && uv pip install coremltools numpy
-    .venv/bin/python ios/tools/convert_coreml.py checkpoints/scramble234.safetensors \
+    .venv/bin/python ios/tools/convert_coreml.py checkpoints/chosen234_epoch012.safetensors \
         ios/generated/fixtures3.json ios/CubeSolver/CubeSolver/CubeNet3.mlpackage
 
 The network's weights fit every cube size; what depends on the size is its geometry: which stickers
@@ -11,7 +11,9 @@ make a brick, where the bricks and layers sit, and which layer each move turns. 
 from it alone is computed here once, so the model is plain layers:
 
 - the bricks' colours and positions become one linear layer from the stickers,
-- the weights of the brick mixtures and of the moves become constants.
+- the weights of the brick mixtures and of the moves become constants: a turn's from its layer's
+  position, and those of a sequence of turns that is a move from the positions of its turns'
+  layers (`sequence_fc`), after the turns' in the order of the fixtures.
 
 Input `x`: one-hot stickers, `[batch, 36 n²]`; outputs `logits` `[batch, moves]` and `value`
 `[batch, 1]`. The batch is one of a few fixed sizes (the solver pads to the next one), so the model
@@ -49,7 +51,7 @@ def geometry(w, layout):
 
     Returns the linear layer from the one-hot stickers to every brick's `brick_dim` numbers before
     their norm (weight `[bricks × brick_dim, inputs]` and bias), the mixtures' weights
-    `[filters, bricks]` and the moves' weights `[moves, head_hidden]`.
+    `[filters, bricks]` and the moves' weights `[moves, head_hidden]`, sequences included.
     """
     bricks = layout["bricks"]
     stickers = np.array(layout["stickers"]).reshape(bricks, 6)
@@ -69,6 +71,10 @@ def geometry(w, layout):
     filters = linear(relu(linear(brick_position, "filter_fc1")), "filter_fc2").T / np.sqrt(bricks)
     head = w["policy_fc1.weight"].shape[0]
     moves = linear(relu(linear(layer_position, "layer_fc1")), "layer_fc2").reshape(-1, head)[layout["moves"]]
+    sequences = np.array(layout.get("sequence_position", []), dtype=np.float32)
+    if sequences.size:
+        sequences = sequences.reshape(-1, w["sequence_fc1.weight"].shape[1])
+        moves = np.concatenate([moves, linear(relu(linear(sequences, "sequence_fc1")), "sequence_fc2")])
     return weight.reshape(bricks * dim, -1), bias.reshape(-1), filters.astype(np.float32), moves.astype(np.float32)
 
 

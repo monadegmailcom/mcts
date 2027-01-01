@@ -6,25 +6,31 @@ import Observation
 /// Runs the searches off the main thread, on the network for the cube size in use, loaded for the
 /// GPU when first needed. Another size's network takes its place, so a phone holds one at a time.
 actor SolverEngine {
-    private var evaluator: CoreMLEvaluator?
+    /// The network and the moves it answers for: from the 3×3×3 on the cube's turns and
+    /// sequences of them, which come in a file beside the network, with the cube's endings.
+    private var loaded: (evaluator: CoreMLEvaluator, moves: MoveSet)?
 
-    private func loaded(_ size: Int) throws -> CoreMLEvaluator {
-        if let evaluator, evaluator.size == size { return evaluator }
+    private func network(_ size: Int) throws -> (evaluator: CoreMLEvaluator, moves: MoveSet) {
+        if let loaded, loaded.evaluator.size == size { return loaded }
         guard let url = Bundle.main.url(forResource: "CubeNet\(size)", withExtension: "mlmodelc") else {
             throw SolverError.noModel(size)
         }
-        let evaluator = CoreMLEvaluator(compiledModel: url, size: size, computeUnits: .cpuAndGPU)
-        self.evaluator = evaluator
-        return evaluator
+        let file = Bundle.main.url(forResource: "CubeMoves\(size)", withExtension: "json")
+        let moves = try file.map { try MoveSet(size: size, file: $0) } ?? MoveSet(cube: .of(size))
+        let loaded = (CoreMLEvaluator(compiledModel: url, size: size, computeUnits: .cpuAndGPU), moves)
+        self.loaded = loaded
+        return loaded
     }
 
     /// Loads the network for `size` and prepares it for beams of up to `width` cubes.
     func prepare(_ size: Int, width: Int) throws {
-        try loaded(size).prepare(cubes: width)
+        let (evaluator, moves) = try network(size)
+        try evaluator.prepare(cubes: width, moves: moves.count)
     }
 
     func solve(_ cube: Cube, settings: BeamSettings, onTry: @Sendable (Int) -> Void) throws -> SolveResult {
-        try CubeCore.solve(cube, settings: settings, evaluator: loaded(cube.size), onTry: onTry) { Task.isCancelled }
+        let (evaluator, moves) = try network(cube.size)
+        return try CubeCore.solve(cube, settings: settings, moves: moves, evaluator: evaluator, onTry: onTry) { Task.isCancelled }
     }
 }
 
@@ -43,10 +49,9 @@ enum SolverError: Error, CustomStringConvertible {
 @Observable
 final class Solver {
     /// Per cube size with a network, the beam widths its slider offers; the default is the solver's
-    /// (`BeamSettings.recommended`). The narrowest still solves most cubes within the tries. The
-    /// widest holds a try to about 20 s and the app to 0.4 GB on an M-series Mac, which is
-    /// estimated as one to three minutes on an iPhone SE (`ios/README.md`).
-    static let widths: [Int: ClosedRange<Int>] = [2: 1...256, 3: 4...1024, 4: 1024...16384]
+    /// (`BeamSettings.recommended`). The narrowest still solved all of 100 cubes within the tries
+    /// on a Mac; a wider beam finds shorter solutions and takes longer (`ios/README.md`).
+    static let widths: [Int: ClosedRange<Int>] = [2: 1...256, 3: 8...1024, 4: 16...2048]
     static let sizes = widths.keys.sorted()
 
     let scene = CubeScene(size: 3)

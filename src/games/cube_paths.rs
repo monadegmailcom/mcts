@@ -179,6 +179,39 @@ impl<'a> PathAnalysis<'a> {
         self.groups.out_of_place(&self.after(word))
     }
 
+    /// The most bricks out of place that count as few: half of what one turn takes out of place.
+    pub fn few(&self) -> usize {
+        self.few
+    }
+
+    /// The stretches of `run` of up to `longest` moves that change few bricks and hold no shorter
+    /// stretch that does, each as its start and its moves: a commutator without the setup turns
+    /// around it, which change as many bricks as it does. A stretch that holds one that changes
+    /// nothing is none.
+    pub fn cores(&self, run: &[u8], longest: usize) -> Vec<(usize, usize)> {
+        // Per start the end of its shortest stretch that changes at most few bricks, and whether
+        // it changes any.
+        let shortest = |start: usize| {
+            let mut cube = self.solved.clone();
+            (1..=longest.min(run.len() - start)).find_map(|moves| {
+                cube = turned(self.tables, &cube, run[start + moves - 1]);
+                let bricks = self.groups.out_of_place(&cube).0;
+                (bricks <= self.few).then_some((start + moves, bricks > 0))
+            })
+        };
+        let (mut cores, mut within) = (Vec::new(), usize::MAX);
+        for start in (0..run.len()).rev() {
+            if let Some((end, changes)) = shortest(start) {
+                if changes && end < within {
+                    cores.push((start, end - start));
+                }
+                within = within.min(end);
+            }
+        }
+        cores.reverse();
+        cores
+    }
+
     /// Per move of `path`: whether it lies in a stretch of up to `longest` moves that changes few
     /// bricks, and whether it begins one.
     pub fn in_few(&self, path: &[u8], longest: usize) -> Vec<(bool, bool)> {
@@ -575,5 +608,25 @@ mod tests {
         let sorted = |path: &Vec<u8>| path.iter().copied().collect::<std::collections::BTreeSet<u8>>();
         let shuffled = analysis.shuffled(std::slice::from_ref(&path), 5, 7);
         assert!(shuffled.len() == 5 && shuffled.iter().all(|other| sorted(other) == sorted(&path) && other.len() == 9));
+    }
+
+    #[test]
+    fn a_commutator_is_found_without_the_setup_turns_around_it() {
+        let tables = CubeTables::with_moves(4, 24);
+        let analysis = PathAnalysis::new(tables);
+        assert_eq!(analysis.few(), 6);
+        // A path is the cube's moves: where a layer is held still, not the layers that turn.
+        let moves = |word: &str| analysis.words.moves(&tables.parse(word).unwrap());
+        // Two cycles of three centres, and around them a turn and its undoing: six centres too.
+        let run = moves("F U 2U 2L 2U' 2L' U' F");
+        assert_eq!(analysis.changed(&run[1..7]).0, 6);
+        assert_eq!(analysis.cores(&run, 10), [(2, 4)]);
+        // A cycle of three edges between its setup turns, then the centres again.
+        let run = moves("U L F L' 2F' L F' L' 2F U' D 2U 2L 2U' 2L'");
+        assert_eq!(analysis.cores(&run, 10), [(1, 8), (11, 4)]);
+        assert_eq!(analysis.cores(&run, 7), [(11, 4)]);
+        // Four turns of one layer change nothing, and nothing that holds them counts.
+        let run = moves("2U 2L 2U' U U U U 2L'");
+        assert!(analysis.cores(&run, 10).is_empty());
     }
 }

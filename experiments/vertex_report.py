@@ -86,7 +86,8 @@ def solves(run, folder, epoch):
         if not os.path.exists(path):
             continue
         for record in map(json.loads, open(path)):
-            if record["step"] != step:
+            # A run with sequences as moves ends its searches by the table of known commutators too.
+            if record["step"] not in (step, step + ":endings"):
                 continue
             stats = record["stats"]
             solved, cubes = stats["solved"][0], stats["reached"][0]
@@ -120,17 +121,24 @@ def main():
         print(f"| {epoch} | {records[-1].get('learning_rate', 0):.2e} | {speed / 1e3:.0f} | " + " | ".join(cells) + " |")
     found = [(epoch, g) for epoch, records in epochs for g in records[-1].get("growth", [])]
     if found:
-        print("\nSequences the run looked for at each hour's end, on fresh full scrambles: searches that failed · of "
-              "them one known sequence from solved · the commonest such sequence, in how many · what the rule did\n")
-        print("| Hour | Cube | Width | Failed | One sequence from solved | Commonest | Rule |")
-        print("|---|---|---|---|---|---|---|")
+        print("\nSequences the run looked for at each hour's end, on fresh full scrambles: searches that failed · "
+              "searches a known commutator ended · the cube's sequences: % of the solutions' moves → % of the "
+              "walks' steps from then on · the sequence the rule names, or else the one no move yet that the "
+              "most solutions hold, with the solutions and the searches that hold it · what the rule did\n")
+        print("| Hour | Cube | Width | Failed | Ended by the table | Sequences: used → trained | Sequence | Rule |")
+        print("|---|---|---|---|---|---|---|---|")
         for epoch, g in found:
             probe, verdict = g["probe"], g["verdict"]
-            top = probe["candidates"][0] if probe["candidates"] else None
-            top = f"{top['word']} ({top['what']}, {top['turns']} turns) in {top['hits']}" if top else "–"
+            added = verdict.get("Add") if isinstance(verdict, dict) else None
+            new = [c for c in probe["candidates"] if not c["is_move"]]
+            top = next((c for c in new if c["word"] == added), new[0] if new else None)
+            top = (f"{top['word']} ({top['what']}): {top['solutions']['paths']} solutions, "
+                   f"{top['searches']['paths']} searches") if top else "–"
+            used = " ".join(f"{100 * taken / max(probe['solution_moves'], 1):.1f}" for taken in probe["taken"])
+            trained = " ".join(f"{100 * share:.1f}" for share in g.get("shares", []))
             rule = verdict if isinstance(verdict, str) else " ".join(f"{k}: {v}" for k, v in verdict.items())
             print(f"| {epoch} | {g['cube']}×{g['cube']}×{g['cube']} | {g['width']} | {probe['failed']}/{probe['cubes']} | "
-                  f"{probe['explained']} | {top} | {rule} |")
+                  f"{probe['ended']} | {used + ' → ' + trained if used else '–'} | {top} | {rule} |")
     print("\nThe benchmark's fixed cubes: solved · mean solution in quarter turns · thousand evaluations per cube · "
           "seconds for all cubes · share of the moves that are sequences · solutions with a sequence as last move / earlier\n")
     print("| Hour | " + " | ".join(name for *_, name in ROWS) + " |")

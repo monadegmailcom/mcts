@@ -46,7 +46,8 @@
 //!     three bricks solves ends the search with it, see [`BeamSearch::endings`]: the commutators
 //!     of parts up to `parts=3` moves between setups, up to `longest=14` moves in all; the
 //!     report tells the kinds of sequences taken, the candidates for moves, see
-//!     [`endings_report`]).
+//!     [`endings_report`]), or `endingsahead` (the same for every new cube of a step, before
+//!     the ranking drops most of them: the table as a way to solve).
 //! - A beam step records each solved cube's shortest solution (`paths` in the results file). With
 //!   `tries<k>` and without views these are the cube's own moves; with `views<k>` they are turned
 //!   back from the view that found them.
@@ -77,9 +78,19 @@
 //!   solution's length and a cube's budget count a sequence's turns)
 //! - `grow=<width>` in place of a plan: which sequence the cube lacks, as a run with `grow=1`
 //!   asks at an epoch's end (see [`mcts::games::cube_growth`]): the cubes are solved by a beam
-//!   of this width, ranked as `grow_ranking=policy`, and the searches that fail are searched
-//!   again to see which known sequence would have finished them; with the rule's verdict
-//!   (`grow_fail=0.05`, `grow_hits=10`, `grow_share=0.25`, as in `train_rubiks`)
+//!   of this width, ranked as `grow_ranking=policy`, that ends where it keeps a cube one known
+//!   commutator solves; the paths of the searches, of the failed ones too, are read turn by turn
+//!   for the stretches that change few bricks (of the `kinds=12` first the report says how many
+//!   solutions and how many searches hold each, beside how many would with the same turns in
+//!   other orders), with the rule's verdict (`grow_fail=0.05`, `grow_hits=10`, `grow_share=0.2`,
+//!   `grow_most=0.5`, as in `train_rubiks`) and how often the paths take each sequence the cube
+//!   has, beside its share of the walks (`sequence_share=0.15`) and what that would become
+//! - `along=<width>` in place of a plan: what the policy says on the way of solutions, apart from
+//!   what a search takes of it. The cubes are solved by a beam of this width (ranked as
+//!   `grow_ranking=policy`), the network is asked on every cube of each solution, and per tenth
+//!   of a solution's quarter turns the report says how much of the policy lies on sequences, how
+//!   often its first choice is one, how often the search's move is one, and how often the
+//!   search's move is the policy's first choice.
 //! - instead of a plan, without a network:
 //!   - `analyze=<results>`: what the solutions recorded in `<results>.jsonl` do on their way (see
 //!     [`mcts::games::cube_paths`]): whether the piece groups come into order one after another,
@@ -128,7 +139,7 @@ use mcts::games::cube_paths::PathAnalysis;
 use mcts::games::cube_growth::{self, Growth, Rule};
 use mcts::games::ncube::{
     Cube2, Cube4, Cube5, CubeMove, CubeTables, CubeViews, FreeCube4, MAX_SIZE, SLOTTED_MOVES, SequenceCube3, SequenceCube4,
-    SequenceCube5, SliceCube3, StickerCube, scramble_turn,
+    SequenceCube5, SliceCube3, StickerCube, all_turns, scramble_turn,
 };
 use mcts::games::rubiks_beam::{
     BeamEnd, BeamMoves, BeamRanking, BeamSearch, BeamStop, BeamTask, Endings, Nearest, beam_search_many,
@@ -296,8 +307,9 @@ impl Step {
                         search.moves = BeamMoves::TurnsAsGiven;
                     } else if *option == "nearest" {
                         search.nearest = Some(&[]);
-                    } else if *option == "endings" {
+                    } else if *option == "endings" || *option == "endingsahead" {
                         search.endings = Some(no_endings());
+                        search.ahead = *option == "endingsahead";
                     } else {
                         search.ranking = option.parse()?;
                     }
@@ -334,7 +346,7 @@ impl Step {
                     name += ":nearest";
                 }
                 if search.endings.is_some() {
-                    name += ":endings";
+                    name += if search.ahead { ":endingsahead" } else { ":endings" };
                 }
                 match views {
                     Views::All(1) => {}
@@ -459,6 +471,7 @@ where
         fail: args.get("grow_fail", rule.fail)?,
         hits: args.get("grow_hits", rule.hits)?,
         share: args.get("grow_share", rule.share)?,
+        most: args.get("grow_most", rule.most)?,
     };
     let search = BeamSearch::new(width, args.get("grow_ranking", BeamRanking::Policy)?, batch);
     let search = BeamSearch { distance: RubiksSettings::default().distance(), ..search };
@@ -467,31 +480,112 @@ where
     println!("endings: {} cubes ({:.0} s)", growth.endings.len(), clock.elapsed().as_secs_f64());
     let group = (children / ((C::moves() - 1) * width * threads)).max(1);
     let clock = Instant::now();
-    let probe = cube_growth::probe::<C, E, S, I, P>(net, tasks, search, group, threads, growth);
+    let probe = cube_growth::probe::<C, E, S, I, P>(net, tasks, search, (group, threads), growth, args.get("seed", 1)?);
     println!(
-        "width {width}: {} of {} searches failed, {} of them one known sequence from solved · {:.0}k evaluations per cube · \
-         {:.0} s",
+        "width {width}: {} of {} searches failed, {} ended by a known sequence · {:.1} moves per path · {:.0}k evaluations per \
+         cube · {:.0} s",
         probe.failed,
         probe.cubes,
-        probe.explained,
+        probe.ended,
+        probe.moves as f64 / probe.cubes as f64,
         probe.evaluations as f64 / 1e3 / probe.cubes as f64,
         clock.elapsed().as_secs_f64()
     );
-    for c in &probe.candidates {
-        let is_move = if c.is_move { " · a move already" } else { "" };
-        println!("  {:>3} × {} · {} · {} turns{is_move}", c.hits, c.word, c.what, c.turns);
+    let percent = |shares: &[f64]| shares.iter().map(|share| format!("{:.1}", 100.0 * share)).collect::<Vec<_>>().join(" ");
+    if !probe.taken.is_empty() {
+        let even = cube_growth::even_shares(C::SIZE, args.get("sequence_share", 0.15)?);
+        let (used, followed) = (percent(&probe.used()), percent(&rule.followed(&even, &probe)));
+        println!("the cube's sequences: {used}% of the solutions' moves; of the walks {}%, then {followed}%", percent(&even));
     }
-    println!("rule (fail {}, hits {}, share {}): {}", rule.fail, rule.hits, rule.share, rule.verdict(C::SIZE, &probe));
+    println!("solutions that hold it, by chance · searches, by chance · stretch of single turns that changes few bricks");
+    for c in probe.candidates.iter().take(args.get("kinds", 12)?) {
+        let is_move = if c.is_move { " · a move already" } else { "" };
+        let (solutions, searches) = (c.solutions, c.searches);
+        println!("  {:>4} {:>6.1} · {:>4} {:>6.1} · {} · {}{is_move}", solutions.paths, solutions.chance, searches.paths, searches.chance, c.word, c.what);
+    }
+    let Rule { fail, hits, share, most } = rule;
+    println!("rule (fail {fail}, hits {hits}, share {share}, most {most}): {}", rule.verdict(C::SIZE, &probe));
+    Ok(())
+}
+
+/// What the policy says on the way of the solutions that a beam of `width` finds for `tasks`
+/// (see `along=` above), by tenth of a solution's quarter turns.
+fn along_report<C, E, const S: usize, const I: usize, const P: usize>(
+    net: &E,
+    tasks: &[BeamTask<S>],
+    width: usize,
+    (batch, children, threads): (usize, usize, usize),
+    args: &Args,
+) -> Result<(), String>
+where
+    C: StickerCube<S, I, P>,
+    E: BatchEvaluator<I, P, 1>,
+{
+    let search = BeamSearch::new(width, args.get("grow_ranking", BeamRanking::Policy)?, batch);
+    let search = BeamSearch { distance: RubiksSettings::default().distance(), ..search };
+    let group = (children / ((C::moves() - 1) * width * threads)).max(1);
+    let (ends, _) = beam_search_many::<C, E, S, I, P>(net, tasks, search, group, threads, None);
+    // Per cube on a solution's way: its input, the move taken there and the tenth it lies in.
+    let (mut states, mut taken, mut solved) = (Vec::new(), Vec::new(), 0);
+    for (cube, end) in &ends {
+        let Some(solution) = &end.solution else { continue };
+        solved += 1;
+        let total: usize = solution.iter().map(|&mv| C::cost(mv)).sum();
+        let (mut stickers, mut done) = (tasks[*cube].stickers, 0);
+        for &mv in solution {
+            let mut state = [0.0; I];
+            C::encode_stickers(&stickers, &mut state);
+            states.push(state);
+            taken.push((usize::from(mv), ((20 * done + 10 * C::cost(mv)) / (2 * total)).min(9)));
+            (stickers, done) = (C::turn(&stickers, mv), done + C::cost(mv));
+        }
+    }
+    let (mut policies, mut values) = (vec![[0.0; P]; states.len()], vec![[0.0; 1]; states.len()]);
+    let outputs = policies.chunks_mut(4096).zip(values.chunks_mut(4096));
+    for (states, (policies, values)) in states.chunks(4096).zip(outputs) {
+        net.evaluate_batch(0, states, policies, values);
+    }
+    // Per tenth the sums: cubes, the policy's share on sequences, first choices that are
+    // sequences, moves taken that are sequences, moves taken that are the first choice.
+    let (turns, mut sums) = (C::turns(), [[0.0f64; 5]; 10]);
+    for (logits, &(mv, tenth)) in policies.iter().zip(&taken) {
+        let logits = &logits[..C::moves()];
+        let most = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let weight = |among: &[f32]| among.iter().map(|&l| f64::from((l - most).exp())).sum::<f64>();
+        let first = (0..logits.len()).max_by(|&a, &b| logits[a].total_cmp(&logits[b])).expect("a cube has moves");
+        let is = |yes: bool| f64::from(u8::from(yes));
+        let added = [1.0, weight(&logits[turns..]) / weight(logits), is(first >= turns), is(mv >= turns), is(first == mv)];
+        sums[tenth] = std::array::from_fn(|k| sums[tenth][k] + added[k]);
+    }
+    println!("width {width}: {solved} of {} cubes solved, {} cubes on the way of their solutions", tasks.len(), states.len());
+    println!("    tenth | cubes | policy on sequences | first choice a sequence | move taken a sequence | taken = first choice");
+    for (tenth, [cubes, share, first, moved, agreed]) in sums.into_iter().enumerate() {
+        let per = 100.0 / cubes.max(1.0);
+        println!(
+            "{:>9} | {cubes:>5} | {:>18.1}% | {:>22.1}% | {:>20.1}% | {:>18.1}%",
+            tenth + 1,
+            share * per,
+            first * per,
+            moved * per,
+            agreed * per
+        );
+    }
     Ok(())
 }
 
 /// The cubes of `C` that one sequence on up to three bricks solves, each with that sequence
-/// ([`Sequences::endings`]): made once for all steps.
+/// ([`Sequences::endings`]): made once for all steps. For a cube whose every layer turns, and
+/// without `parts` or `longest`, they are those a run with `grow=1` ends its searches with, kept
+/// in the checkpoint folder ([`Growth::get`]).
 fn endings<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>(
     args: &Args,
 ) -> Result<&'static Endings, String> {
     static MADE: OnceLock<Endings> = OnceLock::new();
-    let (parts, longest): (usize, usize) = (args.get("parts", 3)?, args.get("longest", 14)?);
+    let (parts, longest): (usize, usize) = (args.get("parts", 0)?, args.get("longest", 0)?);
+    if (parts, longest) == (0, 0) && C::turns() == all_turns(C::SIZE) {
+        return Ok(&Growth::get(C::SIZE, Some(&checkpoints::dir())).endings);
+    }
+    let (parts, longest) = (if parts == 0 { 3 } else { parts }, if longest == 0 { 14 } else { longest });
     Ok(MADE.get_or_init(|| {
         let clock = Instant::now();
         // Of the cube's single turns: a rest of the way costs a quarter turn a move.
@@ -816,6 +910,11 @@ fn bench<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         .map(|task| if turn_limit > 0 { BeamTask { budget: turn_limit, ..task } } else { task })
         .collect();
 
+    let width: usize = args.get("along", 0)?;
+    if width > 0 {
+        let compute = (beam_batch, beam_children, threads);
+        return along_report::<C, _, S, I, P>(service.evaluator(), &tasks, width, compute, &args);
+    }
     let width: usize = args.get("grow", 0)?;
     if width > 0 {
         return grow_report::<C, _, S, I, P>(service.evaluator(), &tasks, width, (beam_batch, beam_children, threads), &args);

@@ -3417,15 +3417,27 @@ run. Training and beam search are unchanged: they get more moves to choose from.
   | 4×4×4 | 7,840 | 175 | cycles of three corners, edges, centres | 18 s |
   | 5×5×5 | 12,400 | 285 | cycles of three corners, of both kinds of edges, of both kinds of centres | 90 s |
 
-- **The probe** (`cube_growth::probe`): fresh full scrambles solved by the beam as it is; the
-  searches that fail are searched once more with the table as a measure, and the endings that
-  would have finished them are counted by kind (a sequence with all its images and its undoing
-  is one kind).
-- **The rule** (`cube_growth::Rule`): a cube gets the commonest kind as a move if more than
-  5% of the searches fail (`grow_fail`), the kind would have finished at least 10 of them
-  (`grow_hits`) and at least a quarter of those that any known ending would have finished
-  (`grow_share`), it is no move already, has at most 10 turns and fits the room. A search that
-  fails far from solved asks for nothing: there the network is too weak for the width.
+- **The probe** (`cube_growth::probe`): fresh full scrambles solved by the beam with the
+  table: a search ends where it keeps a cube that one known commutator solves. The paths of all
+  searches are then read turn by turn, a failed search's path being the way to the cube it kept
+  last that the policy finds likeliest. Counted are the stretches of single turns that change
+  few bricks (up to half of what one turn changes, up to 10 turns) and hold no shorter such
+  stretch, so a commutator counts without its setup turns; by kind (a sequence with all its
+  images and its undoing is one kind); per kind the searches that hold it, each once, and of
+  them the solutions; beside the same count with every path's turns in 8 other orders
+  (chance). A sequence that is a move stands for the stretch inside its setup turns. (The first
+  version, until the evening of Dec 31, counted only which table entry would have finished a
+  failed search: it could never name the four-turn commutators, which are no entries.)
+- **The rule** (`cube_growth::Rule`): nothing is added while at most 5% of the searches fail
+  (`grow_fail`). Otherwise the kind that is no move yet becomes one if, beyond chance, at
+  least 10 solutions hold it (`grow_hits`) and it has at least a fifth of what all such kinds
+  have together (`grow_share`), or if more than half of all searches hold it, solved or not
+  (`grow_most`). It must fit the room.
+- **The share of a sequence in the scramble walks follows its use.** A sequence a run adds
+  starts with 5% of the walks' steps; the others start with `sequence_share` split by images.
+  At each epoch's end a share moves half-way to the sequence's share of the moves of the
+  probe's solutions, never below 1%; with fewer than 10 solutions (`grow_hits`) the shares
+  stay. Recorded with the probe (`shares`), restored on resume.
 - **In the trainer** (`train_rubiks grow=1`): at each epoch's end every size with room probes
   300 cubes at width 128 by policy (`grow_cubes`, `grow_width`, turn limits 120, 200 and 400
   for the 3×3×3, 4×4×4 and 5×5×5). At most one sequence per size and epoch. A process's cubes
@@ -3449,19 +3461,22 @@ run. Training and beam search are unchanged: they get more moves to choose from.
   weights give an unseen sequence arbitrary outputs. So a probe counts a full epoch after an
   add, and the hour after an add may dip.
 - **The four-turn commutators** (`2U 2L 2U' 2L'`) move six centres and are no ending of the
-  table, so the rule never adds them. `chosen234` has them from section 20.
-- **Probe width decides who gets sequences.** The 3×3×3 gets none at width 128 and would get
-  one at width 32 (below).
+  table. The first rule could not add them; the rule on whole paths names them first (below).
+- **Probe width decides who gets sequences.** By the first rule the 3×3×3 got none at width
+  128 and would have got one at width 32; with the table in the search it fails 0 of 300 at
+  both and gets none. The 4×4×4 of `chosen234` is good enough at 128 and not at 32 (below).
 - **Noise.** The order of a cube's moves alone shifts a narrow beam: the same weights and the
   same sequences solve 82 or 76 of 100 at width 128 (99 both at width 512). Hence 300 cubes.
 - **Not changed, and visible in the lengths:** the wide beams rank by policy alone and count
-  steps, not turns, so a ten-turn sequence is one step. Sequences are 15% of a training
-  scramble's steps (`sequence_share`), which is all that keeps them rare.
+  steps, not turns, so a ten-turn sequence is one step. What keeps sequences rare is their
+  share of a training scramble's steps: 15% in all (`sequence_share`) until a run with `grow=1`
+  lets each share follow the sequence's use in solutions.
 - **Unmeasured choices for the 5×5×5:** scramble depth 60, discount 0.96, turn limit 400.
 
-### Calibration: does the rule find what was chosen by hand?
+### Calibration of the first rule (endings of failed searches)
 
-300 fresh full scrambles (seed 11), beam by policy.
+300 fresh full scrambles (seed 11), beam by policy. Superseded by "The rule on whole paths"
+at the section's end.
 
 | Network | Cube | Width | Failed | One known sequence from solved | Commonest kind | Rule |
 |---|---|---|---|---|---|---|
@@ -3487,3 +3502,173 @@ moves for the 4×4×4; one epoch later the rule said "learning" (the kind is a m
 nothing more. The 5×5×5 fails every search far from solved (0 explained), as a network new to
 it must. Failures of the 4×4×4 did not fall within these four minutes; whether an added move
 pays is for the hour after it in a real run.
+
+### The table in the search, against sequences in training (Dec 31)
+
+The user's doubt: if a commutator is taken once, to finish, a table lookup in the search does
+the same without any training. Three solvers on the same 100 full scrambles (Mac, beam by
+policy; 3×3×3 at most 40 turns, 4×4×4 seed 5 at most 200): the deployed network of single
+turns, the same with the table of known endings (`beam:<w>:policy:endings`, section 22), and
+`chosen234`'s final network (hour 12) with its sequences as moves. Solved · mean turns ·
+thousand evaluations per cube.
+
+| Cube | Width | Deployed | Deployed + table | `chosen234` | `chosen234` + table |
+|---|---|---|---|---|---|
+| 3×3×3 | 117 | 97 · 25.7 · 3 | 100 · 27.9 · 2 | 100 · 34.9 · 2 | 100 · 33.4 · 2 |
+| 3×3×3 | 32 | 38 · 27.4 · 1 | 97 · 31.0 · 1 | 94 · 35.5 · 1 | 99 · 35.0 · 1 |
+| 3×3×3 | 8 | 15 · 28.2 | 56 · 33.2 | 60 · 36.4 | 66 · 35.9 |
+| 4×4×4 | 2048 | 6 · 105.7 · 394 | 52 · 111.5 · 302 | 100 · 109.4 · 119 | 100 · 110.4 · 112 |
+| 4×4×4 | 512 | 2 · · 101 | 22 · 128.0 · 93 | 99 · 121.0 · 34 | 100 · 116.7 · 31 |
+| 4×4×4 | 128 | 1 · · 25 | 8 · 124.2 · 25 | 87 · 129.5 · 10 | 100 · 128.9 · 9 |
+| 4×4×4 | 32 | 1 · · 6 | 2 · · 6 | 52 · 134.1 · 3 | 92 · 143.2 · 2 |
+
+- **3×3×3: the table does what the training did, with shorter solutions** (27.9 against 34.9
+  turns at width 117). For this cube sequences in training bought nothing a lookup does not.
+- **4×4×4: the table alone is far behind** (52 against 100 at width 2048, 8 against 87 at
+  width 128). `chosen234` does not take a sequence once: its solutions hold 3 to 14 sequence
+  moves, 8 in the median (4 to 24, median 10, at width 128). They work in the middle of a
+  solution, where a table of cubes next to solved cannot.
+- **Both together are the best**: all 100 at width 128 with 9 thousand evaluations per cube
+  (the app's solver today: 761 thousand at width 4096). The table finishes what the trained
+  network leaves, which is the centre cycle the rule above would add.
+- **So the rule adds what the table gives for free.** A sequence the rule finds is by
+  construction one that finishes a search in one application; the lookup does that without
+  training, without more children per kept cube and without longer solutions. What training
+  must supply is the sequences that work mid-solution, and the rule does not see those.
+- **The gain is the sequences taken on the way, not the network's turns.** `chosen234`'s
+  network with the table, its search held to single turns (`:turns:endings`): 6, 22 and 57 of
+  100 at widths 32, 128 and 512, against 92, 100 and 100 with its sequences and 2, 8 and 22
+  for the deployed network with the table. Twelve more hours of training made its turns a
+  little better; nearly all of the gain needs the sequences as moves in the search.
+- **Where on the way the sequences are taken** (`chosen234`, 4×4×4, by the turns left after
+  the sequence, widths 2048 · 128 · 32): the last move 5% · 4% · 3%, 1 to 10 turns left 21% ·
+  19% · 18%, 11 to 40 left 41% · 35% · 34%, more than 40 left 32% · 41% · 45%. Along a
+  solution of about 110 to 130 turns they are nearly absent in the first three tenths and half
+  of all moves in the last (0, 1, 3, 6, 17, 22, 33, 40, 41, 51% of the moves per tenth at
+  width 128). The two kinds differ: the four-turn centre commutators gather at the end (38% of
+  them in the last tenth), the ten-turn edge cycle lies in the middle (6% in the last tenth).
+  On the 3×3×3 (2.2 sequences per solution of 35 turns) 26% are the last move and 68% have at
+  most 10 turns left: there they are an ending, which is why the table replaces them. So
+  sequence steps only at the start of a training walk would fit the 3×3×3 and miss three
+  quarters of their use on the 4×4×4.
+- **The shape is the network's own, not the beam's** (`bench_rubiks along=<width>`: the
+  policy asked on every cube of the solutions' ways). 4×4×4 at width 128, per tenth of a
+  solution: the policy's share on sequences 13, 13, 16, 20, 25, 28, 34, 38, 38, 49%; its first
+  choice a sequence in 0, 1, 1, 5, 13, 17, 29, 36, 38, 49%; the beam's move a sequence in 0, 1,
+  3, 6, 17, 22, 33, 40, 41, 51%. The beam's move is the policy's first choice in 67 to 79% of
+  the steps. Width 2048 shows the same. On the 3×3×3 the rise is the same up to the seventh
+  tenth; then a sequence comes second to last (first choice in 97% of the ninth tenth) and
+  single turns end the solution (4% in the last). Far from solved the share on sequences is
+  the 13% of the training share, spread thin and never a first choice. On training walks the
+  network tells after a turn that no sequence was last up to depth 5 (0.7% given to sequences)
+  and falls back to 15% from depth 11 on; the sequence that undoes the last one is its first
+  choice in 93% up to depth 5, 56% at 6 to 10, under 15% beyond 15. An even share in training
+  does not keep the network from learning where sequences belong.
+- **The value in the ranking does not help with sequences.** All rows above rank by policy:
+  a move adds one `ln p` to its path, a sequence of ten turns like a single turn, and the search
+  ends at the first step with a solved cube, so nothing in the search itself prefers fewer
+  turns. `chosen234`, 100 full 4×4×4 scrambles, solved at widths 128 · 32: policy 87 · 52;
+  `parent0.0307` (the app's weight, tuned without sequences) 27 · 5; `parent0.3` 84 · 56. On 30
+  of the cubes at width 32: policy 12, `parent1` 16, `mix1` 14 (132 turns against 137), `mix3`
+  15, the mixes at 150 times the evaluations. All inside the scatter but the app's weight,
+  which is wrong for this network.
+- **Uses per solution by kind** (width 128 · 2048): the ten-turn edge cycle 4.7 · 4.4, the
+  four-turn centre commutator 3.3 · 2.3, its mirror form 2.0 · 1.6, single turns 63 · 52. The
+  automatic rule credits only endings of failed searches; the four-turn commutators are no
+  endings, so it can never propose them.
+- **Looking up every new cube of a step** in place of the kept ones (`endingsahead`, the
+  user's variant) changes little: 54 against 52 at width 2048 for the deployed network, 60
+  against 56 on the 3×3×3 at width 8, equal elsewhere.
+
+On Vertex: the smoke entry on the running machine added the centre cycle by itself (65 of 78
+failed searches of 300, width 128) and went on after exit status 75. Probing 300 cubes of the
+5×5×5 took 755 s there, so a run should probe 100. The run's entry itself failed at once:
+`init=chosen234.safetensors` finds that run's buffer files beside it, written for another cube
+type; an epoch snapshot as `init=` has none.
+
+### The rule on whole paths (Dec 31, evening)
+
+Why: the four-turn centre commutators came from section 20's survey of all short sequences,
+not from any search. They are taken in the middle of solutions (above), where the table never
+looks, and a cube four turns from solved is solved by the beam before the table is asked. A
+wider table does not find them; reading what the searches' paths hold does.
+
+300 fresh full scrambles (seed 11), beam by policy with the table. Per kind: solutions that
+hold it · searches that hold it (in brackets: by chance, where not 0).
+
+| Network | Cube | Width | Failed | Kinds on top | Rule |
+|---|---|---|---|---|---|
+| `scramble234` (single turns) | 4×4×4 | 128 | 284 | `2U 2L 2U' 2L'` 9 · 268 (47); `2U 2L' 2U' 2L` 5 · 249 (48); variants of six turns up to 47 searches | adds `2U 2L 2U' 2L'` (most searches) |
+| `scramble234` | 4×4×4 | 2048 | 130 | `2U 2L 2U' 2L'` 73 · 195 (27); `2U 2L' 2U' 2L` 62 · 180 (27); edge cycles `U L U' 2R U L' U' 2R'` 53 and `U L U' 2L' U L' U' 2L` 46; next 8 | adds `2U 2L 2U' 2L'` (most searches) |
+| `scramble234` | 3×3×3 | 128 · 32 · 8 | 0 · 0 · 12 | edge cycle `U L U' 2R U L' U' 2R'` about 100 of 300 | good enough |
+| `chosen234` hour 12 | 3×3×3 | 8 | 10 | the same, a move already (the hand-chosen one without its setup turn) | good enough |
+| `chosen234` hour 12 | 4×4×4 | 128 | 3 | pure centre cycles `U 2L' 2U' 2L U' 2L' 2U 2L` 64, `2U 2U 2L U' 2L' 2U' 2U' 2L U 2L'` 45 | good enough |
+| `chosen234` hour 12 | 4×4×4 | 32 | 18 | the same two, 62 and 56 | adds the first |
+| `chosen234` hour 12 (never trained on it) | 5×5×5 | 128 (40 cubes) | 40 | one stretch in 15 searches (1), no solution | nothing |
+
+- **It names what was chosen by hand.** With solutions to read (width 2048) the deployed
+  network's four commonest kinds are the two centre commutators and two edge cycles, one of
+  them the core of section 22's `U F L F' 2L' F L' F' 2L U'`; the fifth kind is held by 8
+  solutions. With hardly a solution (width 128) the two centre commutators are in 89% and 83%
+  of all searches. The rule on the width-2048 count (152 kinds), each kind it adds then taken
+  as a move: the first centre commutator (in 168 searches beyond chance, 150 needed; by
+  solutions 68.5 against 73.8 needed, just not), its mirror form (153.5 searches), the edge
+  cycle `U L U' 2R U L' U' 2R'` (53 solutions, 48.6 needed), the edge cycle
+  `U L U' 2L' U L' U' 2L` (46, 38 needed), then nothing (8 against 28.8). That is the count of
+  one probe replayed, not a run: after an add the network changes, and a run has shown only
+  the first add so far.
+- **What each number decides here.** `grow_fail` 5%: the 3×3×3 (0 to 4% failed) gets nothing
+  although a third of its solutions hold the edge cycle, and `chosen234`'s 4×4×4 gets nothing
+  at width 128 (1%). `grow_most` a half: the centre commutators at width 128 (74% and 67%
+  beyond chance) pass, the six-turn variants a lost network produces (up to 16%) and the
+  5×5×5's stretch (35%) do not. `grow_hits` 10 and `grow_share` a fifth decide nothing above
+  that `grow_most` or the gate does not: they are for a cube whose searches partly solve.
+- **The same on other cubes**: 5 seeds of 100 cubes at width 128, the trainer's probe. 3×3×3,
+  both networks: 0 failed, nothing added, 10 of 10. `scramble234` 4×4×4: a centre commutator
+  added, 5 of 5 (the first form four times, the mirror form once). `chosen234` 4×4×4: 0 to 2
+  failed, nothing added, 5 of 5. `chosen234` 5×5×5 (3 seeds): all fail, the commonest stretch
+  in 21 to 28 of 100 searches, nothing added.
+- **Width still decides** (as before): `chosen234`'s 4×4×4 is good enough at width 128 and
+  would get a pure centre cycle at width 32. The trainer probes at 128.
+- **The loop on the Mac** (`scramble234` as start, `sequence_moves=1 grow=1 grow_cubes=100`,
+  epochs of 2 minutes): epoch 1 adds `2U 2L 2U' 2L'` to the 4×4×4 (78 of 100 searches), the
+  process ends with status 75 and resumes with 72 moves; epoch 2 reads it as a move already
+  (87 of the paths' 19,645 moves). The mirror form was in 38 of 100 searches after the add
+  (74 before): two minutes with a new move unsettle the network, so it did not pass; an epoch
+  of an hour is the test. The 3×3×3: nothing, every epoch.
+- **Shares follow solutions, not all paths.** In that first run the share followed all paths,
+  96 of 100 of them lost ones, and the new move's share fell 5% → 2.7% → 1.7% before the
+  network could have learned it. Now only solutions count, and with fewer than 10 the shares
+  stay: the same run again keeps the new move at 5% (2 solutions of 100).
+- **Open.** The 5×5×5 gets nothing while no search solves and no stretch is in most searches
+  (the commonest is in 21 to 28 of 100); whether that changes with training is the run's
+  question. The descriptions of 5×5×5 stretches are unreliable where bricks look alike. No
+  run has added a second sequence yet (the replayed count above says which would follow).
+- **The benchmark beside a run** (`docker/cube-scramble-bench`) solves with the table from
+  now on where the cubes have sequences (steps `…:endings`): `chosen234`'s rows without it are
+  the comparison for the table's gain, e.g. 40 of 40 against 36 of 40 at width 256 on the
+  benchmark's 4×4×4 cubes.
+
+### In the iOS app (Dec 31, night)
+
+`chosen234` (hour 12) with its sequences as moves and the table looked up for every kept cube is
+the app's solver now, for all three sizes (`ios/README.md`). The Swift beam is the Rust one:
+moves with their quarter turns as cost, the limit in quarter turns, the table at the start of
+each step. The lab writes what the app needs beside the network (`ios/tools/make_model.sh`): the
+sequences as turns in the order of the network's outputs, and the table's rests.
+
+On the same 100 full scrambles per size, Swift with Core ML on the Mac's GPU against Rust:
+
+| cube | width | solved (Rust) | quarter turns (Rust) | evaluations per cube (Rust) | seconds per cube |
+|---|---|---|---|---|---|
+| 2×2×2 | 16 | 100 (100) | 11.0 (11.0) | 151 (151) | 0.01 |
+| 3×3×3 | 64 | 100 (100) | 34.7 (34.4) | 1,160 (1,185) | 0.05 |
+| 4×4×4 | 128 | 100 (100) | 131.5 (134.5) | 8,520 (8,719) | 0.47 |
+
+The small differences come from Core ML's half-precision numbers. With tries over the cube's
+views every width of the slider solved all 100: the 4×4×4 at width 16 in 1.17 tries (158 quarter
+turns, 0.13 s), at 1024 at the first try (118, 2.9 s), at 2048 (111, 5.6 s); the 3×3×3 at width 8
+in 1.84 tries (width 4 left one of 100 unsolved after 24 tries, so its slider starts at 8).
+Before, the app's 4×4×4 took 2.2M evaluations and 13 to 16 s per cube on the Mac (`scramble234`,
+width 4096, about 3 tries). The price is on the 3×3×3: about 35 quarter turns where
+`scramble234` took 31. The phone's own speed is not measured.

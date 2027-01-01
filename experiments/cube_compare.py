@@ -77,7 +77,8 @@ def solves(prefix):
         if not os.path.exists(path):
             continue
         for record in map(json.loads, open(path)):
-            if record["step"] != step:
+            # A run with sequences as moves ends its searches by the table of known commutators too.
+            if record["step"] not in (step, step + ":endings"):
                 continue
             stats = record["stats"]
             solved, cubes = stats["solved"][0], stats["reached"][0]
