@@ -218,7 +218,7 @@ use mcts::hyperparams::{AlphaZeroHyperparams, resolve_threads};
 use mcts::inference::{BatchEvaluator, InferenceService};
 use mcts::mcts::Distance;
 use mcts::nn::AlphaZeroNetConfig;
-use mcts::training::{AlphaZeroTrainer, BatchFeed, BatchSource, ReplayBuffer, TrainMetrics};
+use mcts::training::{AlphaZeroTrainer, BatchFeed, BatchSource, ReplayBuffer, StepLosses, TrainMetrics};
 use mcts::tuning::{Param, Spsa};
 
 /// The inference service of a cube's network.
@@ -1746,7 +1746,9 @@ fn train_mixed<const I: usize, const P: usize>(
         add(i + 1, record.sgd_steps, &record.scramble);
     }
     order.shuffle(rng);
-    let mut losses = vec![[const { Vec::new() }; 2]; practice.len() + 1];
+    let mut losses = vec![Vec::new(); practice.len() + 1];
+    // The scramble steps' losses stay where the steps left them until all are done.
+    let mut scrambled: Vec<Vec<StepLosses>> = losses.iter().map(|_| Vec::new()).collect();
     let [mut states, mut policies, mut values] = [const { Vec::new() }; 3];
     for (size, scramble) in order {
         lr.step(trainer, s.warmup);
@@ -1754,9 +1756,10 @@ fn train_mixed<const I: usize, const P: usize>(
             (true, _) => {
                 let feed = feed.expect("scramble steps have a feed");
                 let made = feed.take(size);
-                let metrics = trainer.train_step_flat(&made.states, &made.policies, &made.values, made.values.len());
+                let step = trainer.train_step_hot(&made);
                 feed.give_back(made);
-                metrics.map_err(err)?
+                scrambled[size].push(step.map_err(err)?);
+                continue;
             }
             (false, 0) => {
                 buffer.sample_flat_batch(batch, &mut states, &mut policies, &mut values, rng);
@@ -1764,23 +1767,22 @@ fn train_mixed<const I: usize, const P: usize>(
             }
             (false, _) => practice[size - 1].train_step(trainer, batch, rng)?,
         };
-        losses[size][usize::from(scramble)].push(metrics);
+        losses[size].push(metrics);
     }
     AlphaZeroTrainer::publish(service).map_err(err)?;
-    let mean = |size: usize, scramble: bool| TrainMetrics::mean(&losses[size][usize::from(scramble)]);
     let scrambles = std::iter::once(own.scramble).chain(records.iter_mut().map(|record| &mut record.scramble));
-    for (size, scramble) in scrambles.enumerate() {
+    for (scramble, steps) in scrambles.zip(&scrambled) {
         if let Some(scramble) = scramble {
-            let m = mean(size, true);
+            let m = TrainMetrics::mean_of(steps);
             (scramble.policy_loss, scramble.value_loss) = (m.policy_loss, m.value_loss);
         }
     }
     for (i, (p, record)) in practice.iter().zip(records).enumerate() {
         p.publish()?;
-        let m = mean(i + 1, false);
+        let m = TrainMetrics::mean(&losses[i + 1]);
         (record.policy_kl, record.value_loss) = (m.policy_kl, m.value_loss);
     }
-    Ok(mean(0, false))
+    Ok(TrainMetrics::mean(&losses[0]))
 }
 
 /// Losses on held-out positions: of the weights, and of their average over the last steps

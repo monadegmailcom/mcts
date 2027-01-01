@@ -352,6 +352,43 @@ impl TrainMetrics {
     }
 }
 
+/// A training step's total, policy and value loss where the step left them: on the host, or on
+/// the device that computed them. Reading one from there waits for the device to finish the
+/// step, so the steps of an iteration are read together ([`TrainMetrics::mean_of`]).
+pub struct StepLosses(Kept);
+
+enum Kept {
+    Host([f32; 3]),
+    #[cfg(feature = "tch")]
+    Device(tch::Tensor),
+}
+
+impl TrainMetrics {
+    /// Mean of the losses of steps on one-hot policies (zeros for none): their cross-entropy is
+    /// the divergence too, as such a policy has no entropy.
+    pub fn mean_of(steps: &[StepLosses]) -> Self {
+        let mut sum = [0.0f64; 3];
+        let mut add = |losses: [f32; 3], steps: usize| {
+            sum.iter_mut().zip(losses).for_each(|(sum, loss)| *sum += f64::from(loss) * steps as f64);
+        };
+        #[cfg(feature = "tch")]
+        let mut on_device = Vec::new();
+        for step in steps {
+            match &step.0 {
+                Kept::Host(losses) => add(*losses, 1),
+                #[cfg(feature = "tch")]
+                Kept::Device(losses) => on_device.push(losses),
+            }
+        }
+        #[cfg(feature = "tch")]
+        if !on_device.is_empty() {
+            add(crate::nn_tch::mean_losses(&on_device), on_device.len());
+        }
+        let [total, policy, value] = sum.map(|sum| (sum / steps.len().max(1) as f64) as f32);
+        Self { total_loss: total, policy_loss: policy, policy_kl: policy, value_loss: value }
+    }
+}
+
 /// The phases of a training step on libtorch, in their order.
 #[derive(Clone, Copy, Debug)]
 pub enum StepPhase {
@@ -362,7 +399,7 @@ pub enum StepPhase {
     Optimizer,
     /// The average of the weights takes in the new ones.
     Average,
-    /// The losses come back from the device.
+    /// The losses come back from the device, or are kept there ([`StepLosses`]).
     ReadBack,
     /// What the host computes from the batch for the step's metrics.
     Statistics,
@@ -413,6 +450,26 @@ pub struct HeldOutLosses {
 /// Per-step factor of an exponentially weighted average over `window` steps.
 fn ewa_decay(window: usize) -> f64 {
     1.0 - 1.0 / window.max(1) as f64
+}
+
+/// When the exponentially weighted average of the weights takes in new ones: those of every step
+/// with a window of few steps, and with a longer one those of every so many. To the average over
+/// thousands of steps that is the same, and a step is the shorter for it.
+struct Averaging {
+    /// The average's window in steps.
+    window: usize,
+    /// Steps trained so far.
+    steps: usize,
+}
+
+impl Averaging {
+    /// Counts a step, and returns the factor of the average if it takes in the weights after
+    /// this step: that of the steps since it last did.
+    fn after_step(&mut self) -> Option<f64> {
+        self.steps += 1;
+        let stride = (self.window / 64).clamp(1, 16);
+        self.steps.is_multiple_of(stride).then(|| ewa_decay(self.window).powi(stride as i32))
+    }
 }
 
 /// candle half of [`AlphaZeroTrainer`]: master [`VarMap`], network and [`AdamW`] optimizer, plus
@@ -468,14 +525,23 @@ impl<const G: usize, const P: usize, const N: usize> CandleTrainer<G, P, N> {
         ])
     }
 
-    /// Forward + backward + AdamW step, then the EWA update with factor `ewa_decay`; returns
-    /// `(total, policy, value)` losses.
-    fn train_step(&mut self, states: &[f32], policies: &[f32], values: &[f32], b: usize, ewa_decay: f64) -> Result<(f32, f32, f32)> {
+    /// Forward + backward + AdamW step, then the EWA update with factor `average`, if the average
+    /// takes in this step's weights; returns `(total, policy, value)` losses.
+    fn train_step(
+        &mut self,
+        states: &[f32],
+        policies: &[f32],
+        values: &[f32],
+        b: usize,
+        average: Option<f64>,
+    ) -> Result<(f32, f32, f32)> {
         let _metal = metal_guard(&self.device);
         let batch = self.batch(states, policies, values, b)?;
         let (total_loss, policy_loss, value_loss) = Self::losses(&self.net, &batch, b)?;
         self.optimizer.backward_step(&total_loss)?;
-        self.update_ewa(ewa_decay)?;
+        if let Some(decay) = average {
+            self.update_ewa(decay)?;
+        }
         Ok((total_loss.to_scalar::<f32>()?, policy_loss.to_scalar::<f32>()?, value_loss.to_scalar::<f32>()?))
     }
 
@@ -529,8 +595,8 @@ pub struct AlphaZeroTrainer<const G: usize, const P: usize, const N: usize> {
     /// The sequences the network's cubes have as moves, if they have room for any: saved with
     /// the weights (see [`Self::record_sequences`]).
     sequences: Option<crate::checkpoints::CubeSequences>,
-    /// Factor of the EWA weights per step, `1 - 1 / window` (see [`Self::set_ewa_window`]).
-    ewa_decay: f64,
+    /// When the EWA weights take in new ones (see [`Self::set_ewa_window`]).
+    averaging: Averaging,
     /// The times of the steps' phases, if they are timed (see [`Self::time_steps`]).
     step_times: Option<StepTimes>,
     states_scratch: Vec<f32>,
@@ -554,7 +620,7 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
             device,
             net_config,
             sequences: None,
-            ewa_decay: ewa_decay(AlphaZeroHyperparams::GENERIC.ewa_window),
+            averaging: Averaging { window: AlphaZeroHyperparams::GENERIC.ewa_window, steps: 0 },
             step_times: None,
             states_scratch: Vec::new(),
             policies_scratch: Vec::new(),
@@ -574,7 +640,7 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
 
     /// Sets the window (in SGD steps) of the exponentially weighted average of the weights.
     pub fn set_ewa_window(&mut self, steps: usize) {
-        self.ewa_decay = ewa_decay(steps);
+        self.averaging.window = steps;
     }
 
     /// Whether the phases of the steps from now on are timed ([`Self::take_step_times`]; libtorch
@@ -696,12 +762,13 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
         values_flat: &[f32],
         batch_size: usize,
     ) -> Result<TrainMetrics> {
+        let average = self.averaging.after_step();
         let (total, policy, value) = match &mut self.imp {
-            TrainerImpl::Candle(t) => t.train_step(states_flat, policies_flat, values_flat, batch_size, self.ewa_decay)?,
+            TrainerImpl::Candle(t) => t.train_step(states_flat, policies_flat, values_flat, batch_size, average)?,
             #[cfg(feature = "tch")]
             TrainerImpl::Tch(t) => {
                 let times = self.step_times.as_mut();
-                t.train_step(states_flat, policies_flat, values_flat, batch_size, self.ewa_decay, times)?
+                t.train_step(states_flat, policies_flat, values_flat, batch_size, average, times)?
             }
         };
         let since = Instant::now();
@@ -711,6 +778,23 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
             times.add(StepPhase::Statistics, since.elapsed(), Duration::ZERO);
         }
         Ok(metrics)
+    }
+
+    /// [`Self::train_step_flat`] on a batch whose inputs and policies are one-hot. On libtorch
+    /// only the batch's bytes and moves go to the device, which spells them out, and the losses
+    /// stay there: the host neither copies the batch's floats nor waits for the step.
+    pub fn train_step_hot(&mut self, batch: &HotBatch) -> Result<StepLosses> {
+        #[cfg(feature = "tch")]
+        if let TrainerImpl::Tch(t) = &mut self.imp {
+            let average = self.averaging.after_step();
+            if let Some(times) = &mut self.step_times {
+                times.steps += 1;
+            }
+            return Ok(StepLosses(Kept::Device(t.train_step_hot(batch, average, self.step_times.as_mut()))));
+        }
+        let (states, policies) = batch.flat(P);
+        let metrics = self.train_step_flat(&states, &policies, &batch.values, batch.positions())?;
+        Ok(StepLosses(Kept::Host([metrics.total_loss, metrics.policy_loss, metrics.value_loss])))
     }
 
     /// Losses on `buffer`'s held-out positions of the current weights and of their
@@ -898,22 +982,47 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
     }
 }
 
-/// A batch of training positions as [`AlphaZeroTrainer::train_step_flat`] takes it: the states,
-/// policies and values of its positions, one position after the other.
+/// A batch of training positions whose inputs and policies are one-hot, in short
+/// ([`AlphaZeroTrainer::train_step_hot`]): a byte per group of inputs and a move per position
+/// in place of their floats, one position after the other.
 #[derive(Default)]
-pub struct FlatBatch {
+pub struct HotBatch {
     /// Which of a [`BatchFeed`]'s kinds of batches this is.
     pub source: usize,
-    pub states: Vec<f32>,
-    pub policies: Vec<f32>,
+    /// How many inputs a group has: one of them is 1, the others are 0.
+    pub classes: usize,
+    /// Per position and group of its inputs, which input is 1 (`0..classes`).
+    pub inputs: Vec<u8>,
+    /// Per position, the move that has all of its policy.
+    pub moves: Vec<i64>,
     pub values: Vec<f32>,
+}
+
+impl HotBatch {
+    pub const fn positions(&self) -> usize {
+        self.moves.len()
+    }
+
+    /// The batch spelled out as [`AlphaZeroTrainer::train_step_flat`] takes it: its states, and
+    /// its policies over `moves` moves.
+    pub fn flat(&self, moves: usize) -> (Vec<f32>, Vec<f32>) {
+        let mut states = vec![0.0; self.inputs.len() * self.classes];
+        for (group, &class) in self.inputs.iter().enumerate() {
+            states[group * self.classes + usize::from(class)] = 1.0;
+        }
+        let mut policies = vec![0.0; self.moves.len() * moves];
+        for (position, &mv) in self.moves.iter().enumerate() {
+            policies[position * moves + mv as usize] = 1.0;
+        }
+        (states, policies)
+    }
 }
 
 /// Makes training batches whose labels need no search (e.g. cubes scrambled from solved, see
 /// [`crate::games::ncube::ScrambleWalks`]).
 pub trait BatchSource: Send {
     /// The next batch, into `batch`'s states, policies and values (resized as needed).
-    fn fill(&mut self, batch: &mut FlatBatch, rng: &mut SmallRng);
+    fn fill(&mut self, batch: &mut HotBatch, rng: &mut SmallRng);
 }
 
 /// Batches of several kinds, made on threads of their own while the trainer's thread trains on
@@ -931,9 +1040,9 @@ pub struct BatchFeed {
 
 struct FeedShared {
     /// Per kind, the batches made and not yet taken.
-    made: Box<[ArrayQueue<FlatBatch>]>,
+    made: Box<[ArrayQueue<HotBatch>]>,
     /// Batches to fill again.
-    spare: ArrayQueue<FlatBatch>,
+    spare: ArrayQueue<HotBatch>,
     ended: AtomicBool,
     /// The thread that takes the batches.
     taker: Thread,
@@ -966,7 +1075,7 @@ impl BatchFeed {
     }
 
     /// The next batch of kind `source`; waits for it. For the thread the feed was made on.
-    pub fn take(&self, source: usize) -> FlatBatch {
+    pub fn take(&self, source: usize) -> HotBatch {
         debug_assert_eq!(thread::current().id(), self.shared.taker.id(), "the feed's own thread takes its batches");
         let mut waiting: Option<Instant> = None;
         loop {
@@ -991,7 +1100,7 @@ impl BatchFeed {
     }
 
     /// Takes back a batch that was trained on, to be filled again.
-    pub fn give_back(&self, batch: FlatBatch) {
+    pub fn give_back(&self, batch: HotBatch) {
         // There is room for every batch of the feed; one more is dropped.
         let _ = self.shared.spare.push(batch);
     }
@@ -1543,6 +1652,63 @@ mod tests {
         assert!(service_matches(&fresh), "reset reaches the service");
     }
 
+    /// A step on a one-hot batch in short is the step on its floats: from the same weights, the
+    /// same losses step after step.
+    #[test]
+    fn a_step_on_a_batch_in_short_is_the_step_on_its_floats() {
+        let mut rng = SmallRng::seed_from_u64(11);
+        let batch = HotBatch {
+            source: 0,
+            classes: 3,
+            inputs: (0..32 * 9).map(|_| rng.random_range(0..3)).collect(),
+            moves: (0..32).map(|_| rng.random_range(0..9)).collect(),
+            values: (0..32 * 2).map(|_| rng.random_range(-1.0..1.0)).collect(),
+        };
+        let (states, policies) = batch.flat(9);
+        assert_eq!((states.len(), policies.len()), (32 * 27, 32 * 9));
+        assert!(states.chunks_exact(3).zip(&batch.inputs).all(|(group, &class)| {
+            group[usize::from(class)] == 1.0 && group.iter().sum::<f32>() == 1.0
+        }));
+        #[allow(unused_mut)]
+        let mut devices = vec![NnDevice::CPU];
+        #[cfg(feature = "tch")]
+        devices.push(NnDevice::CPU_TCH);
+        for dev in devices {
+            let file = format!("mcts_short_{}_{:?}.safetensors", std::process::id(), dev.backend);
+            let path = std::env::temp_dir().join(file);
+            let net = crate::games::tic_tac_toe::net_mlp();
+            let trainer = || AlphaZeroTrainer::<27, 9, 2>::new(net, 2e-3, 1e-4, dev).unwrap();
+            let (mut short, mut flat) = (trainer(), trainer());
+            short.save_checkpoint(&path).unwrap();
+            flat.load_checkpoint(&path).unwrap();
+            let _ = std::fs::remove_file(&path);
+            for step in 0..8 {
+                let a = TrainMetrics::mean_of(&[short.train_step_hot(&batch).unwrap()]);
+                let b = flat.train_step_flat(&states, &policies, &batch.values, 32).unwrap();
+                // The first step is the same arithmetic; later ones drift as two runs of one
+                // backend do (see `backends_train_identically`).
+                let tol = if step == 0 { 1e-5 } else { 3e-3 } * (1.0 + b.total_loss.abs());
+                // A policy of one move has no entropy: its divergence is its cross-entropy.
+                let losses = |m: TrainMetrics| [m.total_loss, m.policy_loss, m.policy_kl, m.value_loss];
+                let close = losses(a).into_iter().zip(losses(b)).all(|(a, b)| (a - b).abs() < tol);
+                assert!(close, "{dev:?} step {step}: in short {a:?} vs its floats {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_average_takes_in_every_step_of_a_short_window_and_every_sixteenth_of_a_long_one() {
+        let taken = |window: usize| {
+            let mut averaging = Averaging { window, steps: 0 };
+            (1..=32).filter_map(|step| averaging.after_step().map(|factor| (step, factor))).collect::<Vec<_>>()
+        };
+        assert_eq!(taken(1), (1..=32).map(|step| (step, 0.0)).collect::<Vec<_>>());
+        let long = taken(2000);
+        assert_eq!(long.iter().map(|&(step, _)| step).collect::<Vec<_>>(), [16, 32]);
+        // The factor of sixteen steps: the average forgets as fast as if it took in every step.
+        assert!(long.iter().all(|&(_, factor)| (factor - (1.0 - 1.0 / 2000.0f64).powi(16)).abs() < 1e-12));
+    }
+
     /// From identical weights and data, both backends follow the same loss trajectory.
     #[cfg(feature = "tch")]
     #[test]
@@ -1674,40 +1840,40 @@ mod tests {
 
     /// Batches that count up: every position of a batch holds its source's number and its count.
     struct Counting {
-        kind: f32,
-        made: f32,
+        kind: u8,
+        made: i64,
     }
 
     impl BatchSource for Counting {
-        fn fill(&mut self, batch: &mut FlatBatch, _: &mut SmallRng) {
-            self.made += 1.0;
-            (batch.states, batch.policies, batch.values) = (vec![self.kind; 4], vec![self.made; 2], vec![0.0; 2]);
+        fn fill(&mut self, batch: &mut HotBatch, _: &mut SmallRng) {
+            self.made += 1;
+            (batch.inputs, batch.moves, batch.values) = (vec![self.kind; 4], vec![self.made; 2], vec![0.0; 2]);
         }
     }
 
     #[test]
     fn a_feed_hands_out_batches_of_the_kind_asked_for_from_every_maker() {
-        let source = |kind| Box::new(Counting { kind: kind as f32, made: 0.0 }) as Box<dyn BatchSource>;
+        let source = |kind| Box::new(Counting { kind, made: 0 }) as Box<dyn BatchSource>;
         let maker = || (0..3).map(source).collect();
         let feed = BatchFeed::new(vec![maker(), maker()], 2, 1);
         assert_eq!(feed.threads(), 2);
         // Far more of one kind than the queues hold, and no kind in step with another.
-        let mut latest = [0.0f32; 3];
+        let mut latest = [0i64; 3];
         for step in 0..3000 {
             let kind = [0, 0, 0, 0, 2, 1, 0][step % 7];
             let batch = feed.take(kind);
-            assert_eq!((batch.source, batch.states.as_slice()), (kind, [kind as f32; 4].as_slice()));
-            assert_eq!(batch.policies.len(), 2);
-            latest[kind] = latest[kind].max(batch.policies[0]);
+            assert_eq!((batch.source, batch.inputs.as_slice()), (kind, [kind as u8; 4].as_slice()));
+            assert_eq!(batch.moves.len(), 2);
+            latest[kind] = latest[kind].max(batch.moves[0]);
             feed.give_back(batch);
         }
-        assert!(latest.iter().all(|&count| count > 1.0), "every kind was made more than once: {latest:?}");
+        assert!(latest.iter().all(|&count| count > 1), "every kind was made more than once: {latest:?}");
     }
 
     struct Failing;
 
     impl BatchSource for Failing {
-        fn fill(&mut self, _: &mut FlatBatch, _: &mut SmallRng) {
+        fn fill(&mut self, _: &mut HotBatch, _: &mut SmallRng) {
             panic!("no batch");
         }
     }
@@ -1720,7 +1886,7 @@ mod tests {
 
     #[test]
     fn dropping_a_feed_ends_its_makers() {
-        let source = || vec![Box::new(Counting { kind: 0.0, made: 0.0 }) as Box<dyn BatchSource>];
+        let source = || vec![Box::new(Counting { kind: 0, made: 0 }) as Box<dyn BatchSource>];
         let feed = BatchFeed::new(vec![source(), source(), source()], 1, 2);
         let first = feed.take(0);
         assert_eq!(first.source, 0);

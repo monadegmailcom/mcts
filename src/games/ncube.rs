@@ -55,7 +55,7 @@ use crate::game::{Game, GameRules, GameStatus, PlayerIndex};
 use crate::hyperparams::AlphaZeroHyperparams;
 use crate::mcts::Distance;
 use crate::nn::AlphaZeroNetConfig;
-use crate::training::{BatchSource, FlatBatch};
+use crate::training::{BatchSource, HotBatch};
 
 /// Face letters in sticker order.
 pub const FACE_LETTERS: [char; 6] = ['U', 'D', 'L', 'R', 'F', 'B'];
@@ -503,19 +503,19 @@ impl<C, const S: usize, const I: usize, const P: usize> BatchSource for Scramble
 where
     C: StickerCube<S, I, P>,
 {
-    /// Every cube one turn on; the batch holds a position of each.
-    fn fill(&mut self, batch: &mut FlatBatch, rng: &mut SmallRng) {
+    /// Every cube one turn on; the batch holds a position of each: its stickers, which are the
+    /// network's input in short ([`StickerCube::encode_stickers`]: a colour of six per sticker).
+    fn fill(&mut self, batch: &mut HotBatch, rng: &mut SmallRng) {
         let mut walks = std::mem::take(&mut self.walks);
-        batch.states.resize(walks.len() * I, 0.0);
-        batch.policies.clear();
-        batch.policies.resize(walks.len() * P, 0.0);
-        batch.values.resize(walks.len(), 0.0);
-        let labels = batch.policies.as_chunks_mut::<P>().0.iter_mut().zip(&mut batch.values);
-        for ((walk, state), (policy, value)) in walks.iter_mut().zip(batch.states.as_chunks_mut::<I>().0).zip(labels) {
+        batch.classes = 6;
+        batch.inputs.clear();
+        batch.moves.clear();
+        batch.values.clear();
+        for walk in &mut walks {
             let last = self.turn(walk, rng);
-            C::encode_stickers(&walk.stickers, state);
-            policy[usize::from(last ^ 1)] = 1.0;
-            *value = self.distance.value(walk.turns as u32);
+            batch.inputs.extend_from_slice(&walk.stickers);
+            batch.moves.push(i64::from(last ^ 1));
+            batch.values.push(self.distance.value(walk.turns as u32));
         }
         self.walks = walks;
     }
@@ -1312,19 +1312,29 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(4);
         let moves = Cube4::free_moves();
         let mut walks = ScrambleWalks::<Cube4, 96, 576, 24>::new(64, moves.clone(), DEPTH, distance, &mut rng);
-        let cubes = |batch: &FlatBatch| -> Vec<[u8; 96]> {
-            batch.states.as_chunks::<576>().0.iter().map(Cube4::decode_stickers).collect()
+        // The batch spelled out is the network's input of its cubes, and a policy with one move.
+        let cubes = |batch: &HotBatch| -> Vec<[u8; 96]> {
+            let (states, policies) = batch.flat(24);
+            assert_eq!((states.len(), policies.len(), batch.values.len()), (64 * 576, 64 * 24, 64));
+            assert!(policies.chunks_exact(24).zip(&batch.moves).all(|(policy, &mv)| {
+                policy[mv as usize] == 1.0 && policy.iter().sum::<f32>() == 1.0
+            }));
+            let cubes: Vec<[u8; 96]> = states.as_chunks::<576>().0.iter().map(Cube4::decode_stickers).collect();
+            let mut encoded = [0.0; 576];
+            for (cube, state) in cubes.iter().zip(states.as_chunks::<576>().0) {
+                Cube4::encode_stickers(cube, &mut encoded);
+                assert_eq!(&encoded, state);
+            }
+            cubes
         };
-        let mut batch = FlatBatch::default();
+        let mut batch = HotBatch::default();
         walks.fill(&mut batch, &mut rng);
         let (mut before, mut depths) = (cubes(&batch), vec![[0usize; DEPTH + 1]; 64]);
         for _ in 0..3 * DEPTH {
             walks.fill(&mut batch, &mut rng);
-            assert_eq!((batch.states.len(), batch.policies.len(), batch.values.len()), (64 * 576, 64 * 24, 64));
             let now = cubes(&batch);
-            for (i, (cube, policy)) in now.iter().zip(batch.policies.chunks_exact(24)).enumerate() {
-                let back: Vec<usize> = (0..24).filter(|&mv| policy[mv] > 0.0).collect();
-                assert_eq!((back.len(), policy[back[0]]), (1, 1.0), "one move is the target");
+            for (i, (cube, &back)) in now.iter().zip(&batch.moves).enumerate() {
+                let back = [back as usize];
                 assert!(moves.contains(&(back[0] as CubeMove ^ 1)), "the last turn was one of the scramble's");
                 let depth = distance.moves(batch.values[i]).round() as usize;
                 assert!((1..=DEPTH).contains(&depth), "depth {depth}");
@@ -1395,15 +1405,13 @@ mod tests {
         // The first two of the cube's three sequences, one twice as often as the other.
         let moves = |word: usize| sequence_moves(4)[word].clone().map(|mv| mv as CubeMove).collect::<Vec<_>>();
         let mut walks = walks.with_sequences(vec![(moves(0), 0.2), (moves(1), 0.1)]);
-        let mut batch = FlatBatch::default();
+        let mut batch = HotBatch::default();
         let (mut sequences, mut first, mut positions, mut before) = (0, 0, 0, Vec::new());
         for _ in 0..200 {
             walks.fill(&mut batch, &mut rng);
-            let states = batch.states.as_chunks::<576>().0;
-            let now: Vec<[u8; 96]> = states.iter().map(SequenceCube4::decode_stickers).collect();
-            for (i, (cube, policy)) in now.iter().zip(batch.policies.chunks_exact(SLOTTED_MOVES)).enumerate() {
-                let back: Vec<usize> = (0..SLOTTED_MOVES).filter(|&mv| policy[mv] > 0.0).collect();
-                assert_eq!((back.len(), policy[back[0]]), (1, 1.0), "one move is the target");
+            let now: Vec<[u8; 96]> = batch.inputs.as_chunks::<96>().0.to_vec();
+            for (i, (cube, &back)) in now.iter().zip(&batch.moves).enumerate() {
+                let back = [back as usize];
                 // The value is that of the walk's quarter turns: a sequence counts as its four.
                 let depth = distance.moves(batch.values[i]).round() as usize;
                 let cost = SequenceCube4::cost(back[0] as CubeMove);

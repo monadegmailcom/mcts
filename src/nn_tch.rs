@@ -17,7 +17,7 @@ use tch::{Device, Kind, Tensor};
 use crate::backend::NnDevice;
 use crate::games::ncube::{CubeLayout, POSITION_FEATURES, SEQUENCE_FEATURES, SLOTTED_MOVES, move_sets};
 use crate::nn::{AlphaZeroNetConfig, BlockLayout, POSITION_HIDDEN};
-use crate::training::{StepPhase, StepTimes};
+use crate::training::{HotBatch, StepPhase, StepTimes};
 
 type Result<T> = candle_core::Result<T>;
 
@@ -509,6 +509,30 @@ impl TchNet {
 // Model replicas, evaluator and trainer
 // ------------------------------------------------------------------------------------------------
 
+/// A batch of training positions on the device.
+struct DeviceBatch {
+    inputs: Tensor,
+    policies: Policies,
+    values: Tensor,
+    positions: usize,
+}
+
+/// The policy targets of a batch: per position a weight for every move, or the one move that has
+/// all the weight.
+enum Policies {
+    Spread(Tensor),
+    Moves(Tensor),
+}
+
+/// The mean `(total, policy, value)` losses of steps that left theirs on the device
+/// ([`TchTrainer::train_step_hot`]): waits for the device to finish them.
+pub fn mean_losses(steps: &[&Tensor]) -> [f32; 3] {
+    let _mps = steps.first().and_then(|losses| mps_guard(losses.device()));
+    let mut mean = [0f32; 3];
+    Tensor::stack(steps, 0).mean_dim(0, false, Kind::Float).to_device(Device::Cpu).copy_data(&mut mean, 3);
+    mean
+}
+
 /// Times the phases of a training step, if it has `times` to add them to.
 struct PhaseClock<'a> {
     times: Option<&'a mut StepTimes>,
@@ -690,18 +714,62 @@ impl TchTrainer {
     }
 
     /// Policy cross-entropy, value MSE and their sum of `net` on a batch.
-    fn losses(net: &TchNet, x: &Tensor, pi: &Tensor, z: &Tensor, b: usize) -> [Tensor; 3] {
-        let (logits, v) = net.forward(x);
-        let policy_loss = -(pi * logits.log_softmax(1, Kind::Float)).sum(Kind::Float) / b as f64;
+    fn losses(net: &TchNet, batch: &DeviceBatch) -> [Tensor; 3] {
+        let (logits, v) = net.forward(&batch.inputs);
+        let log_p = logits.log_softmax(1, Kind::Float);
+        let of_targets = match &batch.policies {
+            Policies::Spread(pi) => (pi * log_p).sum(Kind::Float),
+            Policies::Moves(moves) => log_p.gather(1, moves, false).sum(Kind::Float),
+        };
+        let policy_loss = -of_targets / batch.positions as f64;
         // Over the known targets: a NaN target means "no value label" (see the candle trainer).
+        let z = &batch.values;
         let known = z.isnan().logical_not();
         let filled = z.where_self(&known, &v.detach());
         let value_loss = (&v - filled).square().sum(Kind::Float) / known.sum(Kind::Float).clamp_min(1.0);
         [&policy_loss + &value_loss, policy_loss, value_loss]
     }
 
-    fn batch(dev: Device, states: &[f32], policies: &[f32], values: &[f32], b: usize) -> [Tensor; 3] {
-        [states, policies, values].map(|data| Tensor::from_slice(data).view([b as i64, -1]).to_device(dev))
+    fn batch(dev: Device, states: &[f32], policies: &[f32], values: &[f32], b: usize) -> DeviceBatch {
+        let [inputs, policies, values] =
+            [states, policies, values].map(|data| Tensor::from_slice(data).view([b as i64, -1]).to_device(dev));
+        DeviceBatch { inputs, policies: Policies::Spread(policies), values, positions: b }
+    }
+
+    /// `batch` on the device, its inputs spelled out there: a 1 where a group's class is the
+    /// input's.
+    fn hot_batch(dev: Device, batch: &HotBatch) -> DeviceBatch {
+        let b = batch.positions() as i64;
+        let classes = Tensor::arange(batch.classes as i64, (Kind::Uint8, dev));
+        let groups = Tensor::from_slice(&batch.inputs).to_device(dev).unsqueeze(-1);
+        let inputs = groups.eq_tensor(&classes).to_kind(Kind::Float).view([b, -1]);
+        let moves = Tensor::from_slice(&batch.moves).to_device(dev).unsqueeze(-1);
+        let values = Tensor::from_slice(&batch.values).view([b, -1]).to_device(dev);
+        DeviceBatch { inputs, policies: Policies::Moves(moves), values, positions: batch.positions() }
+    }
+
+    /// Forward, backward and AdamW step on `batch`, then the EWA update with factor `average`, if
+    /// the average takes in this step's weights; returns the `(total, policy, value)` losses on
+    /// the device.
+    fn step(&mut self, batch: &DeviceBatch, average: Option<f64>, clock: &mut PhaseClock) -> [Tensor; 3] {
+        let m = lock(&self.model);
+        let losses = Self::losses(&m.net, batch);
+        clock.lap(StepPhase::Forward);
+        self.opt.zero_grad();
+        losses[0].backward();
+        clock.lap(StepPhase::Backward);
+        self.opt.step();
+        clock.lap(StepPhase::Optimizer);
+        if let Some(decay) = average {
+            // `ewa = decay * ewa + (1 - decay) * weights`
+            let _ng = tch::no_grad_guard();
+            let weights = m.vs.variables();
+            for (name, mut e) in self.ewa.vs.variables() {
+                let _ = e.lerp_(&weights[&name], 1.0 - decay);
+            }
+        }
+        clock.lap(StepPhase::Average);
+        losses
     }
 
     fn to_host(losses: [Tensor; 3]) -> (f32, f32, f32) {
@@ -745,41 +813,43 @@ impl TchTrainer {
         self.reset_ewa()
     }
 
-    /// Forward + backward + AdamW step, then the EWA update with factor `ewa_decay`; returns
-    /// `(total, policy, value)` losses. With `times`, the step's phases are timed into them.
+    /// A training step ([`Self::step`]) on a batch of floats; returns its `(total, policy, value)`
+    /// losses. With `times`, the step's phases are timed into them.
     pub fn train_step(
         &mut self,
         states: &[f32],
         policies: &[f32],
         values: &[f32],
         b: usize,
-        ewa_decay: f64,
+        average: Option<f64>,
         times: Option<&mut StepTimes>,
     ) -> Result<(f32, f32, f32)> {
-        let m = lock(&self.model);
-        let _mps = mps_guard(m.device);
-        let mut clock = PhaseClock { times, device: m.device, since: Instant::now() };
-        let [x, pi, z] = Self::batch(m.device, states, policies, values, b);
+        let device = self.device();
+        let _mps = mps_guard(device);
+        let mut clock = PhaseClock { times, device, since: Instant::now() };
+        let batch = Self::batch(device, states, policies, values, b);
         clock.lap(StepPhase::Upload);
-        let losses = Self::losses(&m.net, &x, &pi, &z, b);
-        clock.lap(StepPhase::Forward);
-        self.opt.zero_grad();
-        losses[0].backward();
-        clock.lap(StepPhase::Backward);
-        self.opt.step();
-        clock.lap(StepPhase::Optimizer);
-        {
-            // `ewa = decay * ewa + (1 - decay) * weights`
-            let _ng = tch::no_grad_guard();
-            let weights = m.vs.variables();
-            for (name, mut e) in self.ewa.vs.variables() {
-                let _ = e.lerp_(&weights[&name], 1.0 - ewa_decay);
-            }
-        }
-        clock.lap(StepPhase::Average);
-        let losses = Self::to_host(losses);
+        let losses = Self::to_host(self.step(&batch, average, &mut clock));
         clock.lap(StepPhase::ReadBack);
         Ok(losses)
+    }
+
+    /// A training step ([`Self::step`]) on a batch whose inputs and policies are one-hot; returns
+    /// its `(total, policy, value)` losses as a tensor on the device, which a caller reads when
+    /// it can wait for the step ([`mean_losses`]).
+    pub fn train_step_hot(&mut self, batch: &HotBatch, average: Option<f64>, times: Option<&mut StepTimes>) -> Tensor {
+        let device = self.device();
+        let _mps = mps_guard(device);
+        let mut clock = PhaseClock { times, device, since: Instant::now() };
+        let batch = Self::hot_batch(device, batch);
+        clock.lap(StepPhase::Upload);
+        let losses = Tensor::stack(&self.step(&batch, average, &mut clock), 0).detach();
+        clock.lap(StepPhase::ReadBack);
+        losses
+    }
+
+    fn device(&self) -> Device {
+        lock(&self.model).device
     }
 
     /// `(total, policy, value)` losses of the current and of the EWA weights, without training.
@@ -787,8 +857,8 @@ impl TchTrainer {
         let m = lock(&self.model);
         let _mps = mps_guard(m.device);
         let _ng = tch::no_grad_guard();
-        let [x, pi, z] = Self::batch(m.device, states, policies, values, b);
-        Ok([&m.net, &self.ewa.net].map(|net| Self::to_host(Self::losses(net, &x, &pi, &z, b))))
+        let batch = Self::batch(m.device, states, policies, values, b);
+        Ok([&m.net, &self.ewa.net].map(|net| Self::to_host(Self::losses(net, &batch))))
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
