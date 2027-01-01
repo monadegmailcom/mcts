@@ -9,6 +9,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use tch::nn::{self, OptimizerConfig};
 use tch::{Device, Kind, Tensor};
@@ -16,6 +17,7 @@ use tch::{Device, Kind, Tensor};
 use crate::backend::NnDevice;
 use crate::games::ncube::{CubeLayout, POSITION_FEATURES, SEQUENCE_FEATURES, SLOTTED_MOVES, move_sets};
 use crate::nn::{AlphaZeroNetConfig, BlockLayout, POSITION_HIDDEN};
+use crate::training::{StepPhase, StepTimes};
 
 type Result<T> = candle_core::Result<T>;
 
@@ -507,6 +509,27 @@ impl TchNet {
 // Model replicas, evaluator and trainer
 // ------------------------------------------------------------------------------------------------
 
+/// Times the phases of a training step, if it has `times` to add them to.
+struct PhaseClock<'a> {
+    times: Option<&'a mut StepTimes>,
+    device: Device,
+    since: Instant,
+}
+
+impl PhaseClock<'_> {
+    /// Ends `phase`: its calls took until now, and a CUDA device is waited for until it has done
+    /// what they handed it, so that this work counts for the phase and not for a later one.
+    fn lap(&mut self, phase: StepPhase) {
+        let Some(times) = &mut self.times else { return };
+        let calls = self.since.elapsed();
+        if let Device::Cuda(index) = self.device {
+            tch::Cuda::synchronize(index as i64);
+        }
+        times.add(phase, calls, self.since.elapsed() - calls);
+        self.since = Instant::now();
+    }
+}
+
 /// One network replica on one device.
 pub struct TchModel {
     pub vs: nn::VarStore,
@@ -723,13 +746,28 @@ impl TchTrainer {
     }
 
     /// Forward + backward + AdamW step, then the EWA update with factor `ewa_decay`; returns
-    /// `(total, policy, value)` losses.
-    pub fn train_step(&mut self, states: &[f32], policies: &[f32], values: &[f32], b: usize, ewa_decay: f64) -> Result<(f32, f32, f32)> {
+    /// `(total, policy, value)` losses. With `times`, the step's phases are timed into them.
+    pub fn train_step(
+        &mut self,
+        states: &[f32],
+        policies: &[f32],
+        values: &[f32],
+        b: usize,
+        ewa_decay: f64,
+        times: Option<&mut StepTimes>,
+    ) -> Result<(f32, f32, f32)> {
         let m = lock(&self.model);
         let _mps = mps_guard(m.device);
+        let mut clock = PhaseClock { times, device: m.device, since: Instant::now() };
         let [x, pi, z] = Self::batch(m.device, states, policies, values, b);
+        clock.lap(StepPhase::Upload);
         let losses = Self::losses(&m.net, &x, &pi, &z, b);
-        self.opt.backward_step(&losses[0]);
+        clock.lap(StepPhase::Forward);
+        self.opt.zero_grad();
+        losses[0].backward();
+        clock.lap(StepPhase::Backward);
+        self.opt.step();
+        clock.lap(StepPhase::Optimizer);
         {
             // `ewa = decay * ewa + (1 - decay) * weights`
             let _ng = tch::no_grad_guard();
@@ -738,7 +776,10 @@ impl TchTrainer {
                 let _ = e.lerp_(&weights[&name], 1.0 - ewa_decay);
             }
         }
-        Ok(Self::to_host(losses))
+        clock.lap(StepPhase::Average);
+        let losses = Self::to_host(losses);
+        clock.lap(StepPhase::ReadBack);
+        Ok(losses)
     }
 
     /// `(total, policy, value)` losses of the current and of the EWA weights, without training.

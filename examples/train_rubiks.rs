@@ -126,7 +126,9 @@
 //!   together; needs libtorch), `scramble_depth=2:14,3:30,4:50` (the deepest scramble by cube size,
 //!   these by default, or one number for every size); they take the batch size of `batch`, the
 //!   value scales of `discount` and the turns of `free_scrambles`; `scramble_threads=0` (command
-//!   line only; `0`: up to 4, a core left free)
+//!   line only; `0`: up to 4, a core left free); `step_times=0` (command line only; `1`: every
+//!   iteration says where the time of its SGD steps went, phase by phase, see
+//!   [`AlphaZeroTrainer::time_steps`])
 //! - sequences: `sequence_moves=0` (`1`: the cubes from the 3x3x3 on, the 3x3x3 with its middle
 //!   layers, have room for sequences of turns as moves too, see [`mcts::games::ncube`]: those
 //!   recorded in the weights the run starts from, none in a new network; `2`: the same, and
@@ -260,7 +262,7 @@ impl Args {
 }
 
 /// Options only the command line sets: they decide the network, its devices and the run's files.
-const FIXED: [&str; 19] = [
+const FIXED: [&str; 20] = [
     "cube",
     "slices",
     "sequence_moves",
@@ -273,6 +275,7 @@ const FIXED: [&str; 19] = [
     "infer_batch",
     "infer_workers",
     "scramble_threads",
+    "step_times",
     "save",
     "init",
     "bench_widths",
@@ -2013,6 +2016,7 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
     })?;
     let err = |e: candle_core::Error| e.to_string();
     let mut trainer = AlphaZeroTrainer::<I, P, 1>::new(net, s.hp.learning_rate, s.hp.weight_decay, device).map_err(err)?;
+    trainer.time_steps(cli.get::<u8>("step_times", 0)? != 0);
     if let Some(given) = &given {
         trainer.record_sequences(given.clone());
     }
@@ -2253,6 +2257,8 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
             trainer.train_epoch(&buffer, &service, s.hp.batch_size, sgd_steps, &mut rng).map_err(err)?
         };
         let sgd_secs = t_sgd.elapsed().as_secs_f64();
+        let step_times = trainer.take_step_times();
+        let waited = feed.as_ref().map_or(0.0, |(_, feed)| feed.take_waited().as_secs_f64());
         let held_out = trainer.held_out_losses(&buffer).map_err(err)?.map(|h| HeldOutRecord {
             positions: h.positions,
             policy_kl: h.current.policy_kl,
@@ -2327,7 +2333,11 @@ fn train<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize
         if scramble_steps > 0 {
             let rate = scramble_positions as f64 / sgd_secs.max(1e-6) / 1000.0;
             let lr = record.learning_rate;
-            println!("          scrambles: {scramble_positions} positions, {rate:.0}k per second of SGD · lr {lr:.2e}");
+            let pace = format!("{rate:.0}k per second of SGD, {waited:.1} s of it waiting for batches");
+            println!("          scrambles: {scramble_positions} positions, {pace} · lr {lr:.2e}");
+        }
+        if let Some(times) = step_times {
+            println!("          step times: {}", times.line(sgd_secs));
         }
         if let Some(scramble) = &record.scramble {
             println!("          {}", scramble.line(size));

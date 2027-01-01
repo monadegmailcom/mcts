@@ -1,12 +1,13 @@
 //! Pure-Rust AlphaZero Replay Buffer, Combined Policy-Value Loss, and `AdamW` Training Loop
 //! (port & evolution of `train/main.py` and `train/utils.py` without Python or C-FFI).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{AdamW, Optimizer, ParamsAdamW, VarBuilder, VarMap, ops::log_softmax};
@@ -351,6 +352,54 @@ impl TrainMetrics {
     }
 }
 
+/// The phases of a training step on libtorch, in their order.
+#[derive(Clone, Copy, Debug)]
+pub enum StepPhase {
+    /// The batch becomes tensors on the device.
+    Upload,
+    Forward,
+    Backward,
+    Optimizer,
+    /// The average of the weights takes in the new ones.
+    Average,
+    /// The losses come back from the device.
+    ReadBack,
+    /// What the host computes from the batch for the step's metrics.
+    Statistics,
+}
+
+/// Where the time of training steps went (see [`AlphaZeroTrainer::time_steps`]).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepTimes {
+    pub steps: usize,
+    /// Per [`StepPhase`], the seconds of its calls and the seconds the device then still worked
+    /// on what they handed it.
+    phases: [[f64; 2]; 7],
+}
+
+impl StepTimes {
+    const NAMES: [&str; 7] = ["upload", "forward", "backward", "optimizer", "average", "read-back", "statistics"];
+
+    pub fn add(&mut self, phase: StepPhase, calls: Duration, device: Duration) {
+        let [of_calls, of_device] = &mut self.phases[phase as usize];
+        *of_calls += calls.as_secs_f64();
+        *of_device += device.as_secs_f64();
+    }
+
+    /// The mean step in milliseconds of steps that took `secs` seconds in all: each phase as its
+    /// calls + the device's work after them, and what a step took beside its phases.
+    pub fn line(&self, secs: f64) -> String {
+        let ms = |secs: f64| secs * 1000.0 / self.steps.max(1) as f64;
+        let phase = |(name, [calls, device]): (&str, [f64; 2])| {
+            format!(" · {name} {:.2}+{:.2}", ms(calls), ms(device))
+        };
+        let phases: String = Self::NAMES.into_iter().zip(self.phases).map(phase).collect();
+        let timed: f64 = self.phases.as_flattened().iter().sum();
+        let other = ms(secs - timed);
+        format!("{:.2} ms a step{phases} · other {other:.2} (calls + the device's work after them)", ms(secs))
+    }
+}
+
 /// Losses on held-out positions (see [`AlphaZeroTrainer::held_out_losses`]).
 #[derive(Clone, Copy, Debug)]
 pub struct HeldOutLosses {
@@ -482,6 +531,8 @@ pub struct AlphaZeroTrainer<const G: usize, const P: usize, const N: usize> {
     sequences: Option<crate::checkpoints::CubeSequences>,
     /// Factor of the EWA weights per step, `1 - 1 / window` (see [`Self::set_ewa_window`]).
     ewa_decay: f64,
+    /// The times of the steps' phases, if they are timed (see [`Self::time_steps`]).
+    step_times: Option<StepTimes>,
     states_scratch: Vec<f32>,
     policies_scratch: Vec<f32>,
     values_scratch: Vec<f32>,
@@ -504,6 +555,7 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
             net_config,
             sequences: None,
             ewa_decay: ewa_decay(AlphaZeroHyperparams::GENERIC.ewa_window),
+            step_times: None,
             states_scratch: Vec::new(),
             policies_scratch: Vec::new(),
             values_scratch: Vec::new(),
@@ -523,6 +575,19 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
     /// Sets the window (in SGD steps) of the exponentially weighted average of the weights.
     pub fn set_ewa_window(&mut self, steps: usize) {
         self.ewa_decay = ewa_decay(steps);
+    }
+
+    /// Whether the phases of the steps from now on are timed ([`Self::take_step_times`]; libtorch
+    /// only). A timed step waits after every phase until a CUDA device has done what the phase
+    /// handed it, as the calls return before: it is a little slower for it. On another device
+    /// nothing can be waited for, and the device's work is in the read-back.
+    pub fn time_steps(&mut self, on: bool) {
+        self.step_times = on.then(StepTimes::default);
+    }
+
+    /// The times of the steps since the last call, if they are timed.
+    pub fn take_step_times(&mut self) -> Option<StepTimes> {
+        self.step_times.as_mut().map(std::mem::take)
     }
 
     pub fn set_learning_rate(&mut self, lr: f64) {
@@ -634,9 +699,18 @@ impl<const G: usize, const P: usize, const N: usize> AlphaZeroTrainer<G, P, N> {
         let (total, policy, value) = match &mut self.imp {
             TrainerImpl::Candle(t) => t.train_step(states_flat, policies_flat, values_flat, batch_size, self.ewa_decay)?,
             #[cfg(feature = "tch")]
-            TrainerImpl::Tch(t) => t.train_step(states_flat, policies_flat, values_flat, batch_size, self.ewa_decay)?,
+            TrainerImpl::Tch(t) => {
+                let times = self.step_times.as_mut();
+                t.train_step(states_flat, policies_flat, values_flat, batch_size, self.ewa_decay, times)?
+            }
         };
-        Ok(TrainMetrics::new(total, policy, value, policies_flat, batch_size))
+        let since = Instant::now();
+        let metrics = TrainMetrics::new(total, policy, value, policies_flat, batch_size);
+        if let Some(times) = &mut self.step_times {
+            times.steps += 1;
+            times.add(StepPhase::Statistics, since.elapsed(), Duration::ZERO);
+        }
+        Ok(metrics)
     }
 
     /// Losses on `buffer`'s held-out positions of the current weights and of their
@@ -851,6 +925,8 @@ pub trait BatchSource: Send {
 pub struct BatchFeed {
     shared: Arc<FeedShared>,
     makers: Vec<JoinHandle<()>>,
+    /// How long [`Self::take`] waited for batches that were not made yet.
+    waited: Cell<Duration>,
 }
 
 struct FeedShared {
@@ -881,7 +957,7 @@ impl BatchFeed {
             thread::spawn(move || shared.make(sources, rng))
         };
         let makers = makers.into_iter().enumerate().map(spawn).collect();
-        Self { shared, makers }
+        Self { shared, makers, waited: Cell::default() }
     }
 
     /// The threads that make the batches.
@@ -892,15 +968,26 @@ impl BatchFeed {
     /// The next batch of kind `source`; waits for it. For the thread the feed was made on.
     pub fn take(&self, source: usize) -> FlatBatch {
         debug_assert_eq!(thread::current().id(), self.shared.taker.id(), "the feed's own thread takes its batches");
+        let mut waiting: Option<Instant> = None;
         loop {
             if let Some(batch) = self.shared.made[source].pop() {
                 self.makers.iter().for_each(|maker| maker.thread().unpark());
+                if let Some(since) = waiting {
+                    self.waited.set(self.waited.get() + since.elapsed());
+                }
                 return batch;
             }
+            waiting.get_or_insert_with(Instant::now);
             // A maker ends before the feed does only by a panic: say so instead of waiting for ever.
             assert!(!self.makers.iter().any(JoinHandle::is_finished), "a thread that makes the feed's batches ended");
             thread::park_timeout(Duration::from_secs(1));
         }
+    }
+
+    /// How long [`Self::take`] waited since the last call for batches that were not made yet:
+    /// time in which the makers, not the training, set the pace.
+    pub fn take_waited(&self) -> Duration {
+        self.waited.take()
     }
 
     /// Takes back a batch that was trained on, to be filled again.
