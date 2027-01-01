@@ -46,6 +46,13 @@ The plan has three stages:
 - **An L4 is not always free:** on Dec 1 and 2, 2026 four jobs in a row failed after 30 to 50
   minutes of waiting with "Resources are insufficient in region: europe-west4"; the fifth got its
   machine. A job that waits costs nothing.
+- **Other regions as a fallback:** on Jan 1, 2027 two jobs in a row found no L4 in
+  `europe-west4` and the third got one. The project has GPU quota there only (2 L4, 1 T4), so
+  one L4 each was requested for `europe-west1` and `europe-west3` and granted within the hour
+  (Cloud Quotas preferences `vertex-l4-europe-west1` and `vertex-l4-europe-west3`; an increase
+  needs a contact address in the request). A job there is the same config with
+  `--region=<region>`: the image still comes from the repository in `europe-west4` and the
+  bucket stays where it is. Untested.
 - **Test result** (L4, image `ceb088f`, the defaults of `train_rubiks`): 313k sims/s, 23 s of
   self-play + 5 s of SGD per iteration, mean inference batch 387. The M4 does 110–140k sims/s and
   about 80 s per iteration. The machine came within a minute; the first job's image pull took

@@ -228,6 +228,34 @@ pub fn chosen_words(n: usize) -> Vec<String> {
     words.iter().map(|word| word.to_string()).collect()
 }
 
+/// Sequences for a cube of any size from two templates with layer numbers, one per piece group
+/// (see [`PieceGroups`]) that has inner layers, in notation; each to be a move with its
+/// [`images`]. For the 4×4×4 they are the ones chosen by hand ([`chosen_words`]).
+///
+/// - Centres where layers `i ≤ j` cross: `jU iL jU' iL'`, two cycles of three of them, and its
+///   mirror form `jU iL' jU' iL` where that is another kind (not with the middle layer of an odd
+///   cube, and two middle layers cross at the centres that never move).
+/// - Edges of layer `i`: `U F L F' iL' F L' F' iL U'`, a cycle of three.
+///
+/// Corners have none: turns alone place them. An odd cube names its middle layer from the
+/// other side, turned the other way.
+pub fn family_words(n: usize) -> Vec<String> {
+    let middle = |i: usize| n % 2 == 1 && i == n.div_ceil(2);
+    let back = |back: bool| if back { "'" } else { "" };
+    let left = |i: usize, b: bool| if middle(i) { format!("{i}R{}", back(!b)) } else { format!("{i}L{}", back(b)) };
+    let mut words = Vec::new();
+    for j in 2..=n.div_ceil(2) {
+        for i in (2..=j).filter(|&i| !middle(i)) {
+            words.push(format!("{j}U {} {j}U' {}", left(i, false), left(i, true)));
+            if !middle(j) {
+                words.push(format!("{j}U {} {j}U' {}", left(i, true), left(i, false)));
+            }
+        }
+    }
+    words.extend((2..=n.div_ceil(2)).map(|i| format!("U F L F' {} F L' F' {} U'", left(i, true), left(i, false))));
+    words
+}
+
 /// The sequences a search found, by effect: the shortest sequence of each, of several the first
 /// in order.
 pub type Found = HashMap<Colors, Vec<u8>>;
@@ -914,6 +942,40 @@ mod tests {
         // With the swaps nobody sees, the centres take every order: twice as much.
         let seen = Chain::new(&[survey.moves.clone(), survey.unseen_swaps()].concat());
         assert!((seen.order().ln() - expected - 2f64.ln()).abs() < 1e-6, "{:?}", seen.orbits());
+    }
+
+    #[test]
+    fn the_family_has_a_sequence_for_every_piece_group_with_inner_layers() {
+        assert_eq!(family_words(2), Vec::<String>::new());
+        assert_eq!(family_words(4), chosen_words(4));
+        // Per size: the piece groups by name that the words change, and the moves they are with
+        // their images. The 6x6x6's and the 7x7x7's do not fit a cube's room of today.
+        for (n, groups, moves) in [(3, 1, 24), (4, 2, 144), (5, 4, 264), (6, 5, 480), (7, 8, 696)] {
+            let tables = CubeTables::with_moves(n, crate::games::ncube::all_turns(n));
+            let survey = Sequences::new(tables, Some(usize::MAX));
+            let effect = |word: &str| survey.effect(&survey.words.moves(&tables.parse(word).unwrap()));
+            let (mut changed, mut copies) = (HashSet::new(), 0);
+            for word in family_words(n) {
+                let (bricks, what) = survey.describe(&effect(&word));
+                // One cycle of three edges, or two cycles of three centres: of one group, or on
+                // the 6x6x6 and beyond one in each of the two groups that mirror each other.
+                let group = what.split(" 3-cycle").next().unwrap().trim_end_matches(" 2 ×").to_string();
+                let expected = match (group.starts_with("edges"), what.contains(';')) {
+                    (true, _) => (3, format!("{group} 3-cycle")),
+                    (false, false) => (6, format!("{group} 2 × 3-cycle")),
+                    (false, true) => (6, format!("{group} 3-cycle; {group} 3-cycle")),
+                };
+                assert_eq!((bricks, what), expected);
+                changed.insert(group);
+                copies += images(tables, &word).len();
+            }
+            assert_eq!((changed.len(), copies), (groups, moves), "the {n}x{n}x{n}");
+            assert_eq!(copies <= crate::games::ncube::SLOTTED_MOVES - 6 * n, n <= 5);
+        }
+        // The 3x3x3's is the first of those chosen by hand, in another placement.
+        let survey = Sequences::new(CubeTables::with_moves(3, 18), Some(usize::MAX));
+        let kind = |word: &str| survey.kind(&survey.effect(&survey.words.moves(&survey.tables.parse(word).unwrap())));
+        assert_eq!(kind(&family_words(3)[0]), kind(&chosen_words(3)[0]));
     }
 
     #[test]

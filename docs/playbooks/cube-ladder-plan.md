@@ -2558,6 +2558,16 @@ reversed scrambles), Demaine et al. 2011 (n²/log n moves by fixing many groups 
 sequence). **No published learned solver was found that handles the 5×5×5 or larger by stages,
 subgoals or sub-puzzles.**
 
+Added Jan 1 (read in full by a fetch of both pages): the CayleyPy paper on big cubes
+(arXiv 2502.13266v1) never names commutators and says nothing on cubes beyond the 5×5×5. Its
+companion (CayleyPy RL, arXiv 2502.18663v2, section 1.5) does, once: it files the Santa 2023
+winners' methods under moves of "small support" (sequences that change few pieces, known to
+cubers as commutators), used in a beam search ranked by the count of pieces out of place, and
+marks them as not general across puzzles. Our sequences as moves are that idea with a learned
+policy in place of the count. From a search summary only, not read: the first-place write-up
+says a cycle of three pieces costs at least 8 moves, so the puzzle is first brought near solved
+with single moves and short sequences and the cycles finish it. The rules' text was not read.
+
 ### Piece groups (`src/games/cube_groups.rs`, `bench_rubiks groups=2-15`)
 
 Computed from the cube's bricks and moves alone. Two bricks are in one group when moves and
@@ -3648,6 +3658,171 @@ hold it · searches that hold it (in brackets: by chance, where not 0).
   now on where the cubes have sequences (steps `…:endings`): `chosen234`'s rows without it are
   the comparison for the table's gain, e.g. 40 of 40 against 36 of 40 at width 256 on the
   benchmark's 4×4×4 cubes.
+
+### What the network of single turns plays by itself (Jan 1)
+
+Question: were the sequences that became moves in `scramble234` already, or put in from outside?
+The probe without the table (`bench_rubiks grow=<width> grow_table=0`), so that every turn of a
+path is the network's own: 300 full 4×4×4 scrambles (seed 11), beam by policy, every kind of
+stretch counted (up to 10 turns, up to 6 bricks changed), beside the same turns shuffled.
+
+| Width | Table | Failed | `2U 2L 2U' 2L'`: solutions · searches (by chance) | Mirror form | Commonest cycle of three edges |
+|---|---|---|---|---|---|
+| 128 | no | 297 | 1 · 273 (50) | 0 · 256 (49) | 0 · 4 |
+| 4096 | no | 230 | 37 · 258 (45) | 29 · 242 (41) | 1 · 1 |
+| 2048 | yes (Dec 31) | 130 | 73 · 195 (27) | 62 · 180 (27) | 53 · 53 and 46 · 46 |
+
+- **The centre commutators are the network's own**: in 86% and 81% of all searches at width
+  4096, failed or not, and in 37 and 29 of the 70 solutions.
+- **It plays nothing else.** Of 117 kinds at width 4096, 62 are that commutator's family
+  (the third, `2U 2L 2U' 2U' 2L' 2U`, in 39 searches, is the same with a half turn); no other
+  kind is in more than 4 searches beyond chance.
+- **The cycles of three edges are not in it**: 10 kinds, each in 1 search of 300. Where the
+  Dec 31 count had them in 53 and 46 solutions, every one was the table's ending (solutions =
+  searches). That sequence came from where the searches end, not from what the network does.
+- So the two kinds have different reasons: one the network knows and the beam pays four steps
+  for; the other the scramble walks never show (a cube one ten-turn cycle from solved).
+
+**What the table holds, counted** (test `the_endings_are_the_cycles_of_three_bricks`): of all
+cubes that can exist with up to three bricks out of place (`Sequences::possible`),
+
+| What is out of place | 3×3×3: exist · in the table | 4×4×4: exist · in the table |
+|---|---|---|
+| three edges in a cycle | 1,760 · 1,760 | 4,048 · 4,048 |
+| three centres in a cycle (some look like a swap) | | 2,800 · 2,800 |
+| three corners in a cycle | 1,008 · 992 | 1,008 · 992 |
+| two edges flipped / two edges swapped | 66 · 0 | 276 · 0 |
+| corners twisted in place (two or three) | 168 · 0 | 168 · 0 |
+| two corners swapped, with or without a twist | | 1,092 · 0 |
+
+The 16 corner cycles need more than 14 turns. Flips and twists are no commutator between
+setups: two in a row make them (section 18). Swaps are not made by any number of them: a
+commutator undoes every turn it makes, and two edges of the 4×4×4 swapped need an odd number of
+turns of an inner layer, two corners swapped an odd number of face turns (section 17, "odd
+under a turn of"). Those need single turns in the solution. The solver has no lookup for two endings
+in a row; applying every ending to a kept cube and looking the result up in the same table
+would be one (7,840 cube turns per kept cube on the 4×4×4), not built.
+
+### One family of sequences for every size (Jan 1)
+
+The user's idea: not the same sequences for every size, but sequences from the same templates,
+a minimal set per piece group of section 17, empty where a size has no such group. Two
+templates with layer numbers do it (`cube_sequences::family_words`, test
+`the_family_has_a_sequence_for_every_piece_group_with_inner_layers`), counted on sizes 3 to 7:
+
+- **Centres where layers i ≤ j cross:** `jU iL jU' iL'`, two cycles of three such centres (6
+  bricks, 4 turns), with its mirror form `jU iL' jU' iL` where that is another kind.
+- **Edges of layer i:** `U F L F' iL' F L' F' iL U'`, a cycle of three (3 bricks, 10 turns).
+- Corners none (turns place them; 2 of 263 endings on the 3×3×3 were corners), and none where
+  two middle layers cross (the centres that never move).
+
+| Size | Originally different sequences | Piece groups they change | Moves with all copies | Room today (512 − turns) |
+|---|---|---|---|---|
+| 3×3×3 | 1 | middle edges | 24 | 494 |
+| 4×4×4 | 3 | edges, centres | 144 | 488 |
+| 5×5×5 | 5 | 2 of edges, 2 of centres | 264 | 482 |
+| 6×6×6 | 8 | 2 of edges, 4 of centres | 480 | 476 |
+| 7×7×7 | 11 | 3 of edges, 6 of centres | 696 | 470 |
+
+- **Every template does the same at every size**: each word changes 3 edges or 6 centres of
+  exactly the group its layer numbers name, on all five sizes.
+- **It gives back what was found by search.** The 4×4×4's family is `chosen234`'s move set,
+  word for word. The 3×3×3's is the ten-turn edge cycle chosen from the endings (the same kind,
+  in another placement). Not in it: the 3×3×3's second word (`L' U L 2U L' U' L 2U'`, a cycle
+  that leaves the middle layer) and the pure cycle of three centres, which the table holds.
+- **So the 4×4×4 loses nothing by construction**, and nothing is to measure there.
+- **The count of moves grows with the count of groups**, about 96 per group of centres: the
+  6×6×6 is 4 over today's room (`SLOTTED_MOVES`, a constant the weights do not depend on), and
+  a kept cube of the 5×5×5 has 294 children against the 4×4×4's 168.
+- **Not tested: whether the family carries a network to the 5×5×5.** That needs training: on
+  the Mac a network new to the 5×5×5 fails every search far from solved after minutes (above),
+  with or without sequences, so a short run there shows 0 against 0. No cube type for the
+  6×6×6 with sequences exists (`SequenceCube5` is the largest).
+
+The run that would test it needs no new code: `cube-scramble <name> cube=5
+mix=2:0.05,3:0.15,4:0.3 sequence_moves=2 init=chosen234_epoch012.safetensors` with the five
+words of the 5×5×5 as `add_sequences=5:…`, beside the same without them.
+
+**Moves and table, side by side (Jan 1).** The moves are few and chosen, the network has an
+output for each and uses them anywhere in a solution. The table is made by one rule (every
+cube one commutator of parts up to 3 turns makes between setups, up to 14 turns, up to 3 bricks
+changed), costs no training and is asked only whether a kept cube is one entry from solved.
+What the table holds, as originally different sequences · entries with every placement:
+
+| Cycle of three | 3×3×3 | 4×4×4 | 5×5×5 |
+|---|---|---|---|
+| corners | 14 · 992 | 23 · 992 | 23 · 992 |
+| edges off the middle | | 88 · 4,048 | 88 · 4,048 |
+| middle edges | 27 · 1,760 | | 44 · 1,760 |
+| centres, one layer both ways | | 64 · 2,800 | 66 · 2,800 |
+| centres, one layer and the middle | | | 70 · 2,800 |
+| all | 41 · 2,752 | 175 · 7,840 | 291 · 12,400 |
+
+The ten-turn edge cycle is in both; the four-turn centre commutators are moves only (6
+bricks). Adding by the run itself (`grow=1`) is still in the trainer, off by default; a run
+with the family does not use it.
+
+**Looking for what a new size lacks, without the run adding anything** (at a check-in, on the
+hour's snapshot, 100 full scrambles with the table; we decide, and a new move is a kickstart of
+minutes, as on Dec 31):
+
+1. Where failed searches end: the bricks amiss per piece group at the nearest kept cube. Up to
+   three in a cycle the table lacks is a gap of the table; a swap is a parity, for turns; four
+   or more means the network does not get near, which no sequence repairs.
+2. What the paths hold beyond chance (`bench_rubiks grow=<width> grow_table=0`): a stretch in
+   most searches that is no move yet is a candidate, as the centre commutators were.
+3. Which table entries finish searches, by kind: one kind with a large share and at most 10
+   turns is a candidate, as the edge cycle was.
+4. How often and where each move is taken (`along=<width>`): one never taken goes at the next
+   start, one taken only as the last move is the table's job.
+
+Early in a run only the second gives anything: the others need searches that come near.
+
+### The run `family2345`: the family on the 5×5×5 (Jan 1)
+
+The test of the family: one network for the 2×2×2 to the 5×5×5, from `chosen234`'s hour-12
+network, the 5×5×5 with its five family words as moves (294 moves), a constant move set and
+table, nothing added by the run (`grow=0`). Vertex job `8397037990009896960` (an L4, time limit
+36 hours; the first two, `5512271322446561280` and `3954236957608902656`, each ended after half
+an hour without a free GPU; the project has GPU quota in europe-west4 only: 2 L4 and 1 T4), runner folder `gs://rosi-487402-mcts/runner-family2345`, image `8c63e68`; the machine
+builds the branch as it is on GitHub. Entries: three build entries, `smoke` (`familysmoke`, 6
+minutes) and
+
+```bash
+vertex/runner add family2345 cube-scramble family2345 cube=5 mix=2:0.05,3:0.15,4:0.3 sequence_moves=2 init=chosen234_epoch012.safetensors lr=0.0005 minutes=1440 bench_ranking=policy eval_games=2 "add_sequences=5:2U.2L.2U'.2L'/5:2U.2L'.2U'.2L/5:3U.2L.3U'.2L'/5:U.F.L.F'.2L'.F.L'.F'.2L.U'/5:U.F.L.F'.3R.F.L'.F'.3R'.U'"
+```
+
+Checked on the Mac for two minutes with the same options: 138, 168 and 294 moves, and the
+5×5×5's loss among moves falls from 3.56 to 2.95 within 12 iterations of 150 steps.
+
+Choices to know about:
+
+- **The code on the machine is `099eb5f`**, the branch on GitHub; `f53c40a` is not pushed. For
+  a run without `grow` the training is the same (a sequence's copies are drawn evenly either
+  way). The benchmark beside the run is the older one: without the table, the 4×4×4 at width
+  4096 only. So its rows for the 2×2×2 to 4×4×4 compare directly with `chosen234`'s stored
+  ones; rows with the table and narrow widths come from the Mac.
+- **Learning rate 0.0005 falling to 0.0001 over the 24 hours**, although `chosen234` had ended
+  at 0.0001: the 5×5×5 is new to the network, and `chosen234` itself started so from a
+  finished network without harm to the smaller cubes. With the 4×4×4's share down from 65% to
+  30% this is the main risk for them, hence the guard below.
+- **Shares of the positions**: 5% · 15% · 30% · 50% for the 2×2×2 to the 5×5×5.
+- **The 3×3×3 keeps its two words chosen by hand**, not the family's one; the 4×4×4's are the
+  family's anyway.
+- **15% of a walk's steps are sequences, even over the copies**: the middle-edge cycle of the
+  5×5×5 (24 of 264 copies) is 1.4% of its steps.
+- **No run beside it with the 5×5×5's single turns alone**: one machine. What the moves are
+  worth in the search shows by the same snapshot searched with single turns and the table
+  (`:turns:endings`); whether a network trained without them would do as well stays open.
+
+What counts: full scrambles of the 5×5×5 solved, at which width, with how many evaluations and
+seconds per cube (the phone's 4×4×4: width 128, 9 thousand evaluations). And the smaller
+cubes no worse than `chosen234` at hour 12: on Vertex 100 of 100 on the 2×2×2 and 3×3×3 (35.1
+turns at width 117) and 40 of 40 on full 4×4×4 scrambles at width 4096 (112.7 turns); on the
+Mac with the table 99 and 66 of 100 on the 3×3×3 at widths 32 and 8, and 100 and 92 of 100 on
+the 4×4×4 at widths 128 and 32. **Guard:** a smaller cube clearly below these (more than 10 of
+100 at a narrow width, or its loss rising from hour to hour) is told to the user with the
+control file's remedy: `lr=0.0002 lr_end=0`, then `mix=2:0.05,3:0.2,4:0.4`.
 
 ### In the iOS app (Dec 31, night)
 

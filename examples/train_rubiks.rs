@@ -1142,7 +1142,8 @@ fn grow<C: StickerCube<S, I, P>, const S: usize, const I: usize, const P: usize>
     let task = |_| BeamTask { stickers: C::scramble_with(&turns, bench.scramble, &mut rng), budget };
     let tasks: Vec<BeamTask<S>> = (0..s.grow.cubes).map(task).collect();
     let width = s.grow.width;
-    let search = BeamSearch { distance: s.game.distance(), ..BeamSearch::new(width, bench.ranking, s.beam.batch) };
+    let search = BeamSearch::new(width, bench.ranking, s.beam.batch);
+    let search = BeamSearch { distance: s.game.distance(), endings: Some(&growth.endings), ..search };
     let group = s.beam.batch.div_ceil((C::moves() - 1) * width).max(1);
     let probe = cube_growth::probe::<C, _, S, I, P>(service.evaluator(), &tasks, search, (group, s.beam.threads), growth, seed);
     let verdict = s.grow.rule.verdict(C::SIZE, &probe);

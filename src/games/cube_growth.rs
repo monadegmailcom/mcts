@@ -286,8 +286,10 @@ impl Probe {
     }
 }
 
-/// Solves `tasks` as `search` says, ending where it keeps a cube that an ending of `growth`
-/// solves, and reads the searches' paths. `seed` makes the other orders of their turns.
+/// Solves `tasks` as `search` says and reads the searches' paths for the stretches `growth`
+/// knows as kinds. A run's probe ends where it keeps a cube that an ending of `growth` solves
+/// (`search.endings`); without them the paths are the network's own to the last turn. `seed`
+/// makes the other orders of their turns.
 pub fn probe<C, E, const S: usize, const I: usize, const P: usize>(
     evaluator: &E,
     tasks: &[BeamTask<S>],
@@ -300,7 +302,6 @@ where
     C: StickerCube<S, I, P>,
     E: BatchEvaluator<I, P, 1>,
 {
-    let search = BeamSearch { endings: Some(&growth.endings), ..search };
     let (ends, evaluations) = beam_search_many::<C, E, S, I, P>(evaluator, tasks, search, group, threads, None);
     let words = sequence_moves(C::SIZE);
     // Per path its runs of single turns between its moves that are sequences: the rest of the
@@ -429,7 +430,8 @@ impl Rule {
             return shares.to_vec();
         }
         let used = probe.used();
-        let toward = |(word, &share): (usize, &f64)| ((share + used.get(word).copied().unwrap_or(0.0)) / 2.0).max(FLOOR);
+        let half = |share: f64, used: f64| ((share + used) / 2.0).max(FLOOR);
+        let toward = |(word, &share): (usize, &f64)| half(share, used.get(word).copied().unwrap_or(0.0));
         shares.iter().enumerate().map(toward).collect()
     }
 }
@@ -563,7 +565,7 @@ mod tests {
         let tables = CubeTables::with_moves(3, 18);
         let turned = |cube, &turn: &u8| SequenceCube3::turn(&cube, turn.into());
         let after = |word: &str| tables.parse(word).unwrap().iter().fold(SequenceCube3::solved(), turned);
-        let search = BeamSearch::new(1, BeamRanking::Policy, 64);
+        let search = BeamSearch { endings: Some(&growth.endings), ..BeamSearch::new(1, BeamRanking::Policy, 64) };
         let probe = |tasks: &[BeamTask<54>], liked| {
             probe::<SequenceCube3, _, 54, 324, SLOTTED_MOVES>(&liking(liked), tasks, search, (1, 1), growth, 7)
         };
@@ -593,6 +595,38 @@ mod tests {
         assert_eq!((found.failed, found.ended, found.moves, found.solution_moves), (1, 0, 2, 0));
         assert_eq!(found.taken, [0, 0]);
         assert!(found.candidates.is_empty());
+    }
+
+    /// Of all the cubes with up to three bricks out of place, the endings hold the cycles of
+    /// three: every one of edges and of centres, and all but 16 of the corners' (those take
+    /// more turns than an ending may have). They hold no cube with bricks turned in place or
+    /// with two bricks swapped, which no commutator between setups makes.
+    #[test]
+    #[ignore = "slow"]
+    fn the_endings_are_the_cycles_of_three_bricks() {
+        with_chosen_sequences();
+        let held = |n: usize| -> Vec<(String, usize, usize)> {
+            let growth = Growth::get(n, None);
+            let (possible, _) = growth.survey.possible();
+            assert!(growth.endings.keys().all(|cube| possible.contains_key(cube)));
+            let mut by = std::collections::BTreeMap::<String, [usize; 2]>::new();
+            for (cube, effect) in &possible {
+                let [all, held] = by.entry(growth.survey.describe(effect).1).or_default();
+                (*all, *held) = (*all + 1, *held + usize::from(growth.endings.contains_key(cube)));
+            }
+            by.into_iter().map(|(what, [all, held])| (what, held, all)).collect()
+        };
+        let row = |what: &str, held: usize, all: usize| (what.to_string(), held, all);
+        let twisted = [row("corners 2 twisted", 0, 56), row("corners 3 twisted", 0, 112)];
+        let corners = [&twisted[..], &[row("corners 3-cycle", 992, 1008)]].concat();
+        let edges3 = [row("edges 2 2 flipped", 0, 66), row("edges 2 3-cycle", 1760, 1760)];
+        assert_eq!(held(3), [&corners[..], &edges3].concat());
+        let centres = [row("centres 2,2 3-cycle", 2560, 2560), row("centres 2,2 swap", 240, 240)];
+        let swaps = [row("corners 1 twisted, swap with a twist", 0, 1008), row("corners swap", 0, 84)];
+        let edges4 = [row("edges 2 3-cycle", 4048, 4048), row("edges 2 swap", 0, 276)];
+        let mut all4 = [&centres[..], &swaps, &corners, &edges4].concat();
+        all4.sort();
+        assert_eq!(held(4), all4);
     }
 
     /// A minute and a half for the 5×5×5's table.

@@ -79,7 +79,8 @@
 //! - `grow=<width>` in place of a plan: which sequence the cube lacks, as a run with `grow=1`
 //!   asks at an epoch's end (see [`mcts::games::cube_growth`]): the cubes are solved by a beam
 //!   of this width, ranked as `grow_ranking=policy`, that ends where it keeps a cube one known
-//!   commutator solves; the paths of the searches, of the failed ones too, are read turn by turn
+//!   commutator solves (`grow_table=0`: without that, so that every turn of a path is the
+//!   network's own); the paths of the searches, of the failed ones too, are read turn by turn
 //!   for the stretches that change few bricks (of the `kinds=12` first the report says how many
 //!   solutions and how many searches hold each, beside how many would with the same turns in
 //!   other orders), with the rule's verdict (`grow_fail=0.05`, `grow_hits=10`, `grow_share=0.2`,
@@ -478,6 +479,8 @@ where
     let clock = Instant::now();
     let growth = Growth::get(C::SIZE, Some(&checkpoints::dir()));
     println!("endings: {} cubes ({:.0} s)", growth.endings.len(), clock.elapsed().as_secs_f64());
+    let endings = (args.get("grow_table", 1)? != 0).then_some(&growth.endings);
+    let search = BeamSearch { endings, ..search };
     let group = (children / ((C::moves() - 1) * width * threads)).max(1);
     let clock = Instant::now();
     let probe = cube_growth::probe::<C, E, S, I, P>(net, tasks, search, (group, threads), growth, args.get("seed", 1)?);
